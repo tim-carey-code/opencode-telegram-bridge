@@ -216,6 +216,79 @@ pub fn looks_secret(path: &str) -> bool {
             .any(|c| [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config"].contains(&c))
 }
 
+/// Whether `text` holds something that looks like a credential: private keys, well-known token formats, or a
+/// `NAME=value` line whose name says secret. A safety net for secrets inside files with innocent names (a settings
+/// file, a renamed `.env`); it can miss things and can flag harmless text, and a flagged file is only left out.
+pub fn looks_like_it_holds_a_secret(text: &str) -> bool {
+    const MARKERS: [&str; 6] = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "-----BEGIN DSA PRIVATE KEY-----",
+    ];
+    if MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    // Known token shapes: prefix, then enough token characters.
+    let shapes: [(&str, usize); 9] = [
+        ("AKIA", 16),
+        ("ghp_", 30),
+        ("gho_", 30),
+        ("github_pat_", 30),
+        ("xoxb-", 20),
+        ("xoxp-", 20),
+        ("sk-", 32),
+        ("AIza", 30),
+        ("glpat-", 18),
+    ];
+    let is_tok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    for (prefix, min) in shapes {
+        let mut rest = text;
+        while let Some(i) = rest.find(prefix) {
+            let after = &rest[i + prefix.len()..];
+            // The prefix must start a word, so "task-" or "desk-" does not count.
+            let starts_word = rest[..i].chars().next_back().is_none_or(|c| !is_tok(c));
+            if starts_word && after.chars().take_while(|c| is_tok(*c)).count() >= min {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    // `SOMETHING_SECRET=value`, `"apiKey": "value"` style lines.
+    for line in text.lines().take(5000) {
+        let lower = line.to_lowercase();
+        let named = [
+            "secret",
+            "token",
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "api-key",
+            "private_key",
+            "access_key",
+        ]
+        .iter()
+        .any(|n| lower.contains(n));
+        if !named {
+            continue;
+        }
+        if let Some((_, value)) = line.split_once(['=', ':']) {
+            let v = value.trim().trim_matches(|c: char| "\"',;{}[]() \t".contains(c));
+            let looks_real = v.len() >= 12
+                && v.chars().all(|c| is_tok(c) || "/+=.".contains(c))
+                && v.chars().any(|c| c.is_ascii_digit())
+                && v.chars().any(|c| c.is_ascii_alphabetic());
+            if looks_real {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The repository's top folder for `dir` (the project folder may sit inside a larger repository).
 async fn top_of(dir: &Path) -> Result<std::path::PathBuf> {
     let out = run("git", dir, &["rev-parse", "--show-toplevel"], &[], false).await?;
@@ -268,6 +341,18 @@ pub async fn changes(dir: &Path) -> Result<Changes> {
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files.dedup();
+    // Look inside the files too (up to 1 MiB each): names can be innocent.
+    let (keep, flagged): (Vec<Entry>, Vec<Entry>) = files.into_iter().partition(|f| {
+        if f.status == "D" {
+            return true;
+        }
+        match std::fs::read(top.join(&f.path)) {
+            Ok(bytes) => !looks_like_it_holds_a_secret(&String::from_utf8_lossy(&bytes[..bytes.len().min(1 << 20)])),
+            Err(_) => true,
+        }
+    });
+    files = keep;
+    left_out.extend(flagged.into_iter().map(|f| f.path));
     let mut fingerprint = String::new();
     let live: Vec<&str> = files
         .iter()
@@ -379,6 +464,30 @@ pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, title: &str, bod
     .await;
     let _ = std::fs::remove_file(&index);
     let commit = built?;
+    // The finished commit must hold exactly what the card listed, nothing more, before anything is pushed.
+    let diff = run(
+        "git",
+        &top,
+        &["diff-tree", "-r", "--no-renames", "--name-status", "HEAD", &commit],
+        &[],
+        false,
+    )
+    .await?;
+    let mut got: Vec<(String, String)> = diff
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(st, p)| (p.to_string(), st.to_string()))
+        .collect();
+    got.sort();
+    let mut want: Vec<(String, String)> = files.iter().map(|f| (f.path.clone(), f.status.clone())).collect();
+    want.sort();
+    if got != want {
+        bail!(
+            "the commit would not match the card ({} files against {} listed); nothing was pushed",
+            got.len(),
+            want.len()
+        );
+    }
     let refspec = format!("{commit}:refs/heads/{branch}");
     run("git", &top, &["push", "origin", &refspec], &[], false)
         .await
@@ -523,6 +632,31 @@ mod tests {
     }
 
     #[test]
+    fn secrets_inside_files_are_recognised_and_ordinary_text_is_not() {
+        for yes in [
+            "-----BEGIN PRIVATE KEY-----",
+            "key = AKIAABCDEFGHIJKLMNOP",
+            "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "OPENAI=sk-abcdefghijklmnopqrstuvwxyz012345",
+            "DB_PASSWORD=Sup3rS3cretValue99",
+            "\"apiKey\": \"abcd1234efgh5678ijkl9012\"",
+            "{\"apiKey\": \"abcd1234efgh5678ijkl9012\"}",
+        ] {
+            assert!(looks_like_it_holds_a_secret(yes), "{yes}");
+        }
+        for no in [
+            "fn main() { println!(\"hello\"); }",
+            "let task-list = desk-organiser;",
+            "password = \"\"",
+            "token: short",
+            "# set the API key in your environment",
+            "TOKEN_LIMIT=4096",
+        ] {
+            assert!(!looks_like_it_holds_a_secret(no), "{no}");
+        }
+    }
+
+    #[test]
     fn secret_looking_names_are_recognised() {
         for s in [
             ".env",
@@ -570,6 +704,9 @@ mod tests {
         std::fs::write(proj.join("newdir/b.txt"), "2").unwrap();
         std::fs::write(proj.join("newdir/.env"), "KEY=1").unwrap();
         std::fs::write(proj.join(".env"), "TOP=1").unwrap();
+        // Secrets inside innocently named files.
+        std::fs::write(proj.join("settings.json"), "{\"apiKey\": \"abcd1234efgh5678ijkl9012\"}").unwrap();
+        std::fs::write(proj.join("notes.txt"), "-----BEGIN OPENSSH PRIVATE KEY-----\nxx").unwrap();
         // A file whose name is a glob that would match the secret above if pathspecs were not literal.
         std::fs::write(proj.join("[.]env"), "not a secret").unwrap();
         std::fs::write(proj.join("a.txt"), "changed").unwrap();
@@ -584,7 +721,10 @@ mod tests {
         );
         let mut left = c.left_out.clone();
         left.sort();
-        assert_eq!(left, ["proj/.env", "proj/newdir/.env"]);
+        assert_eq!(
+            left,
+            ["proj/.env", "proj/newdir/.env", "proj/notes.txt", "proj/settings.json"]
+        );
         assert_eq!(changes(&proj).await.unwrap(), c, "stable until something changes");
         std::fs::write(proj.join("a.txt"), "changed again").unwrap();
         assert_ne!(changes(&proj).await.unwrap().fingerprint, c.fingerprint);
