@@ -140,6 +140,25 @@ impl Client {
         self.call("getMe", json!({}), Duration::from_secs(20)).await
     }
 
+    /// Replace the bot's command menu, clearing menus left by other programs in broader scopes.
+    pub async fn set_commands(&self, commands: &[(&str, &str)]) -> Result<(), Error> {
+        let list: Vec<Value> = commands
+            .iter()
+            .map(|(c, d)| json!({ "command": c, "description": d }))
+            .collect();
+        for scope in ["all_private_chats", "all_group_chats", "all_chat_administrators"] {
+            self.call::<Value>(
+                "deleteMyCommands",
+                json!({ "scope": { "type": scope } }),
+                Duration::from_secs(20),
+            )
+            .await?;
+        }
+        self.call::<Value>("setMyCommands", json!({ "commands": list }), Duration::from_secs(20))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn get_webhook_info(&self) -> Result<WebhookInfo, Error> {
         self.call("getWebhookInfo", json!({}), Duration::from_secs(20)).await
     }

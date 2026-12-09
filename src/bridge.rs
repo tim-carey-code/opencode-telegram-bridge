@@ -12,6 +12,15 @@ use crate::opencode::{self, TurnResult};
 use crate::store::{self, Prompt, State, Store};
 use crate::telegram::{self, Update};
 
+/// The command menu shown in Telegram when you type "/".
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("btw", "Side question from the current context, kept out of history"),
+    ("status", "Is a turn running, and how many prompts are waiting"),
+    ("stop", "Interrupt the current turn"),
+    ("new", "Start a fresh session (only when idle)"),
+    ("help", "What this bot can do"),
+];
+
 const HELP: &str = "Send any text to queue it as a prompt for OpenCode.\n\n\
 /btw <question> - side question from the session's current context; not added to its history\n\
 /status - whether a turn is running and how many prompts are waiting\n\
@@ -118,6 +127,11 @@ impl Bridge {
             _ => anyhow::anyhow!("Telegram check failed: {e}"),
         })?;
         info!(bot = me.username.as_deref().unwrap_or("?"), "Telegram bot token OK");
+
+        // Replace any command menu another program registered for this bot.
+        if let Err(e) = self.tg.set_commands(COMMANDS).await {
+            warn!("could not update the bot's command menu: {e}");
+        }
 
         let hook = self
             .tg

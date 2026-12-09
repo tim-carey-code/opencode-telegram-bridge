@@ -84,6 +84,14 @@ async fn setup_with(db: &std::path::Path, extra: &str) -> (Arc<Bridge>, MockServ
         .respond_with(ok(json!({"message_id": 1})))
         .mount(&tg)
         .await;
+    Mock::given(path("/bot123:test-token/setMyCommands"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/deleteMyCommands"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
     Mock::given(path("/bot123:test-token/sendChatAction"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
@@ -197,6 +205,23 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
             .any(|r| r["action"] == "edit" && r["effect"] == "deny")
     );
     assert!(body["id"].as_str().unwrap().starts_with("ses_"));
+
+    // The command menu is replaced with the bridge's own commands.
+    let menu = tg
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path().ends_with("/setMyCommands"))
+        .expect("setMyCommands called");
+    let menu: Value = serde_json::from_slice(&menu.body).unwrap();
+    let names: Vec<_> = menu["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["btw", "status", "stop", "new", "help"]);
 
     // Strangers and groups are ignored silently.
     bridge
