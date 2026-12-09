@@ -16,6 +16,7 @@ pub enum State {
     Active,
     Done,
     Failed,
+    Cancelled,
 }
 
 impl State {
@@ -25,6 +26,7 @@ impl State {
             State::Active => "active",
             State::Done => "done",
             State::Failed => "failed",
+            State::Cancelled => "cancelled",
         }
     }
 
@@ -33,6 +35,7 @@ impl State {
             "queued" => State::Queued,
             "active" => State::Active,
             "done" => State::Done,
+            "cancelled" => State::Cancelled,
             _ => State::Failed,
         }
     }
@@ -98,6 +101,17 @@ CREATE TABLE IF NOT EXISTS kv (
 
 pub const KEY_SESSION: &str = "session_id";
 pub const KEY_OFFSET: &str = "telegram_offset";
+/// The project directory the current session belongs to.
+pub const KEY_PROJECT: &str = "project_dir";
+/// `/model` override as `provider/model`.
+pub const KEY_MODEL: &str = "model";
+/// `/effort` override (a model variant).
+pub const KEY_EFFORT: &str = "effort";
+
+/// The kv key remembering the session of one project directory.
+pub fn session_key(dir: &str) -> String {
+    format!("session:{dir}")
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -257,8 +271,42 @@ impl Store {
         })
     }
 
-    /// Replace the session only if nothing is active or queued, atomically with that check.
-    pub fn replace_session_if_idle(&self, new_session: &str) -> Result<bool> {
+    /// Prompts not yet finished: the active one first, then the queue in order.
+    pub fn pending(&self) -> Result<Vec<Prompt>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM prompts WHERE state IN ('active','queued')
+                 ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, id"
+            ))?;
+            stmt.query_map([], row_to_prompt)?.collect()
+        })
+    }
+
+    /// Cancel a prompt only while it is still queued. Returns false if it already started or finished.
+    pub fn cancel_queued(&self, id: i64) -> Result<bool> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE prompts SET state = 'cancelled', updated_at = ?2 WHERE id = ?1 AND state = 'queued'",
+                params![id, now_ms()],
+            )
+            .map(|n| n == 1)
+        })
+    }
+
+    /// The most recent prompt that ran to an end (done or failed).
+    pub fn last_finished(&self) -> Result<Option<Prompt>> {
+        self.with(|conn| {
+            conn.query_row(
+                &format!("SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') ORDER BY id DESC LIMIT 1"),
+                [],
+                row_to_prompt,
+            )
+            .optional()
+        })
+    }
+
+    /// Set several keys only if nothing is active or queued, atomically with that check.
+    pub fn set_if_idle(&self, pairs: &[(&str, &str)]) -> Result<bool> {
         self.with(|conn| {
             let tx = conn.transaction()?;
             let busy: i64 = tx.query_row(
@@ -269,13 +317,19 @@ impl Store {
             if busy > 0 {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![KEY_SESSION, new_session],
-            )?;
+            for (k, v) in pairs {
+                tx.execute(
+                    "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![k, v],
+                )?;
+            }
             tx.commit()?;
             Ok(true)
         })
+    }
+
+    pub fn delete(&self, key: &str) -> Result<()> {
+        self.with(|conn| conn.execute("DELETE FROM kv WHERE key = ?1", [key]).map(|_| ()))
     }
 }
 
@@ -381,14 +435,33 @@ mod tests {
     }
 
     #[test]
-    fn replace_session_only_when_idle() {
+    fn pending_cancel_and_last_finished() {
         let s = Store::open_in_memory().unwrap();
-        s.set(KEY_SESSION, "ses_old").unwrap();
-        let p = s.enqueue(1, 1, 1, "x").unwrap().prompt;
-        assert!(!s.replace_session_if_idle("ses_new").unwrap());
-        assert_eq!(s.get(KEY_SESSION).unwrap().as_deref(), Some("ses_old"));
-        s.finish(p.id, State::Done, None).unwrap();
-        assert!(s.replace_session_if_idle("ses_new").unwrap());
-        assert_eq!(s.get(KEY_SESSION).unwrap().as_deref(), Some("ses_new"));
+        let a = s.enqueue(1, 1, 1, "a").unwrap().prompt;
+        let b = s.enqueue(2, 1, 2, "b").unwrap().prompt;
+        let c = s.enqueue(3, 1, 3, "c").unwrap().prompt;
+        s.mark_active(a.id, "ses").unwrap();
+        let ids: Vec<_> = s.pending().unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(ids, [a.id, b.id, c.id]);
+        assert!(!s.cancel_queued(a.id).unwrap(), "active prompts can't be cancelled");
+        assert!(s.cancel_queued(b.id).unwrap());
+        assert!(!s.cancel_queued(b.id).unwrap());
+        assert_eq!(s.next().unwrap().unwrap().id, a.id);
+        assert_eq!(
+            s.counts().unwrap(),
+            Counts {
+                active: true,
+                waiting: 1
+            }
+        );
+        assert_eq!(s.last_finished().unwrap(), None, "cancelled prompts don't count");
+        s.finish(a.id, State::Failed, Some("x")).unwrap();
+        assert_eq!(s.last_finished().unwrap().unwrap().text, "a");
+        assert!(!s.set_if_idle(&[("k", "v")]).unwrap(), "c is still queued");
+        s.finish(c.id, State::Done, None).unwrap();
+        assert!(s.set_if_idle(&[("k", "v"), ("k2", "v2")]).unwrap());
+        assert_eq!(s.get("k2").unwrap().as_deref(), Some("v2"));
+        s.delete("k").unwrap();
+        assert_eq!(s.get("k").unwrap(), None);
     }
 }

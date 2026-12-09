@@ -84,6 +84,9 @@ struct OpenCodeFile {
     #[serde(default = "default_btw")]
     btw_during_turn: bool,
     permissions: Option<Vec<PermissionRule>>,
+    /// Extra projects for `/project`, by name.
+    #[serde(default)]
+    projects: std::collections::BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +169,8 @@ pub struct OpenCodeConfig {
     pub model: Option<ModelRef>,
     pub btw_during_turn: bool,
     pub permissions: Vec<PermissionRule>,
+    /// Projects `/project` can switch between, `project_dir` first.
+    pub projects: Vec<(String, PathBuf)>,
 }
 
 /// Where credentials come from. Abstracted so tests don't touch the real environment.
@@ -293,6 +298,30 @@ impl Config {
             bail!("opencode.agent must not be empty");
         }
 
+        let mut projects = vec![(
+            project_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".into()),
+            project_dir.clone(),
+        )];
+        for (name, dir) in &file.opencode.projects {
+            let dir = expand_home(dir, env);
+            if !dir.is_absolute() {
+                bail!("opencode.projects.{name} must be an absolute path");
+            }
+            if name.trim().is_empty() || name.contains(char::is_whitespace) {
+                bail!("project names must be single words (got {name:?})");
+            }
+            if dir == project_dir {
+                projects[0].0 = name.clone();
+            } else if projects.iter().any(|(n, _)| n == name) {
+                bail!("duplicate project name {name:?}");
+            } else {
+                projects.push((name.clone(), dir));
+            }
+        }
+
         let token = resolve_secret(
             env,
             BOT_TOKEN_CREDENTIAL,
@@ -342,6 +371,7 @@ impl Config {
                 }),
                 btw_during_turn: file.opencode.btw_during_turn,
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
+                projects,
             },
             database,
         })
@@ -439,6 +469,27 @@ mod tests {
         let text = include_str!("../examples/config.example.toml");
         let cfg = Config::parse(text, &env(&[(BOT_TOKEN_ENV, "1:a"), ("HOME", "/h")])).unwrap();
         assert_eq!(cfg.opencode.permissions, default_permissions());
+    }
+
+    #[test]
+    fn projects_list_starts_with_project_dir() {
+        let text = MINIMAL.replace(
+            "project_dir = \"/srv/project\"",
+            "project_dir = \"/srv/project\"\n[opencode.projects]\nmain = \"/srv/project\"\nother = \"~/code/other\"",
+        );
+        let cfg = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a"), ("HOME", "/h")])).unwrap();
+        assert_eq!(
+            cfg.opencode.projects,
+            vec![
+                ("main".to_string(), PathBuf::from("/srv/project")),
+                ("other".to_string(), PathBuf::from("/h/code/other"))
+            ]
+        );
+        let cfg = Config::parse(MINIMAL, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
+        assert_eq!(
+            cfg.opencode.projects,
+            vec![("project".to_string(), PathBuf::from("/srv/project"))]
+        );
     }
 
     #[test]

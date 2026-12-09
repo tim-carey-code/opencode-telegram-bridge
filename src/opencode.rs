@@ -68,7 +68,6 @@ pub struct Client {
     base: String,
     username: String,
     password: Option<Secret>,
-    directory: String,
 }
 
 /// A message from `GET /api/session/{id}/message`, reduced to what the bridge reads.
@@ -110,6 +109,15 @@ struct Cursor {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
+    pub model: Option<SessionModel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionModel {
+    pub id: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,9 +127,30 @@ pub struct ModelInfo {
     pub model_id: Option<String>,
     #[serde(rename = "providerID")]
     pub provider_id: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub variants: Vec<VariantInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VariantInfo {
+    pub id: String,
 }
 
 impl ModelInfo {
+    /// The model ID to put in a `Model.Ref`.
+    pub fn ref_id(&self) -> &str {
+        self.model_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn effort_levels(&self) -> Vec<&str> {
+        self.variants
+            .iter()
+            .map(|v| v.id.as_str())
+            .filter(|v| *v != "default")
+            .collect()
+    }
+
     pub fn matches(&self, m: &ModelRef) -> bool {
         self.provider_id == m.provider_id && (self.id == m.id || self.model_id.as_deref() == Some(m.id.as_str()))
     }
@@ -149,7 +178,6 @@ impl Client {
             base: cfg.url.clone(),
             username: cfg.username.clone(),
             password: cfg.password.clone(),
-            directory: cfg.project_dir.to_string_lossy().into_owned(),
         })
     }
 
@@ -195,38 +223,38 @@ impl Client {
     const SHORT: Duration = Duration::from_secs(30);
 
     /// `GET /api/agent` in the project directory. Checks auth, the directory and the agent list in one call.
-    pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, Error> {
+    pub async fn list_agents(&self, dir: &str) -> Result<Vec<AgentInfo>, Error> {
         #[derive(Deserialize)]
         struct R {
             data: Vec<AgentInfo>,
         }
         let req = self
             .request(reqwest::Method::GET, "/api/agent")
-            .query(&[("location[directory]", self.directory.as_str())]);
+            .query(&[("location[directory]", dir)]);
         Ok(self.json::<R>(req, Self::SHORT).await?.data)
     }
 
     /// `GET /api/model`: chat models available in the project directory.
-    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, Error> {
+    pub async fn list_models(&self, dir: &str) -> Result<Vec<ModelInfo>, Error> {
         #[derive(Deserialize)]
         struct R {
             data: Vec<ModelInfo>,
         }
         let req = self
             .request(reqwest::Method::GET, "/api/model")
-            .query(&[("location[directory]", self.directory.as_str())]);
+            .query(&[("location[directory]", dir)]);
         Ok(self.json::<R>(req, Self::SHORT).await?.data)
     }
 
     /// `GET /api/model/default`: the model a session without its own selection uses.
-    pub async fn default_model(&self) -> Result<Option<ModelInfo>, Error> {
+    pub async fn default_model(&self, dir: &str) -> Result<Option<ModelInfo>, Error> {
         #[derive(Deserialize)]
         struct R {
             data: Option<ModelInfo>,
         }
         let req = self
             .request(reqwest::Method::GET, "/api/model/default")
-            .query(&[("location[directory]", self.directory.as_str())]);
+            .query(&[("location[directory]", dir)]);
         Ok(self.json::<R>(req, Self::SHORT).await?.data)
     }
 
@@ -241,6 +269,7 @@ impl Client {
     /// `POST /api/session` pinned to the project directory. Passing `id` makes retries safe.
     pub async fn create_session(
         &self,
+        dir: &str,
         id: &str,
         title: &str,
         agent: &str,
@@ -251,7 +280,7 @@ impl Client {
             "id": id,
             "title": title,
             "agent": agent,
-            "location": { "directory": self.directory },
+            "location": { "directory": dir },
             "permissions": permissions,
             "metadata": { "createdBy": "opencode-telegram" },
         });
@@ -358,6 +387,14 @@ impl Client {
             &format!("/api/experimental/session/{session}/wait"),
         );
         self.send(req, timeout).await.map(|_| ())
+    }
+
+    /// `POST /api/session/{id}/compact` with `delivery: queue`: summarise the history once current work ends.
+    pub async fn compact(&self, session: &str, message_id: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/compact"))
+            .json(&json!({ "id": message_id, "delivery": "queue" }));
+        self.send(req, Self::SHORT).await.map(|_| ())
     }
 
     /// `POST /api/session/{id}/interrupt`. Returns whether a running turn was stopped.

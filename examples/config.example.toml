@@ -65,6 +65,11 @@ btw_during_turn = true
 # resource = "*"
 # effect = "deny"
 
+# Other projects /project can switch between, by name. project_dir above is
+# always the first. Each project keeps its own session.
+# [opencode.projects]
+# other = "/home/YOU/Projects/OTHER-PROJECT"
+
 [storage]
 # SQLite queue. Defaults to $STATE_DIRECTORY/queue.sqlite3 under systemd,
 # otherwise ~/.local/state/opencode-telegram/queue.sqlite3.

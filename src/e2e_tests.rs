@@ -221,7 +221,8 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
         .iter()
         .map(|c| c["command"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["btw", "status", "stop", "new", "help"]);
+    assert_eq!(names.len(), crate::bridge::COMMANDS.len());
+    assert!(names.contains(&"effort") && names.contains(&"queue"));
 
     // Strangers and groups are ignored silently.
     bridge
@@ -375,5 +376,161 @@ async fn configured_model_is_checked_and_pinned_on_the_session() {
     assert!(
         err.contains("anthropic/claude-x") && err.contains("opencode/big-pickle"),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn queue_cancel_retry_model_effort_compact_and_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("q.sqlite3");
+    let extra = "[opencode.projects]\nother = \"/srv/other\"";
+    let (bridge, tg, oc, _fake) = setup_with(&db, extra).await;
+    let models = json!({"data": [
+        {"id": "claude-sonnet-5-5", "modelID": "claude-sonnet-5-5", "providerID": "anthropic", "name": "Claude Sonnet 5.5",
+         "variants": [{"id": "default"}, {"id": "low"}, {"id": "medium"}, {"id": "high"}]},
+        {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Claude Haiku 5.5",
+         "variants": [{"id": "default"}, {"id": "low"}, {"id": "high"}]}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/model"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/compact"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    let send = async |id: i64, text: &str| {
+        bridge
+            .handle_update(update(id, USER, USER, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+
+    // Queue three prompts (no worker running), list them, cancel the second.
+    for (i, t) in ["first", "second", "third"].iter().enumerate() {
+        send(100 + i as i64, t).await;
+    }
+    assert_eq!(
+        send(110, "/queue").await,
+        "1. first\n2. second\n3. third\n\nDrop a waiting prompt with /cancel <n>."
+    );
+    assert_eq!(send(111, "/cancel 2").await, "Cancelled: second");
+    assert!(send(112, "/cancel 9").await.starts_with("There is no waiting prompt 9"));
+    assert!(send(113, "/cancel").await.starts_with("Usage"));
+    assert_eq!(
+        send(114, "/queue").await,
+        "1. first\n2. third\n\nDrop a waiting prompt with /cancel <n>."
+    );
+
+    // /project refuses while busy; /retry with nothing finished.
+    assert!(send(115, "/project other").await.starts_with("Not switching"));
+    assert_eq!(send(116, "/retry").await, "Nothing to retry yet.");
+    let s = Store::open(&db).unwrap();
+    for p in s.pending().unwrap() {
+        s.finish(p.id, crate::store::State::Done, None).unwrap();
+    }
+    assert_eq!(send(117, "/retry").await, "Retrying: third\nNothing ahead of it.");
+    for p in s.pending().unwrap() {
+        s.finish(p.id, crate::store::State::Done, None).unwrap();
+    }
+
+    // /model and /effort.
+    let model_posts = async || -> Vec<Value> {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path() == "/api/session/ses_test/model")
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    };
+    assert!(send(120, "/model claude").await.starts_with("Several models match"));
+    assert!(
+        send(121, "/model haiku")
+            .await
+            .starts_with("Switched to anthropic/claude-haiku-5-5.")
+    );
+    assert_eq!(
+        model_posts().await.last().unwrap()["model"],
+        json!({"id": "claude-haiku-5-5", "providerID": "anthropic"})
+    );
+    assert_eq!(
+        s.get(crate::store::KEY_MODEL).unwrap().as_deref(),
+        Some("anthropic/claude-haiku-5-5")
+    );
+    // The fake session reports no model, so /effort works from the /model choice via OpenCode's default...
+    Mock::given(method("GET"))
+        .and(path("/api/session/ses_test"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test",
+            "model": {"id": "claude-haiku-5-5", "providerID": "anthropic", "variant": "default"}}})),
+        )
+        .with_priority(1)
+        .mount(&oc)
+        .await;
+    assert!(
+        send(122, "/effort")
+            .await
+            .starts_with("Effort: default (anthropic/claude-haiku-5-5)\nLevels: low, high")
+    );
+    assert!(send(123, "/effort medium").await.contains("isn't a level"));
+    assert_eq!(
+        send(124, "/effort low").await,
+        "Effort set to low for anthropic/claude-haiku-5-5."
+    );
+    assert_eq!(model_posts().await.last().unwrap()["model"]["variant"], "low");
+    assert_eq!(s.get(crate::store::KEY_EFFORT).unwrap().as_deref(), Some("low"));
+
+    // /compact goes to OpenCode with queue delivery.
+    assert!(send(125, "/compact").await.starts_with("Compaction requested"));
+    let compact = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/session/ses_test/compact")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&compact.body).unwrap()["delivery"],
+        "queue"
+    );
+
+    // /project lists and switches; the new session is created in the other directory.
+    assert!(send(126, "/project").await.contains("• other (/srv/other)"));
+    assert!(send(127, "/project nope").await.starts_with("No project named"));
+    assert!(
+        send(128, "/project other")
+            .await
+            .starts_with("Switched to other (/srv/other), with a new session.")
+    );
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(created.last().unwrap()["location"]["directory"], "/srv/other");
+    assert_eq!(
+        created.last().unwrap()["model"]["variant"],
+        "low",
+        "new sessions keep /model and /effort"
+    );
+    assert_eq!(s.get(crate::store::KEY_PROJECT).unwrap().as_deref(), Some("/srv/other"));
+    assert!(
+        send(129, "/project p")
+            .await
+            .starts_with("Switched to p (/srv/p), resuming its session.")
     );
 }

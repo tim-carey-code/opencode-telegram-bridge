@@ -19,6 +19,13 @@ dedicated, persistent session pinned to a configured project directory.
 | `/status` | Whether a turn is running and how many prompts are waiting. |
 | `/stop` | Interrupts the current turn. The next queued prompt starts once OpenCode records the turn's end. |
 | `/new` | Starts a fresh session, only when the bridge is idle and the queue is empty. |
+| `/queue` | Lists the running prompt and the waiting ones, numbered. |
+| `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
+| `/retry` | Queues the last finished prompt again. |
+| `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
+| `/effort [level\|default]` | Shows or sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
+| `/project [name]` | Lists the configured projects or switches to one (only when idle). Each project keeps its own session. |
 
 ## Build
 

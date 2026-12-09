@@ -1,0 +1,362 @@
+//! Queue and session management commands: /queue, /cancel, /retry, /model, /effort, /compact, /project.
+
+use anyhow::Result;
+use tracing::warn;
+
+use super::Bridge;
+use crate::config::ModelRef;
+use crate::opencode::ModelInfo;
+use crate::store::{self, State};
+
+/// A one-line preview of a prompt.
+fn preview(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut out: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 || text.lines().nth(1).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn label_of(m: &ModelRef) -> String {
+    format!("{}/{}", m.provider_id, m.id)
+}
+
+/// Pick a model from `/model <query>`: an exact `provider/model` match wins, then a unique
+/// case-insensitive substring match on the label or display name.
+pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a ModelInfo, Vec<&'a ModelInfo>> {
+    let q = query.to_lowercase();
+    if let Some(m) = models.iter().find(|m| m.label().to_lowercase() == q) {
+        return Ok(m);
+    }
+    if let Some(m) = models.iter().find(|m| m.ref_id().to_lowercase() == q) {
+        return Ok(m);
+    }
+    let hits: Vec<_> = models
+        .iter()
+        .filter(|m| {
+            m.label().to_lowercase().contains(&q) || m.name.as_deref().unwrap_or("").to_lowercase().contains(&q)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        _ => Err(hits),
+    }
+}
+
+impl Bridge {
+    pub(super) fn queue_text(&self) -> Result<String> {
+        let pending = self.store.pending()?;
+        if pending.is_empty() {
+            return Ok("Nothing is running or waiting.".into());
+        }
+        let mut lines = Vec::new();
+        let mut n = 0;
+        for p in &pending {
+            match p.state {
+                State::Active => lines.push(format!("▶ running: {}", preview(&p.text))),
+                _ => {
+                    n += 1;
+                    lines.push(format!("{n}. {}", preview(&p.text)));
+                }
+            }
+        }
+        if n > 0 {
+            lines.push(String::new());
+            lines.push("Drop a waiting prompt with /cancel <n>.".into());
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub(super) fn cancel(&self, arg: &str) -> Result<String> {
+        let Ok(n) = arg.trim().trim_start_matches('#').parse::<usize>() else {
+            return Ok("Usage: /cancel <n>, where n is the prompt's number in /queue.".into());
+        };
+        let waiting: Vec<_> = self
+            .store
+            .pending()?
+            .into_iter()
+            .filter(|p| p.state == State::Queued)
+            .collect();
+        let Some(p) = n.checked_sub(1).and_then(|i| waiting.get(i)) else {
+            return Ok(format!(
+                "There is no waiting prompt {n}. {} waiting; see /queue.",
+                waiting.len()
+            ));
+        };
+        if self.store.cancel_queued(p.id)? {
+            Ok(format!("Cancelled: {}", preview(&p.text)))
+        } else {
+            Ok("That prompt has already started. Use /stop to interrupt it.".into())
+        }
+    }
+
+    pub(super) fn retry(&self, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
+        let Some(last) = self.store.last_finished()? else {
+            return Ok("Nothing to retry yet.".into());
+        };
+        let q = self.store.enqueue(update_id, chat, tg_message_id, &last.text)?;
+        self.wake.notify_one();
+        let place = match q.ahead {
+            0 => "Nothing ahead of it.".to_string(),
+            1 => "1 prompt ahead of it.".to_string(),
+            n => format!("{n} prompts ahead of it."),
+        };
+        Ok(format!("Retrying: {}\n{place}", preview(&last.text)))
+    }
+
+    pub(super) async fn model_cmd(&self, arg: &str) -> String {
+        match self.model_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/model failed: {e:#}"),
+        }
+    }
+
+    async fn model_inner(&self, arg: &str) -> Result<String> {
+        let dir = self.current_dir()?;
+        let session = self.current_session()?;
+        if arg.is_empty() {
+            let current = self.session_model(&session, &dir).await?;
+            let Some(m) = current else {
+                return Ok("No model is set and OpenCode reports no default.".into());
+            };
+            let effort = m.variant.as_deref().unwrap_or("default");
+            return Ok(format!(
+                "Model: {}\nEffort: {effort}\n\nSwitch with /model <name> (for example /model haiku), or /model default for the configured one.",
+                label_of(&m)
+            ));
+        }
+        if arg.eq_ignore_ascii_case("default") || arg.eq_ignore_ascii_case("reset") {
+            self.store.delete(store::KEY_MODEL)?;
+            self.store.delete(store::KEY_EFFORT)?;
+            self.apply_model(&session, &dir).await?;
+            let now = self.session_model(&session, &dir).await?;
+            return Ok(format!(
+                "Back to the configured model: {}.",
+                now.map(|m| label_of(&m)).unwrap_or_else(|| "OpenCode's default".into())
+            ));
+        }
+        let models = self.oc.list_models(&dir).await?;
+        let chosen = match find_model(&models, arg) {
+            Ok(m) => m,
+            Err(hits) if hits.is_empty() => {
+                return Ok(format!(
+                    "No available model matches {arg:?}. Try a provider/model name."
+                ));
+            }
+            Err(hits) => {
+                let mut names: Vec<_> = hits.iter().map(|m| m.label()).collect();
+                names.sort();
+                names.dedup();
+                let more = names.len().saturating_sub(15);
+                names.truncate(15);
+                let mut text = format!("Several models match {arg:?}:\n{}", names.join("\n"));
+                if more > 0 {
+                    text.push_str(&format!("\n…and {more} more"));
+                }
+                text.push_str("\n\nSend /model with the full provider/model name.");
+                return Ok(text);
+            }
+        };
+        let label = format!("{}/{}", chosen.provider_id, chosen.ref_id());
+        if let Some(effort) = self.store.get(store::KEY_EFFORT)?
+            && !chosen.effort_levels().contains(&effort.as_str())
+        {
+            self.store.delete(store::KEY_EFFORT)?;
+        }
+        self.store.set(store::KEY_MODEL, &label)?;
+        self.apply_model(&session, &dir).await?;
+        let running = self.oc.is_running(&session).await.unwrap_or(false);
+        let mut text = format!("Switched to {label}.");
+        if running {
+            text.push_str(" It applies from the running turn's next model call.");
+        }
+        let levels = chosen.effort_levels();
+        if !levels.is_empty() {
+            text.push_str(&format!("\nEffort levels: {}", levels.join(", ")));
+        }
+        Ok(text)
+    }
+
+    pub(super) async fn effort_cmd(&self, arg: &str) -> String {
+        match self.effort_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/effort failed: {e:#}"),
+        }
+    }
+
+    async fn effort_inner(&self, arg: &str) -> Result<String> {
+        let dir = self.current_dir()?;
+        let session = self.current_session()?;
+        let Some(current) = self.session_model(&session, &dir).await? else {
+            return Ok("No model is set, so there is no effort to change. Pick one with /model.".into());
+        };
+        let models = self.oc.list_models(&dir).await?;
+        let info = models.iter().find(|m| m.matches(&current));
+        let levels: Vec<&str> = info.map(|m| m.effort_levels()).unwrap_or_default();
+        let level = arg.to_lowercase();
+        if level.is_empty() {
+            let now = current.variant.as_deref().unwrap_or("default");
+            if levels.is_empty() {
+                return Ok(format!("{} has no effort levels to choose from.", label_of(&current)));
+            }
+            return Ok(format!(
+                "Effort: {now} ({})\nLevels: {}\n\nSet with /effort <level>, or /effort default.",
+                label_of(&current),
+                levels.join(", ")
+            ));
+        }
+        if level == "default" || level == "reset" {
+            self.store.delete(store::KEY_EFFORT)?;
+            let m = ModelRef {
+                variant: None,
+                ..current
+            };
+            self.oc.set_model(&session, &m).await?;
+            return Ok(format!("Effort back to the default for {}.", label_of(&m)));
+        }
+        if !levels.contains(&level.as_str()) {
+            return Ok(if levels.is_empty() {
+                format!("{} has no effort levels to choose from.", label_of(&current))
+            } else {
+                format!(
+                    "{level:?} isn't a level for {}. Levels: {}",
+                    label_of(&current),
+                    levels.join(", ")
+                )
+            });
+        }
+        self.store.set(store::KEY_EFFORT, &level)?;
+        let m = ModelRef {
+            variant: Some(level.clone()),
+            ..current
+        };
+        self.oc.set_model(&session, &m).await?;
+        Ok(format!("Effort set to {level} for {}.", label_of(&m)))
+    }
+
+    pub(super) async fn compact(&self, update_id: i64) -> String {
+        let session = match self.current_session() {
+            Ok(s) => s,
+            Err(e) => return format!("/compact failed: {e:#}"),
+        };
+        match self.oc.compact(&session, &format!("msg_telegram_compact_{update_id}")).await {
+            Ok(()) => "Compaction requested. OpenCode summarises the session's history once current work ends, before the next prompt.".into(),
+            Err(e) => format!("/compact failed: {e}"),
+        }
+    }
+
+    pub(super) async fn project_cmd(&self, arg: &str) -> String {
+        match self.project_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/project failed: {e:#}"),
+        }
+    }
+
+    async fn project_inner(&self, arg: &str) -> Result<String> {
+        let projects = &self.cfg.opencode.projects;
+        let current = self.current_dir()?;
+        let list = || {
+            projects
+                .iter()
+                .map(|(name, dir)| {
+                    let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
+                    format!("{mark} {name} ({})", dir.display())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if arg.is_empty() {
+            let hint = if projects.len() > 1 {
+                "Switch with /project <name>."
+            } else {
+                "Add more under [opencode.projects] in the bridge config to switch between them."
+            };
+            return Ok(format!("Projects:\n{}\n\n{hint}", list()));
+        }
+        let Some((name, dir)) = projects.iter().find(|(n, _)| n.eq_ignore_ascii_case(arg)) else {
+            return Ok(format!("No project named {arg:?}.\n\nProjects:\n{}", list()));
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        if dir == current {
+            return Ok(format!("Already on {name}."));
+        }
+        let counts = self.store.counts()?;
+        if counts.active || counts.waiting > 0 {
+            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
+        }
+        if self.oc.is_running(&self.current_session()?).await.unwrap_or(false) {
+            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
+        }
+        // Each project keeps its own session; reuse it when it still exists.
+        let mut resumed = false;
+        let session = match self.store.get(&store::session_key(&dir))? {
+            Some(id) => match self.oc.get_session(&id).await {
+                Ok(_) => {
+                    resumed = true;
+                    id
+                }
+                Err(e) if e.is_not_found() => self.create_session(&dir).await?,
+                Err(e) => return Err(e.into()),
+            },
+            None => self.create_session(&dir).await?,
+        };
+        if !self.store.set_if_idle(&[
+            (store::KEY_SESSION, &session),
+            (store::KEY_PROJECT, &dir),
+            (&store::session_key(&dir), &session),
+        ])? {
+            return Ok("A prompt arrived meanwhile, so the project was not switched.".into());
+        }
+        if let Err(e) = self.apply_model(&session, &dir).await {
+            warn!("cannot apply the model in {dir}: {e:#}");
+        }
+        Ok(format!(
+            "Switched to {name} ({dir}), {} session.",
+            if resumed { "resuming its" } else { "with a new" }
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::parse_model_label as parse_label;
+
+    fn model(provider: &str, id: &str, name: &str) -> ModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "modelID": id, "providerID": provider, "name": name,
+            "variants": [{"id": "default"}, {"id": "low"}, {"id": "high"}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn finds_models_by_label_id_or_unique_substring() {
+        let models = vec![
+            model("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            model("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5"),
+            model("openai", "gpt-6.2-sol", "GPT-6.2 Sol"),
+        ];
+        assert_eq!(
+            find_model(&models, "anthropic/claude-haiku-5-5").unwrap().ref_id(),
+            "claude-haiku-5-5"
+        );
+        assert_eq!(find_model(&models, "gpt-6.2-sol").unwrap().provider_id, "openai");
+        assert_eq!(find_model(&models, "haiku").unwrap().ref_id(), "claude-haiku-5-5");
+        assert_eq!(find_model(&models, "Sonnet 5.5").unwrap().ref_id(), "claude-sonnet-5-5");
+        assert_eq!(find_model(&models, "claude").unwrap_err().len(), 2);
+        assert!(find_model(&models, "llama").unwrap_err().is_empty());
+        assert_eq!(models[0].effort_levels(), ["low", "high"]);
+    }
+
+    #[test]
+    fn previews_and_labels() {
+        assert_eq!(preview("short"), "short");
+        assert_eq!(preview("line one\nline two"), "line one…");
+        assert_eq!(preview(&"x".repeat(100)).chars().count(), 61);
+        let m = parse_label("ollama/qwen/qwen3:9b").unwrap();
+        assert_eq!((m.provider_id.as_str(), m.id.as_str()), ("ollama", "qwen/qwen3:9b"));
+        assert!(parse_label("nope").is_none());
+    }
+}

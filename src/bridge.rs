@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
-use crate::config::Config;
+use crate::config::{Config, ModelRef};
 use crate::opencode::{self, TurnResult};
 use crate::store::{self, Prompt, State, Store};
 use crate::telegram::{self, Update};
@@ -16,7 +16,14 @@ use crate::telegram::{self, Update};
 pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "Side question from the current context, kept out of history"),
     ("status", "Is a turn running, and how many prompts are waiting"),
+    ("queue", "List the running and waiting prompts"),
+    ("cancel", "Drop a waiting prompt: /cancel <n>"),
     ("stop", "Interrupt the current turn"),
+    ("retry", "Run the last finished prompt again"),
+    ("model", "Show or switch the model: /model <name>"),
+    ("effort", "Show or set reasoning effort: /effort <level>"),
+    ("compact", "Summarise the session's history to keep it small"),
+    ("project", "Show or switch the project: /project <name>"),
     ("new", "Start a fresh session (only when idle)"),
     ("help", "What this bot can do"),
 ];
@@ -24,8 +31,17 @@ pub const COMMANDS: &[(&str, &str)] = &[
 const HELP: &str = "Send any text to queue it as a prompt for OpenCode.\n\n\
 /btw <question> - side question from the session's current context; not added to its history\n\
 /status - whether a turn is running and how many prompts are waiting\n\
+/queue - list the running and waiting prompts\n\
+/cancel <n> - drop waiting prompt n from /queue\n\
 /stop - interrupt the current turn\n\
+/retry - run the last finished prompt again\n\
+/model [name|default] - show or switch the model\n\
+/effort [level|default] - show or set reasoning effort\n\
+/compact - summarise the session's history\n\
+/project [name] - show or switch the project (only when idle)\n\
 /new - start a fresh session (only when idle and the queue is empty)";
+
+mod commands;
 
 pub struct Bridge {
     cfg: Config,
@@ -42,6 +58,13 @@ enum Command<'a> {
     Status,
     Stop,
     New,
+    Queue,
+    Cancel(&'a str),
+    Retry,
+    Model(&'a str),
+    Effort(&'a str),
+    Compact,
+    Project(&'a str),
     Help,
     Unknown(&'a str),
 }
@@ -62,6 +85,13 @@ fn parse_command(text: &str) -> Command<'_> {
         "status" => Command::Status,
         "stop" => Command::Stop,
         "new" => Command::New,
+        "queue" => Command::Queue,
+        "cancel" => Command::Cancel(args),
+        "retry" => Command::Retry,
+        "model" => Command::Model(args),
+        "effort" => Command::Effort(args),
+        "compact" => Command::Compact,
+        "project" => Command::Project(args),
         "help" | "start" => Command::Help,
         _ => Command::Unknown(name),
     }
@@ -71,6 +101,16 @@ fn parse_command(text: &str) -> Command<'_> {
 fn authorized(msg: &telegram::Message, allowed_user_id: i64) -> bool {
     let Some(from) = &msg.from else { return false };
     msg.chat.kind == "private" && !from.is_bot && from.id == allowed_user_id && msg.chat.id == allowed_user_id
+}
+
+/// Parse a `provider/model` label (model IDs may contain slashes; provider IDs don't).
+fn parse_model_label(label: &str) -> Option<ModelRef> {
+    let (provider, id) = label.split_once('/')?;
+    (!provider.is_empty() && !id.is_empty()).then(|| ModelRef {
+        provider_id: provider.to_string(),
+        id: id.to_string(),
+        variant: None,
+    })
 }
 
 fn new_session_id() -> String {
@@ -156,7 +196,7 @@ impl Bridge {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            agents = self.list_agents_checked().await?;
+            agents = self.list_agents_checked(&self.current_dir()?).await?;
             if !agents.is_empty() {
                 break;
             }
@@ -169,15 +209,16 @@ impl Bridge {
                 names.join(", ")
             );
         }
-        info!(url = %self.cfg.opencode.url, dir = %self.cfg.opencode.project_dir.display(), "OpenCode connection OK");
+        let dir = self.current_dir()?;
+        info!(url = %self.cfg.opencode.url, dir = %dir, "OpenCode connection OK");
 
         let session = self.ensure_session().await?;
-        self.apply_model(&session).await?;
+        self.apply_model(&session, &dir).await?;
         Ok(())
     }
 
-    async fn list_agents_checked(&self) -> Result<Vec<opencode::AgentInfo>> {
-        self.oc.list_agents().await.map_err(|e| {
+    async fn list_agents_checked(&self, dir: &str) -> Result<Vec<opencode::AgentInfo>> {
+        self.oc.list_agents(dir).await.map_err(|e| {
             if e.is_unauthorized() {
                 anyhow::anyhow!(
                     "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
@@ -190,19 +231,50 @@ impl Bridge {
         })
     }
 
-    /// Pin the configured model on the session (also on a session created before the model was configured),
+    /// The model the session should use: a `/model` override, else the configured model,
+    /// with a `/effort` override as its variant.
+    fn wanted_model(&self) -> Result<Option<ModelRef>> {
+        let mut want = match self.store.get(store::KEY_MODEL)? {
+            Some(label) => parse_model_label(&label),
+            None => None,
+        }
+        .or_else(|| self.cfg.opencode.model.clone());
+        if let (Some(m), Some(effort)) = (want.as_mut(), self.store.get(store::KEY_EFFORT)?) {
+            m.variant = Some(effort);
+        }
+        Ok(want)
+    }
+
+    /// Pin the wanted model on the session (also on a session created before it was chosen),
     /// or log which default model OpenCode will use.
-    async fn apply_model(&self, session: &str) -> Result<()> {
-        let Some(want) = &self.cfg.opencode.model else {
-            match self.oc.default_model().await {
+    async fn apply_model(&self, session: &str, dir: &str) -> Result<()> {
+        let Some(want) = self.wanted_model()? else {
+            if let Some(effort) = self.store.get(store::KEY_EFFORT)? {
+                // Effort without a chosen model: keep the session's own model, change its variant.
+                if let Some(mut m) = self.session_model(session, dir).await? {
+                    m.variant = Some(effort);
+                    self.oc
+                        .set_model(session, &m)
+                        .await
+                        .context("cannot set the session model")?;
+                }
+                return Ok(());
+            }
+            match self.oc.default_model(dir).await {
                 Ok(Some(m)) => info!(model = %m.label(), "no model configured; OpenCode's default applies"),
                 Ok(None) => warn!("no model configured and OpenCode reports no default model"),
                 Err(e) => warn!("cannot read OpenCode's default model: {e}"),
             }
             return Ok(());
         };
-        let models = self.oc.list_models().await.context("cannot list OpenCode models")?;
-        if !models.iter().any(|m| m.matches(want)) {
+        let models = self.oc.list_models(dir).await.context("cannot list OpenCode models")?;
+        if !models.iter().any(|m| m.matches(&want)) {
+            if self.store.get(store::KEY_MODEL)?.is_some() {
+                warn!(model = %format!("{}/{}", want.provider_id, want.id), "the /model choice is no longer available; using the configured model");
+                self.store.delete(store::KEY_MODEL)?;
+                self.store.delete(store::KEY_EFFORT)?;
+                return Box::pin(self.apply_model(session, dir)).await;
+            }
             let mut names: Vec<_> = models.iter().map(|m| m.label()).collect();
             names.sort();
             names.dedup();
@@ -214,19 +286,47 @@ impl Bridge {
             );
         }
         self.oc
-            .set_model(session, want)
+            .set_model(session, &want)
             .await
             .context("cannot set the session model")?;
-        info!(model = %format!("{}/{}", want.provider_id, want.id), "session model set");
+        info!(model = %format!("{}/{}", want.provider_id, want.id), effort = want.variant.as_deref().unwrap_or("default"), "session model set");
         Ok(())
     }
 
-    async fn create_session(&self) -> Result<String> {
+    /// The model the session uses now, falling back to OpenCode's default.
+    async fn session_model(&self, session: &str, dir: &str) -> Result<Option<ModelRef>> {
+        if let Some(m) = self.oc.get_session(session).await?.model {
+            return Ok(Some(ModelRef {
+                provider_id: m.provider_id,
+                id: m.id,
+                variant: m.variant.filter(|v| v != "default"),
+            }));
+        }
+        Ok(self.oc.default_model(dir).await?.map(|m| ModelRef {
+            provider_id: m.provider_id.clone(),
+            id: m.ref_id().to_string(),
+            variant: None,
+        }))
+    }
+
+    /// The project directory the current session belongs to.
+    fn current_dir(&self) -> Result<String> {
+        let projects = &self.cfg.opencode.projects;
+        if let Some(dir) = self.store.get(store::KEY_PROJECT)?
+            && projects.iter().any(|(_, d)| d.to_string_lossy() == dir)
+        {
+            return Ok(dir);
+        }
+        Ok(self.cfg.opencode.project_dir.to_string_lossy().into_owned())
+    }
+
+    async fn create_session(&self, dir: &str) -> Result<String> {
         let id = new_session_id();
         let o = &self.cfg.opencode;
+        let model = self.wanted_model()?;
         let info = self
             .oc
-            .create_session(&id, "Telegram", &o.agent, o.model.as_ref(), &o.permissions)
+            .create_session(dir, &id, "Telegram", &o.agent, model.as_ref(), &o.permissions)
             .await
             .context("cannot create OpenCode session")?;
         info!(session = %info.id, "created OpenCode session");
@@ -234,6 +334,14 @@ impl Bridge {
     }
 
     async fn ensure_session(&self) -> Result<String> {
+        let dir = self.current_dir()?;
+        if self.store.get(store::KEY_PROJECT)?.as_deref() != Some(dir.as_str()) {
+            // First start, or the project list changed: the stored session may belong elsewhere.
+            if self.store.get(store::KEY_PROJECT)?.is_some() {
+                self.store.delete(store::KEY_SESSION)?;
+            }
+            self.store.set(store::KEY_PROJECT, &dir)?;
+        }
         if let Some(id) = self.store.get(store::KEY_SESSION)? {
             match self.oc.get_session(&id).await {
                 Ok(_) => {
@@ -246,8 +354,9 @@ impl Bridge {
                 Err(e) => return Err(e).context("cannot read the persisted OpenCode session"),
             }
         }
-        let id = self.create_session().await?;
+        let id = self.create_session(&dir).await?;
         self.store.set(store::KEY_SESSION, &id)?;
+        self.store.set(&store::session_key(&dir), &id)?;
         Ok(id)
     }
 
@@ -358,6 +467,34 @@ impl Bridge {
                     this.reply_markdown(chat, mid, &text).await;
                 });
             }
+            Command::Queue => {
+                let text = self.queue_text()?;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Cancel(arg) => {
+                let text = self.cancel(arg)?;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Retry => {
+                let text = self.retry(update.update_id, chat, msg.message_id)?;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Model(arg) => {
+                let text = self.model_cmd(arg).await;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Effort(arg) => {
+                let text = self.effort_cmd(arg).await;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Compact => {
+                let text = self.compact(update.update_id).await;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Project(arg) => {
+                let text = self.project_cmd(arg).await;
+                self.reply(chat, mid, &text).await;
+            }
             Command::Help => self.reply(chat, mid, HELP).await,
             Command::Unknown(name) => {
                 self.reply(chat, mid, &format!("Unknown command /{name}.\n\n{HELP}"))
@@ -431,8 +568,12 @@ impl Bridge {
         if self.oc.is_running(&session).await.unwrap_or(false) {
             return Ok("OpenCode is still running a turn in this session. Try again once it ends.".into());
         }
-        let id = self.create_session().await?;
-        if self.store.replace_session_if_idle(&id)? {
+        let dir = self.current_dir()?;
+        let id = self.create_session(&dir).await?;
+        if self
+            .store
+            .set_if_idle(&[(store::KEY_SESSION, &id), (&store::session_key(&dir), &id)])?
+        {
             Ok("Started a fresh session.".into())
         } else {
             Ok("A prompt arrived meanwhile, so the current session was kept.".into())
