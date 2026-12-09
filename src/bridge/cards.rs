@@ -26,6 +26,8 @@ pub(super) enum Card {
     Models { provider: String, items: Vec<String> },
     /// Effort levels, `default` first.
     Effort { items: Vec<String> },
+    /// Project names, in config order.
+    Projects { items: Vec<String> },
     /// Session IDs, in `/sessions` order.
     Sessions { items: Vec<String> },
     /// Session IDs offered by "Close a session…".
@@ -329,6 +331,32 @@ impl Bridge {
         Ok(())
     }
 
+    /// `/projects`: one button per configured project (owner only, checked in `dispatch` and again on the tap).
+    pub(super) async fn projects_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let text = self.projects_text(who)?;
+        let current = self.current_dir(who)?;
+        let projects = &self.cfg.opencode.projects;
+        let names: Vec<String> = projects.iter().map(|(n, _)| n.clone()).collect();
+        let buttons = projects
+            .iter()
+            .enumerate()
+            .map(|(i, (name, dir))| {
+                let mark = if dir.to_string_lossy() == current { "✅ " } else { "" };
+                button(format!("{mark}{name}"), format!("c:j:{i}"))
+            })
+            .collect();
+        self.send_card(
+            who,
+            chat,
+            reply_to,
+            &text,
+            &rows(buttons, 2),
+            &Card::Projects { items: names },
+        )
+        .await;
+        Ok(())
+    }
+
     pub(super) async fn sessions_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
         let text = self.sessions_inner(who, "").await?;
         let dir = self.current_dir(who)?;
@@ -432,6 +460,22 @@ impl Bridge {
                     return self.stale(who, chat, message, stale).await;
                 };
                 let text = self.effort_inner(who, level).await?;
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Projects { items }, 'j') => {
+                if !who.is_owner() {
+                    return self
+                        .stale(who, chat, message, "Only the bot's owner can switch projects.")
+                        .await;
+                }
+                let Some(name) = items.get(n) else {
+                    return self.stale(who, chat, message, stale).await;
+                };
+                let text = match self.project_inner(who, name).await {
+                    Ok(t) => t,
+                    Err(e) => format!("/project failed: {e:#}"),
+                };
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
