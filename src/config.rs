@@ -167,6 +167,10 @@ struct OpenCodeFile {
     /// Extra folders the owner's build sessions may use besides the project folder, such as a git worktree folder.
     #[serde(default)]
     external_dirs: Vec<PathBuf>,
+    /// GitHub logins whose issues start the owner's `/spawn #N` session in build mode. Empty (the default): every
+    /// issue session starts in plan.
+    #[serde(default)]
+    build_issues_from: Vec<String>,
     /// Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
     #[serde(default = "default_stuck_after")]
     stuck_after_secs: u64,
@@ -397,6 +401,8 @@ pub struct OpenCodeConfig {
     pub stuck_after_secs: u64,
     pub owner_starts_in_build: bool,
     pub external_dirs: Vec<PathBuf>,
+    /// GitHub logins (lowercase) whose issues may seed an owner's session in build mode.
+    pub build_issues_from: Vec<String>,
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
     pub delete_acks: bool,
@@ -674,6 +680,13 @@ impl Config {
         }
         let owner_external_dirs = file.opencode.external_dirs.clone();
         check_dirs("opencode", &owner_external_dirs)?;
+        for login in &file.opencode.build_issues_from {
+            let ok =
+                !login.is_empty() && login.len() <= 39 && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if !ok {
+                bail!("opencode.build_issues_from: {login:?} is not a GitHub login");
+            }
+        }
 
         let token = if need_token {
             let token = resolve_secret(
@@ -787,6 +800,12 @@ impl Config {
                 stuck_after_secs: file.opencode.stuck_after_secs,
                 owner_starts_in_build: file.opencode.owner_starts_in_build,
                 external_dirs: owner_external_dirs,
+                build_issues_from: file
+                    .opencode
+                    .build_issues_from
+                    .iter()
+                    .map(|l| l.to_lowercase())
+                    .collect(),
                 progress_after_secs: file.opencode.progress_after_secs,
                 delete_acks: file.opencode.delete_acks,
                 max_parallel: file.opencode.max_parallel.max(1),
@@ -837,6 +856,28 @@ mod tests {
         [opencode]
         project_dir = "/srv/project"
     "#;
+
+    #[test]
+    fn build_issues_from_takes_github_logins_only() {
+        let e = env(&[(BOT_TOKEN_ENV, "123:abc"), ("HOME", "/home/u")]);
+        let ok = MINIMAL.replace("project_dir", "build_issues_from = [\"Tim-C\"]\n        project_dir");
+        assert_eq!(Config::parse(&ok, &e).unwrap().opencode.build_issues_from, ["tim-c"]);
+        assert!(
+            Config::parse(MINIMAL, &e)
+                .unwrap()
+                .opencode
+                .build_issues_from
+                .is_empty(),
+            "off by default"
+        );
+        for bad in ["", "a b", "*", "x/y"] {
+            let t = MINIMAL.replace(
+                "project_dir",
+                &format!("build_issues_from = [{bad:?}]\n        project_dir"),
+            );
+            assert!(Config::parse(&t, &e).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn project_names_that_differ_only_in_case_are_refused() {

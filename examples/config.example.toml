@@ -90,11 +90,14 @@ progress_after_secs = 10
 # start: OpenCode agents otherwise allow everything not listed (web tools, session search, subagents).
 
 # For people you trust with your machine (yourself): start new sessions in build mode, and let build sessions use
-# extra folders outside the project, such as a folder of git worktrees. Both are off by default. Schedules and
-# sessions started from a GitHub issue always start read-only. The same two keys exist per admin under
+# extra folders outside the project, such as a folder of git worktrees. Both are off by default. Schedules always
+# start read-only, and so do sessions started from a GitHub issue unless its author is listed in build_issues_from. The same two keys exist per admin under
 # [[telegram.users]] (`start_in_build`, `external_dirs`; extra folders need build = "full").
 # owner_starts_in_build = false
 # external_dirs = ["/home/YOU/Projects/worktrees"]
+# GitHub logins whose issues `/spawn #N` starts in build mode (doing the work, not planning it). Owner only, and
+# only when nobody else edited the issue. List only yourself; remove a login if that account is renamed.
+# build_issues_from = ["your-github-login"]
 
 # Other projects /project can switch between, by name. project_dir above is
 # always the first. Each project keeps its own session.

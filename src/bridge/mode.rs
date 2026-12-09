@@ -70,7 +70,7 @@ pub(super) fn asks_for_build(reply: &str) -> bool {
     .any(|p| text.contains(p))
 }
 
-pub(super) const BUILD_HINT: &str = "_Send /mode to switch this session to build._";
+pub(super) const BUILD_HINT: &str = "_Reply /mode to this answer to switch its session to build._";
 
 fn mode_name(build: bool) -> &'static str {
     if build { "🔨 build" } else { "📝 plan (read-only)" }
@@ -104,8 +104,27 @@ impl Bridge {
     }
 
     /// `/mode`, `/mode plan`, `/mode build`.
-    pub(super) async fn mode_cmd(&self, who: &Who, chat: i64, reply_to: Option<i64>, arg: &str) -> Result<()> {
-        let session = self.current_session(who)?;
+    pub(super) async fn mode_cmd(
+        &self,
+        who: &Who,
+        chat: i64,
+        reply_to: Option<i64>,
+        arg: &str,
+        picked: Option<String>,
+    ) -> Result<()> {
+        let session = match picked {
+            Some(s) if self.may_switch(who, &s).await => s,
+            Some(_) => {
+                self.reply_only(
+                    chat,
+                    reply_to,
+                    "That message's session isn't one of yours in this project.",
+                )
+                .await;
+                return Ok(());
+            }
+            None => self.current_session(who)?,
+        };
         match arg.trim().to_lowercase().as_str() {
             "" => {
                 if who.build_level() == BuildLevel::None {
