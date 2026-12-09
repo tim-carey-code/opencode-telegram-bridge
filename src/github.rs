@@ -56,6 +56,10 @@ async fn run(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    if bin == "git" {
+        // File names are data, never patterns: `[.]env` or `:(glob)**` must not pull in other files.
+        cmd.env("GIT_LITERAL_PATHSPECS", "1");
+    }
     let out = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
         Err(_) => bail!("{bin} took too long"),
         Ok(Err(_)) => bail!("cannot run {bin} (is it installed?)"),
@@ -167,10 +171,14 @@ pub fn looks_secret(path: &str) -> bool {
     }
     name == ".env"
         || name.starts_with(".env.")
+        || name == ".envrc"
         || name.ends_with(".env")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || name.starts_with("id_ecdsa")
+        || name.starts_with("id_dsa")
+        || name.starts_with("service-account")
+        || name.starts_with("kubeconfig")
         || [
             ".pem",
             ".key",
@@ -198,6 +206,14 @@ pub fn looks_secret(path: &str) -> bool {
         || name.contains("secret")
         || name.contains("token")
         || name.contains("password")
+        || name.contains("passwd")
+        || name.contains("apikey")
+        || name.contains("api_key")
+        || name.contains("api-key")
+        || name.contains("private")
+        || path
+            .split('/')
+            .any(|c| [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config"].contains(&c))
 }
 
 /// The repository's top folder for `dir` (the project folder may sit inside a larger repository).
@@ -281,6 +297,33 @@ pub async fn changes(dir: &Path) -> Result<Changes> {
     })
 }
 
+/// Local commits on the current branch that are not on `origin`'s branch of the same name. A pull request is built
+/// on top of HEAD, so anything committed locally but not pushed (an agent running `git commit`, say) would ride along
+/// unseen; the offer is refused until those are pushed or dropped.
+pub async fn unpushed_commits(dir: &Path) -> Result<usize> {
+    let top = top_of(dir).await?;
+    let base = run("git", &top, &["rev-parse", "--abbrev-ref", "HEAD"], &[], false)
+        .await?
+        .trim()
+        .to_string();
+    let remote_ref = format!("refs/remotes/origin/{base}");
+    if run(
+        "git",
+        &top,
+        &["rev-parse", "--verify", "--quiet", &remote_ref],
+        &[],
+        false,
+    )
+    .await
+    .is_err()
+    {
+        bail!("cannot tell which commits on {base} are pushed (no origin/{base} here)");
+    }
+    let range = format!("{remote_ref}..HEAD");
+    let n = run("git", &top, &["rev-list", "--count", &range], &[], false).await?;
+    Ok(n.trim().parse().unwrap_or(1))
+}
+
 /// Commit exactly `files` (from [`changes`]) as a new commit on top of HEAD, push it as branch `branch`, and open a
 /// pull request against the branch that is checked out. The working tree, the index and the checked-out branch are
 /// never touched: the commit is built in a temporary index, so a failed push loses nothing. Returns the PR's URL.
@@ -297,10 +340,24 @@ pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, title: &str, bod
         .await?
         .trim()
         .to_string();
+    let ahead = unpushed_commits(dir).await?;
+    if ahead > 0 {
+        bail!(
+            "{base} has {ahead} local commit(s) that are not pushed; push or drop them first so they don't ride along"
+        );
+    }
     if base.is_empty() || base == "HEAD" {
         bail!("the project is not on a branch (detached HEAD)");
     }
-    let index = std::env::temp_dir().join(format!("opencode-telegram-index-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let index = std::env::temp_dir().join(format!(
+        "opencode-telegram-index-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
     let _ = std::fs::remove_file(&index);
     let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.as_os_str())];
     let built = async {
@@ -506,18 +563,28 @@ mod tests {
         std::fs::write(proj.join(".gitignore"), "ignored.txt\n").unwrap();
         git(&outer, &["add", "-A"]);
         git(&outer, &["commit", "-m", "first"]);
+        git(&outer, &["push", "origin", "main"]);
         // Work: a new folder with two files (one secret-looking), an edit, a deletion, an ignored file, and a change
         // outside the project folder.
         std::fs::create_dir(proj.join("newdir")).unwrap();
         std::fs::write(proj.join("newdir/b.txt"), "2").unwrap();
         std::fs::write(proj.join("newdir/.env"), "KEY=1").unwrap();
+        std::fs::write(proj.join(".env"), "TOP=1").unwrap();
+        // A file whose name is a glob that would match the secret above if pathspecs were not literal.
+        std::fs::write(proj.join("[.]env"), "not a secret").unwrap();
         std::fs::write(proj.join("a.txt"), "changed").unwrap();
         std::fs::write(proj.join("ignored.txt"), "no").unwrap();
         std::fs::write(outer.join("elsewhere.txt"), "changed").unwrap();
         let c = changes(&proj).await.unwrap();
         let paths: Vec<_> = c.files.iter().map(|f| (f.path.as_str(), f.status.as_str())).collect();
-        assert_eq!(paths, [("proj/a.txt", "M"), ("proj/newdir/b.txt", "A")], "{c:?}");
-        assert_eq!(c.left_out, ["proj/newdir/.env"]);
+        assert_eq!(
+            paths,
+            [("proj/[.]env", "A"), ("proj/a.txt", "M"), ("proj/newdir/b.txt", "A")],
+            "{c:?}"
+        );
+        let mut left = c.left_out.clone();
+        left.sort();
+        assert_eq!(left, ["proj/.env", "proj/newdir/.env"]);
         assert_eq!(changes(&proj).await.unwrap(), c, "stable until something changes");
         std::fs::write(proj.join("a.txt"), "changed again").unwrap();
         assert_ne!(changes(&proj).await.unwrap().fingerprint, c.fingerprint);
@@ -540,11 +607,36 @@ mod tests {
             tree.contains("proj/newdir/b.txt") && tree.contains("proj/a.txt"),
             "{tree}"
         );
-        assert!(!tree.contains(".env") && !tree.contains("ignored.txt"), "{tree}");
+        assert!(tree.contains("proj/[.]env"), "{tree}");
+        assert!(
+            !tree.contains("proj/.env") && !tree.contains("newdir/.env") && !tree.contains("ignored.txt"),
+            "{tree}"
+        );
         let shown = git(&remote, &["show", "tg/test:elsewhere.txt"]);
         assert_eq!(shown, "x", "a change outside the project is not in the commit");
         assert_eq!(git(&remote, &["show", "tg/test:proj/a.txt"]), "changed again");
         assert!(open_pr(&proj, &c.files, "--evil", "t", "b").await.is_err());
+
+        // An unpushed local commit (say, an agent ran `git commit`) makes the offer refuse.
+        std::fs::write(proj.join("c.txt"), "3").unwrap();
+        git(&outer, &["add", "proj/c.txt"]);
+        git(&outer, &["commit", "-m", "local only"]);
+        assert_eq!(unpushed_commits(&proj).await.unwrap(), 1);
+        let c = changes(&proj).await.unwrap();
+        let err = open_pr(&proj, &c.files, "tg/second", "x", "y")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not pushed"), "{err}");
+    }
+
+    #[test]
+    fn only_a_bare_number_counts_as_an_issue() {
+        assert_eq!(issue_number("#534"), Some(534));
+        assert_eq!(issue_number(" 534 "), Some(534));
+        for no in ["", "#", "0", "fix #5", "5 things", "#5 and more", "12345678901", "-3"] {
+            assert_eq!(issue_number(no), None, "{no}");
+        }
     }
 
     #[test]

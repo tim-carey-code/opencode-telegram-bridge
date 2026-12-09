@@ -69,6 +69,19 @@ impl Bridge {
             Ok(c) if !c.files.is_empty() || !c.left_out.is_empty() => c,
             _ => return,
         };
+        match github::unpushed_commits(&dir).await {
+            Ok(0) => {}
+            Ok(n) => {
+                self.reply_only(
+                    chat,
+                    None,
+                    &format!("Not offering a pull request: the project has {n} local commit(s) that are not pushed, and they would be included. Push or drop them first."),
+                )
+                .await;
+                return;
+            }
+            Err(_) => return,
+        }
         let mut text = String::new();
         if changes.files.is_empty() {
             text.push_str(

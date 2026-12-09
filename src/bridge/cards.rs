@@ -519,10 +519,9 @@ impl Bridge {
             ) => {
                 let key = format!("prtap:{chat}:{message}");
                 // One tap per card, recorded before anything runs, so a double tap (or a replayed one) is harmless.
-                if self.store.get(&key)?.is_some() {
+                if !self.store.claim(&key)? {
                     return Ok(());
                 }
-                self.store.set(&key, "1")?;
                 if n == 0 {
                     self.edit(who, chat, message, "Working on it…", &[], None).await;
                 }
