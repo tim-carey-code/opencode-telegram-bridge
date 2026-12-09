@@ -127,7 +127,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   folder against the card's fingerprint (paths and contents), refuses while any turn is queued or running, takes a
   per-folder lock, and is used once per card. The commit is built in a temporary index (`GIT_INDEX_FILE`) with
   `commit-tree` and pushed by commit ID, so the working tree, index and checked-out branch are never touched. Admins never
-  get the card.
+  get the card. The PR's title and body are drafted by the session's own model through `generate` (using the repository's
+  `.github/pull_request_template.md` when there is one), shown to the owner whole before the tap, and posted as the PR
+  description at creation (no separate comment). `Closes #N` comes only from the bridge (the issue a session was
+  spawned from, or "issue #N" in the prompt): lines the model writes that close or fix an issue are dropped. The PR is
+  always a draft. New files older than the session's first turn (`session_since:<session>`) are leftovers: shown as not
+  included and never committed, and the offer is skipped when nothing else changed or when the checked-out branch
+  already has an open PR.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

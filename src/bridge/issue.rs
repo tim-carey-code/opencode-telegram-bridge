@@ -13,6 +13,11 @@ pub(super) fn issue_key(session: &str) -> String {
     format!("issue_session:{session}")
 }
 
+/// The issue number a session was spawned from (the marker above only says there is one).
+pub(super) fn issue_number_key(session: &str) -> String {
+    format!("issue_number:{session}")
+}
+
 impl Bridge {
     /// Returns a message to send, or `None` when the session was started and acknowledged.
     pub(super) async fn issue_cmd(
@@ -42,6 +47,7 @@ impl Bridge {
         self.create_plan_session_with_id(who, &dir, &session).await?;
         // Remembered, so the build confirmation can say this session holds text written by others.
         self.store.set(&issue_key(&session), "1")?;
+        self.store.set(&issue_number_key(&session), &number.to_string())?;
         let q = self.store.enqueue(
             update_id,
             chat,
