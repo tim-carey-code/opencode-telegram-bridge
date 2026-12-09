@@ -160,7 +160,10 @@ pub(super) fn sessions_text(list: &[SessionSummary], current: &str, project: &st
     }
     let mut lines = vec![format!("Sessions in {project}:")];
     for (i, s) in list.iter().take(SESSIONS_SHOWN).enumerate() {
-        let mark = if s.id == current { " ✅" } else { "" };
+        let mut mark = if s.id == current { " ✅" } else { "" }.to_string();
+        if s.agent.as_deref() == Some(super::mode::BUILD_AGENT) {
+            mark.push_str(" 🔨 build");
+        }
         let title = s
             .title
             .as_deref()

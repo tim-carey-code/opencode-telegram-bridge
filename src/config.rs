@@ -98,6 +98,32 @@ struct UserFile {
     providers: Vec<String>,
     /// The guest's starting model as `provider/model`; else the owner's, when its provider is allowed.
     model: Option<String>,
+    /// What `/mode build` may do in the guest's sessions. Off unless the owner opts in.
+    #[serde(default)]
+    build: BuildLevel,
+}
+
+/// What a session in build mode may do. The owner's sessions always get [`BuildLevel::Full`].
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildLevel {
+    /// No build mode: sessions stay on the read-only plan agent.
+    #[default]
+    None,
+    /// Create and edit files inside the project folder, except config and dot folders. No shell.
+    Edits,
+    /// Edits and shell commands. Shell runs as the service's user and can't be fenced to a folder.
+    Full,
+}
+
+impl BuildLevel {
+    pub fn describe(self) -> &'static str {
+        match self {
+            BuildLevel::None => "not available",
+            BuildLevel::Edits => "file edits inside the project folder, no shell commands",
+            BuildLevel::Full => "file edits and shell commands in the project folder",
+        }
+    }
 }
 
 fn default_guest_providers() -> Vec<String> {
@@ -171,12 +197,47 @@ fn default_btw() -> bool {
 pub fn default_permissions() -> Vec<PermissionRule> {
     ["edit", "shell", "external_directory", "question"]
         .into_iter()
-        .map(|action| PermissionRule {
-            action: action.into(),
-            resource: "*".into(),
-            effect: "deny".into(),
-        })
+        .map(|action| rule(action, "*", "deny"))
         .collect()
+}
+
+fn rule(action: &str, resource: &str, effect: &str) -> PermissionRule {
+    PermissionRule {
+        action: action.into(),
+        resource: resource.into(),
+        effect: effect.into(),
+    }
+}
+
+/// Paths (relative to the project folder) that edits-only build mode may never write. OpenCode loads
+/// `.opencode/`, `.claude/`, `.agents/` and `opencode.json[c]` from the project as config, which can run
+/// commands (formatters, MCP servers, plugins); `.git/hooks` runs on the owner's next git command.
+/// OpenCode's `*` also matches `/`, so `*/.*` covers dot files and folders at any depth.
+const PROTECTED: &[&str] = &[
+    ".*",
+    "*/.*",
+    "opencode.json",
+    "opencode.jsonc",
+    "*/opencode.json",
+    "*/opencode.jsonc",
+];
+
+/// The session rules for build mode. OpenCode evaluates the agent's rules and then these, last match
+/// wins, so they decide every action they name. Nothing outside the project folder (`external_directory`)
+/// and no `question` either way: nobody can answer an `ask` from Telegram.
+pub fn build_permissions(level: BuildLevel) -> Vec<PermissionRule> {
+    let mut rules = vec![rule("edit", "*", "allow")];
+    match level {
+        BuildLevel::None => return default_permissions(),
+        BuildLevel::Full => rules.push(rule("shell", "*", "allow")),
+        BuildLevel::Edits => {
+            rules.extend(PROTECTED.iter().map(|p| rule("edit", p, "deny")));
+            rules.push(rule("shell", "*", "deny"));
+        }
+    }
+    rules.push(rule("external_directory", "*", "deny"));
+    rules.push(rule("question", "*", "deny"));
+    rules
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +276,8 @@ pub struct Guest {
     pub providers: Vec<String>,
     /// Starting model as `provider/model`.
     pub model: Option<String>,
+    /// What build mode may do in this guest's sessions.
+    pub build: BuildLevel,
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +496,7 @@ impl Config {
                 project: (project.clone(), dir.clone()),
                 providers: g.providers,
                 model: g.model,
+                build: g.build,
             });
         }
 

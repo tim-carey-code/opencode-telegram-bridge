@@ -112,6 +112,11 @@ pub struct SessionInfo {
     pub title: Option<String>,
     pub location: Option<SessionLocation>,
     pub model: Option<SessionModel>,
+    /// The session's primary agent (`plan` or `build` for bridge sessions).
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub permissions: Option<Vec<PermissionRule>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +129,8 @@ pub struct SessionLocation {
 pub struct SessionSummary {
     pub id: String,
     pub title: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
     pub time: SessionTimes,
     #[serde(default)]
     pub metadata: Option<Value>,
@@ -302,6 +309,22 @@ impl Client {
         let req = self
             .request(reqwest::Method::POST, &format!("/api/session/{session}/model"))
             .json(&json!({ "model": model_json(m) }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `POST /api/session/{id}/agent`: switch the session's agent from its next model call on.
+    pub async fn set_agent(&self, session: &str, agent: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/agent"))
+            .json(&json!({ "agent": agent }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `PATCH /api/session/{id}`: replace the session's permission rules (applied after the agent's own).
+    pub async fn set_permissions(&self, session: &str, rules: &[PermissionRule]) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
+            .json(&json!({ "permissions": rules }));
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 

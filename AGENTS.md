@@ -48,9 +48,15 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   and finishes a prompt only when an `idle` message follows it.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
-- **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
-  `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
-  a way to switch to a write-capable agent without the owner's explicit decision.
+- **Plan by default, build only by explicit choice.** Every new session uses the `plan` agent with hard `deny`
+  rules for `edit`, `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram.
+  `/mode build` (src/bridge/mode.rs) is the only way to a write-capable agent: it needs a confirmation tap, never
+  runs while a turn is running, and switches the agent and the session's rules together (the session rules come
+  after the agent's, so the plan denies would otherwise survive). `reconcile_mode` re-checks both before every
+  prompt. The owner gets edit + shell; an admin gets only their `build` level (`none` default, `edits`: edits
+  inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). `external_directory` and
+  `question` stay denied in every mode. Shell can't be confined to a folder, so never give it to an admin without
+  the owner's explicit decision. Don't add other ways to a write-capable agent.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

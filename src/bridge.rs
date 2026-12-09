@@ -24,6 +24,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("models", "List the available models: /models [filter]"),
     ("model", "Show or switch the model: /model <name>"),
     ("effort", "Show or set reasoning effort: /effort <level>"),
+    ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
     ("spawn", "Run a prompt in a new session, alongside the others"),
@@ -44,6 +45,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /models [filter] - list the available models, by provider\n\
 /model [name|default] - show or switch the model\n\
 /effort [level|default] - show or set reasoning effort\n\
+/mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
@@ -53,6 +55,7 @@ Reply to one of the bot's answers to continue that answer's session.";
 
 mod cards;
 mod commands;
+mod mode;
 
 pub struct Bridge {
     cfg: Config,
@@ -79,6 +82,7 @@ enum Command<'a> {
     Models(&'a str),
     Sessions(&'a str),
     Effort(&'a str),
+    Mode(&'a str),
     Compact,
     Project(&'a str),
     Help,
@@ -110,6 +114,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "models" => Command::Models(args),
         "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
+        "mode" => Command::Mode(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
         "help" | "start" => Command::Help,
@@ -825,6 +830,7 @@ impl Bridge {
                 let text = self.effort_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
+            Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
@@ -898,7 +904,8 @@ impl Bridge {
             1 => "1 prompt waiting.".to_string(),
             n => format!("{n} prompts waiting."),
         };
-        let mut text = format!("{turn} {waiting}");
+        let mode = self.mode_line(who, &session).await;
+        let mut text = format!("{turn} {waiting}\n{mode}");
         // Other sessions with work, in the order they started.
         let mut others: Vec<(String, bool, usize)> = Vec::new();
         for p in pending.iter().filter(|p| !mine(p)) {
@@ -1076,6 +1083,22 @@ impl Bridge {
                 Err(e) => warn!("cannot read the session model: {e:#}"),
             }
         }
+        // The session's mode must match what its person may do now (the owner may have narrowed it).
+        // A prompt resumed after a restart was already handed over, so it only needs the mode for the hint.
+        let build = if p.state == State::Queued {
+            match self.reconcile_mode(&who, &session).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let text = format!("Could not check the session's mode: {e:#}");
+                    self.store.finish(p.id, State::Failed, Some(&text))?;
+                    self.reply(p.chat_id, Some(p.tg_message_id), &short_error(&anyhow::anyhow!(text)))
+                        .await;
+                    return Ok(());
+                }
+            }
+        } else {
+            self.is_build(&session).await.unwrap_or(true)
+        };
         if p.state == State::Queued {
             self.store.mark_active(p.id, &session)?;
             p.state = State::Active;
@@ -1103,6 +1126,9 @@ impl Bridge {
         let result = self.wait_for_turn(&p, &session).await;
         typing.abort();
         let mut text = format_reply(&result);
+        if !build && who.build_level() != crate::config::BuildLevel::None && mode::asks_for_build(&text) {
+            text = format!("{text}\n\n{}", mode::BUILD_HINT);
+        }
         // Name the session when its answer could be mistaken for another session's.
         let others_busy = self
             .store

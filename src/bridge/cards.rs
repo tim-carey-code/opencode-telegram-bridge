@@ -27,6 +27,10 @@ pub(super) enum Card {
     Effort { items: Vec<String> },
     /// Session IDs, in `/sessions` order.
     Sessions { items: Vec<String> },
+    /// Plan or build for one session.
+    Mode { session: String },
+    /// "Switch to build?" for one session.
+    ModeConfirm { session: String },
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -205,7 +209,7 @@ fn parse_data(data: &str) -> Option<(char, usize)> {
 
 impl Bridge {
     /// Send a card and remember what it offers.
-    async fn send_card(
+    pub(super) async fn send_card(
         &self,
         who: &Who,
         chat: i64,
@@ -224,7 +228,15 @@ impl Bridge {
         }
     }
 
-    async fn edit(&self, who: &Who, chat: i64, message: i64, text: &str, rows: &[Vec<Button>], card: Option<&Card>) {
+    pub(super) async fn edit(
+        &self,
+        who: &Who,
+        chat: i64,
+        message: i64,
+        text: &str,
+        rows: &[Vec<Button>],
+        card: Option<&Card>,
+    ) {
         if let Err(e) = self.tg.edit_card(chat, message, text, rows).await {
             warn!("editing a card failed: {e}");
         }
@@ -389,6 +401,25 @@ impl Bridge {
                 let text = match list.iter().position(|s| s.id == *id) {
                     Some(i) => self.sessions_inner(who, &(i + 1).to_string()).await?,
                     None => "That session no longer exists. Send /sessions again.".into(),
+                };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Mode { session }, 'o') => {
+                if n == 1 {
+                    let (text, rows) = self.confirm_card(who, &session).await;
+                    self.edit(who, chat, message, &text, &rows, Some(&Card::ModeConfirm { session }))
+                        .await;
+                } else {
+                    let text = self.switch_mode(who, &session, false).await?;
+                    self.edit(who, chat, message, &text, &[], None).await;
+                }
+                Ok(())
+            }
+            (Card::ModeConfirm { session }, 'o') => {
+                let text = match n {
+                    2 => self.switch_mode(who, &session, true).await?,
+                    _ => "Cancelled. The session stays as it was.".into(),
                 };
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())

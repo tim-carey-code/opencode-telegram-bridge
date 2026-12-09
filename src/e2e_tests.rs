@@ -22,6 +22,26 @@ struct FakeOpenCode {
     prompt_posts: Mutex<u32>,
     /// Prompt texts whose turn doesn't end until they are removed from here.
     held: Mutex<Vec<String>>,
+    /// Each session's agent and permission rules, as set by `/agent` and `PATCH` (absent: plan, no rules).
+    sessions: Mutex<std::collections::HashMap<String, (String, Value)>>,
+}
+
+/// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
+struct SessionState(Arc<FakeOpenCode>);
+impl Respond for SessionState {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let id = session_of(req);
+        let mut sessions = self.0.sessions.lock().unwrap();
+        let entry = sessions.entry(id.clone()).or_insert(("plan".into(), Value::Null));
+        if req.method.as_str() == "PATCH" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            entry.1 = body["permissions"].clone();
+        } else if req.method.as_str() == "POST" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            entry.0 = body["agent"].as_str().unwrap().to_string();
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1}}))
+    }
 }
 
 /// The session ID in `/api/session/{id}/…`.
@@ -165,9 +185,8 @@ async fn setup_full(
         .respond_with(SessionCreator)
         .mount(&oc)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/session/ses_test"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+    Mock::given(path_regex(r"^/api/session/ses_[^/]+(/agent)?$"))
+        .respond_with(SessionState(fake.clone()))
         .mount(&oc)
         .await;
     Mock::given(method("POST"))
@@ -334,7 +353,10 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
         .handle_update(update(21, USER, USER, "private", "/status"))
         .await
         .unwrap();
-    assert_eq!(sent_texts(&tg).await[7], "No turn is running. No prompts waiting.");
+    assert_eq!(
+        sent_texts(&tg).await[7],
+        "No turn is running. No prompts waiting.\nMode: 📝 plan (read-only)."
+    );
 
     bridge
         .handle_update(update(22, USER, USER, "private", "/stop"))
@@ -753,7 +775,7 @@ async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
     let status = sent_texts(&tg).await.last().unwrap().clone();
     assert!(
         status.starts_with("No turn is running.")
-            && status.contains("Other sessions (up to 3 run at once):\n• ses_telegram_spawn_400: running"),
+            && status.contains("Other sessions (up to 3 run at once):\n• a new session: running"),
         "{status}"
     );
     let texts = sent_texts(&tg).await;
@@ -773,7 +795,7 @@ async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
     bridge.handle_update(follow).await.unwrap();
     let ack = sent_texts(&tg).await.last().unwrap().clone();
     assert!(
-        ack.starts_with("Queued in ses_telegram_spawn_400. 1 prompt ahead of it."),
+        ack.starts_with("Queued in a new session. 1 prompt ahead of it."),
         "{ack}"
     );
 
@@ -1132,4 +1154,268 @@ async fn prompts_from_a_removed_admin_are_dropped() {
     assert!(fake.prompts.lock().unwrap().is_empty(), "never submitted");
     assert!(sent_texts(&tg).await.is_empty());
     worker.abort();
+}
+
+async fn agent_and_rules(fake: &FakeOpenCode, id: &str) -> (String, Vec<(String, String, String)>) {
+    let sessions = fake.sessions.lock().unwrap();
+    let (agent, rules) = sessions.get(id).cloned().unwrap_or(("plan".into(), Value::Null));
+    let rules = rules
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| {
+                    (
+                        r["action"].as_str().unwrap().to_string(),
+                        r["resource"].as_str().unwrap().to_string(),
+                        r["effect"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (agent, rules)
+}
+
+#[tokio::test]
+async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("m.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    let send = |id: i64, text: &'static str| {
+        let b = bridge.clone();
+        async move { b.handle_update(update(id, USER, USER, "private", text)).await.unwrap() }
+    };
+
+    send(1, "/mode build").await;
+    // Asked first; nothing changed yet.
+    let confirm = card_text(&tg).await;
+    assert!(
+        confirm.contains("Switch") && confirm.contains("run shell commands"),
+        "{confirm}"
+    );
+    assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
+
+    let confirm_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(2, USER, USER, confirm_id, "c:o:2"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let (agent, rules) = agent_and_rules(&fake, "ses_test").await;
+    assert_eq!(agent, "build", "{:?}", bodies(&tg, "/editMessageText").await);
+    let has = |a: &str, r: &str, e: &str| rules.iter().any(|(x, y, z)| x == a && y == r && z == e);
+    assert!(has("edit", "*", "allow") && has("shell", "*", "allow"), "{rules:?}");
+    assert!(
+        has("external_directory", "*", "deny") && has("question", "*", "deny"),
+        "{rules:?}"
+    );
+    assert!(
+        !has("edit", "*", "deny") && !has("shell", "*", "deny"),
+        "no leftover plan denies: {rules:?}"
+    );
+
+    send(3, "/status").await;
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Mode: 🔨 build"));
+
+    send(4, "/mode plan").await;
+    let (agent, rules) = agent_and_rules(&fake, "ses_test").await;
+    assert_eq!(agent, "plan");
+    assert_eq!(rules.len(), 4);
+    assert!(rules.iter().all(|(_, r, e)| r == "*" && e == "deny"), "{rules:?}");
+}
+
+async fn card_text(tg: &MockServer) -> String {
+    sent_texts(tg).await.last().unwrap().clone()
+}
+
+#[tokio::test]
+async fn cancel_leaves_the_session_in_plan_and_a_new_session_starts_in_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("c.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    bridge.handle_update(tap(2, USER, USER, 1000, "c:o:3")).await.unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
+    // New sessions are created with the plan agent and deny rules (checked on the create request).
+    let creates: Vec<Value> = _oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert!(creates.iter().all(|b| b["agent"] == "plan"));
+}
+
+/// An admin in project "other" with the given extra settings (e.g. `build = "edits"`), models mocked.
+async fn admin_setup(db: &std::path::Path, build: &str) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    let tg_extra =
+        format!("[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\n{build}");
+    let extra = "[opencode.projects]\nother = \"/srv/other\"";
+    let (bridge, tg, oc, fake) = setup_full(db, &tg_extra, extra).await;
+    let models = json!({"data": [
+        {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/model$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    (bridge, tg, oc, fake)
+}
+
+#[tokio::test]
+async fn an_admin_without_a_build_setting_stays_in_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(&dir.path().join("a.sqlite3"), "").await;
+    for (i, text) in ["/mode build", "/mode", "/mode plan"].iter().enumerate() {
+        bridge
+            .handle_update(update(1 + i as i64, 777, 777, "private", text))
+            .await
+            .unwrap();
+    }
+    let texts = sent_texts(&tg).await;
+    assert!(texts[0].contains("isn't enabled for you"), "{texts:?}");
+    assert!(texts[1].contains("isn't enabled for you"), "{texts:?}");
+    assert!(texts[2].contains("plan mode"), "{texts:?}");
+    let sessions = fake.sessions.lock().unwrap();
+    assert!(sessions.values().all(|(agent, _)| agent == "plan"), "{sessions:?}");
+}
+
+#[tokio::test]
+async fn an_admin_with_edit_only_build_gets_fenced_rules_and_no_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(&dir.path().join("e.sqlite3"), "build = \"edits\"").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/mode build"))
+        .await
+        .unwrap();
+    let confirm = card_text(&tg).await;
+    assert!(
+        confirm.contains("no shell commands") && confirm.contains(".git"),
+        "{confirm}"
+    );
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge.handle_update(tap(2, 777, 777, card_id, "c:o:2")).await.unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let sessions = fake.sessions.lock().unwrap().clone();
+    let (agent, rules) = sessions.values().next().cloned().unwrap();
+    assert_eq!(agent, "build");
+    let rules: Vec<String> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                r["action"].as_str().unwrap(),
+                r["resource"].as_str().unwrap(),
+                r["effect"].as_str().unwrap()
+            )
+        })
+        .collect();
+    // Last match wins: the protected paths come after the blanket allow, and shell stays denied.
+    let pos = |r: &str| {
+        rules
+            .iter()
+            .position(|x| x == r)
+            .unwrap_or_else(|| panic!("{r} in {rules:?}"))
+    };
+    assert!(pos("edit * allow") < pos("edit .* deny") && pos("edit * allow") < pos("edit */.* deny"));
+    assert!(rules.contains(&"shell * deny".to_string()) && !rules.contains(&"shell * allow".to_string()));
+    assert!(rules.contains(&"external_directory * deny".to_string()), "{rules:?}");
+}
+
+#[tokio::test]
+async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("r.sqlite3");
+    let (bridge, tg, _oc, fake) = admin_setup(&db, "build = \"edits\"").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/mode build"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge.handle_update(tap(2, 777, 777, card_id, "c:o:2")).await.unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let session = fake.sessions.lock().unwrap().keys().next().cloned().unwrap();
+    drop(bridge);
+    // The owner turns build off in the config and restarts; the session is still on the build agent.
+    let (bridge, tg, _oc, fake2) = admin_setup(&db, "").await;
+    fake2
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(session.clone(), fake.sessions.lock().unwrap()[&session].clone());
+    bridge
+        .handle_update(update(3, 777, 777, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let (agent, rules) = fake2.sessions.lock().unwrap()[&session].clone();
+    assert_eq!(agent, "plan");
+    assert!(
+        rules.as_array().unwrap().iter().all(|r| r["effect"] == "deny"),
+        "{rules}"
+    );
+}
+
+#[tokio::test]
+async fn plan_answers_that_ask_to_switch_get_a_mode_hint_only_for_people_who_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("h.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "plain question"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to plain question"))
+    })
+    .await;
+    let answer = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.contains("answer to plain question"))
+        .unwrap();
+    assert!(!answer.contains("/mode"), "no hint on ordinary answers: {answer}");
+    // The fake echoes the prompt, so this answer "asks to switch agents".
+    bridge
+        .handle_update(update(2, USER, USER, "private", "switch to a build agent first"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to switch to a build agent first"))
+    })
+    .await;
+    let hinted = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.contains("answer to switch to a build agent first"))
+        .unwrap();
+    assert!(hinted.contains("Send /mode to switch"), "{hinted}");
+    worker.abort();
+    let _ = fake;
 }

@@ -18,7 +18,8 @@ poll_timeout_secs = 30
 
 # Other people who may use the bot. Each admin gets their own queue, sessions,
 # model and effort, works only in one project (a name from [opencode.projects]),
-# and can't use /project, /new or /spawn. Everyone stays on the read-only agent.
+# and can't use /project, /new or /spawn. Sessions start on the read-only agent; /mode build
+# is off for admins unless you set `build` below.
 # A private message from someone not listed is ignored, and their user_id is logged.
 # [[telegram.users]]
 # id = 987654321
@@ -30,6 +31,9 @@ poll_timeout_secs = 30
 # providers = ["claude-agent"]
 # # Optional starting model, from one of those providers.
 # # model = "claude-agent/sonnet"
+# # Build mode (/mode build): "none" (default), "edits" (edit files inside the project, not dot
+# # folders or opencode.json, no shell) or "full" (also shell, which can reach all of your account).
+# # build = "edits"
 
 [opencode]
 # The local OpenCode V2 service. Must be a loopback address.
