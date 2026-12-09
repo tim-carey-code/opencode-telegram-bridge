@@ -66,6 +66,8 @@ Reply to one of the bot's answers to continue that answer's session.";
 mod cards;
 mod close;
 mod commands;
+mod media;
+
 mod dash;
 
 mod deliver;
@@ -220,15 +222,18 @@ fn intake(msg: &telegram::Message, cfg: &crate::config::TelegramConfig, bot: Opt
         };
     }
     match msg.chat.kind.as_str() {
-        "private" if msg.chat.id == from.id => match &msg.text {
+        "private" if msg.chat.id == from.id => match msg.text.as_ref().or(msg.caption.as_ref()) {
             Some(t) => Intake::Accept(t.clone()),
+            None if msg.has_attachment() => Intake::Accept(String::new()),
             None => Intake::NotText,
         },
         "group" | "supergroup" => {
             if !cfg.allowed_chat_ids.contains(&msg.chat.id) {
                 return Intake::UnknownGroup;
             }
-            let Some(text) = msg.text.as_deref().map(str::trim) else {
+            // A photo or file counts by its caption; one without a caption only as a reply to the bot.
+            let body = msg.text.as_deref().or(msg.caption.as_deref());
+            let Some(text) = body.or(msg.has_attachment().then_some("")).map(str::trim) else {
                 return Intake::Ignore;
             };
             let name = bot.map(|b| b.username.as_str()).unwrap_or("");
@@ -646,6 +651,73 @@ impl Bridge {
             .context("no session yet (startup checks did not run, or this user has not sent a prompt)")
     }
 
+    /// An admin's first message creates their session, and a new project assignment a new one.
+    async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
+        if !who.is_owner() {
+            let dir = self.current_dir(who)?;
+            if self.store.get(&who.key(store::KEY_SESSION))?.is_none()
+                || self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() != Some(dir.as_str())
+            {
+                self.ensure_session(who).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The session a new prompt goes to, and the person's current one. A reply to one of the bot's answers
+    /// (`reply_to`) continues that answer's session.
+    async fn prompt_session(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<(String, String)> {
+        let mut routed = match reply_to {
+            Some(r) => self.store.reply_session(chat, r, who.id, who.is_owner())?,
+            None => None,
+        };
+        // An admin can't continue a session from a project they no longer have.
+        if let (Some(g), Some(s)) = (&who.guest, &routed) {
+            let dir = self
+                .oc
+                .get_session(s)
+                .await
+                .ok()
+                .and_then(|i| i.location)
+                .map(|l| l.directory);
+            if dir.as_deref() != Some(g.project.1.to_string_lossy().as_ref()) {
+                routed = None;
+            }
+        }
+        let current = self.current_session(who)?;
+        Ok((routed.unwrap_or(current.clone()), current))
+    }
+
+    /// Tell the person a stored prompt is queued (`what` names its files, if any), unless a redelivered
+    /// update already finished.
+    #[allow(clippy::too_many_arguments)]
+    async fn ack_queued(
+        &self,
+        who: &Who,
+        chat: i64,
+        mid: Option<i64>,
+        q: &store::Enqueued,
+        session: &str,
+        current: &str,
+        what: &str,
+    ) -> Result<()> {
+        if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
+            let place = match q.ahead {
+                0 => "Nothing ahead of it.".to_string(),
+                1 => "1 prompt ahead of it.".to_string(),
+                n => format!("{n} prompts ahead of it."),
+            };
+            let ack = if session == current {
+                format!("Queued{what}. {place}")
+            } else {
+                format!("Queued{what} in {}. {place}", self.session_label(session).await)
+            };
+            let sent = self.reply(chat, mid, &ack).await;
+            self.store.record_replies(chat, &sent, session, who.id)?;
+        }
+        Ok(())
+    }
+
     /// Long-poll Telegram forever, handing each update to [`Self::handle_update`].
     pub async fn poll(self: &Arc<Self>) -> Result<()> {
         let mut offset = match self.store.get(store::KEY_OFFSET)? {
@@ -713,11 +785,22 @@ impl Bridge {
         }
         let Some(msg) = update.message else { return Ok(()) };
         let text = match intake(&msg, &self.cfg.telegram, self.bot.get()) {
+            Intake::Accept(t) if media::is_media(&msg) => {
+                return self.take_media(update.update_id, &msg, Some(t)).await;
+            }
             Intake::Accept(t) => t,
+            // A video or voice part of an album refuses the whole album.
+            Intake::NotText if msg.media_group_id.is_some() => {
+                return self.take_media(update.update_id, &msg, Some(String::new())).await;
+            }
             Intake::NotText => {
-                self.reply(msg.chat.id, Some(msg.message_id), "Only text messages are supported.")
-                    .await;
+                let text = media::refusal(&msg);
+                self.reply(msg.chat.id, Some(msg.message_id), &text).await;
                 return Ok(());
+            }
+            // An album part without the caption can still belong to an album meant for the bot.
+            Intake::Ignore if msg.media_group_id.is_some() => {
+                return self.take_media(update.update_id, &msg, None).await;
             }
             Intake::UnknownGroup => {
                 // The chat ID isn't secret; logging it is how the owner finds it for the config.
@@ -776,57 +859,18 @@ impl Bridge {
                 .await;
             return Ok(());
         }
-        // An admin's first message creates their session, and a new project assignment a new one.
-        if !who.is_owner() {
-            let dir = self.current_dir(who)?;
-            if self.store.get(&who.key(store::KEY_SESSION))?.is_none()
-                || self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() != Some(dir.as_str())
-            {
-                self.ensure_session(who).await?;
-            }
-        }
+        self.ensure_guest_session(who).await?;
         match command {
             Command::Prompt("") => {}
             Command::Ask("") => self.reply_only(chat, mid, "Usage: /ask <prompt>").await,
             Command::Prompt(prompt) | Command::Ask(prompt) => {
-                // A reply to one of the bot's answers continues that answer's session.
-                let mut routed = match &msg.reply_to_message {
-                    Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
-                    None => None,
-                };
-                // An admin can't continue a session from a project they no longer have.
-                if let (Some(g), Some(s)) = (&who.guest, &routed) {
-                    let dir = self
-                        .oc
-                        .get_session(s)
-                        .await
-                        .ok()
-                        .and_then(|i| i.location)
-                        .map(|l| l.directory);
-                    if dir.as_deref() != Some(g.project.1.to_string_lossy().as_ref()) {
-                        routed = None;
-                    }
-                }
-                let current = self.current_session(who)?;
-                let session = routed.unwrap_or(current.clone());
+                let reply_to = msg.reply_to_message.as_ref().map(|r| r.message_id);
+                let (session, current) = self.prompt_session(who, chat, reply_to).await?;
                 // Persist first, then acknowledge.
                 let q = self
                     .store
                     .enqueue(update_id, chat, msg.message_id, prompt, &session, who.id)?;
-                if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
-                    let place = match q.ahead {
-                        0 => "Nothing ahead of it.".to_string(),
-                        1 => "1 prompt ahead of it.".to_string(),
-                        n => format!("{n} prompts ahead of it."),
-                    };
-                    let ack = if session == current {
-                        format!("Queued. {place}")
-                    } else {
-                        format!("Queued in {}. {place}", self.session_label(&session).await)
-                    };
-                    let sent = self.reply(chat, mid, &ack).await;
-                    self.store.record_replies(chat, &sent, &session, who.id)?;
-                }
+                self.ack_queued(who, chat, mid, &q, &session, &current, "").await?;
                 self.wake.notify_one();
             }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
@@ -1210,7 +1254,19 @@ impl Bridge {
         drop(guard);
         info!(prompt = p.id, resumed = p.submitted, "processing prompt");
 
-        if let Err(e) = self.submit(&p, &session).await {
+        let files = match self.prompt_files(&p) {
+            Ok(f) => f,
+            Err(e) => {
+                let text = format!("Could not read the prompt's files: {e:#}");
+                self.store.finish(p.id, State::Failed, Some(&text))?;
+                self.reply(p.chat_id, Some(p.tg_message_id), &text).await;
+                return Ok(());
+            }
+        };
+        let submitted = self.submit(&p, &session, &files).await;
+        // Files can be large; don't hold them for the whole turn (a re-send reads them again).
+        drop(files);
+        if let Err(e) = submitted {
             let text = format!("Could not hand the prompt to OpenCode: {e}");
             self.store.finish(p.id, State::Failed, Some(&e.to_string()))?;
             self.reply(p.chat_id, Some(p.tg_message_id), &text).await;
@@ -1262,14 +1318,14 @@ impl Bridge {
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
-    async fn submit(&self, p: &Prompt, session: &str) -> Result<(), opencode::Error> {
+    async fn submit(&self, p: &Prompt, session: &str, files: &[serde_json::Value]) -> Result<(), opencode::Error> {
         let mut attempt = 0;
         loop {
             let res = async {
                 if p.submitted && self.oc.get_message(session, &p.oc_message_id).await?.is_some() {
                     return Ok(());
                 }
-                self.oc.prompt(session, &p.oc_message_id, &p.text).await
+                self.oc.prompt(session, &p.oc_message_id, &p.text, files).await
             }
             .await;
             match res {
@@ -1351,7 +1407,10 @@ impl Bridge {
                     // Idle but no result: the prompt may still sit in the inbox (for example after an
                     // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
-                        self.oc.prompt(session, &p.oc_message_id, &p.text).await?;
+                        match self.prompt_files(p) {
+                            Ok(files) => self.oc.prompt(session, &p.oc_message_id, &p.text, &files).await?,
+                            Err(e) => warn!("cannot read the files of prompt {} to re-send it: {e:#}", p.id),
+                        }
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }

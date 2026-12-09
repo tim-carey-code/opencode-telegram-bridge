@@ -1654,6 +1654,9 @@ async fn an_admin_cannot_close_someone_elses_session() {
     assert!(!patched);
 }
 
+/// Photos and files.
+mod media;
+
 #[tokio::test]
 async fn a_long_turn_shows_a_progress_message_that_is_removed_when_the_answer_arrives() {
     let dir = tempfile::tempdir().unwrap();

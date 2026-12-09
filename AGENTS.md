@@ -37,7 +37,11 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
+| `src/bridge/media.rs` | Photos and files: intake, album grouping, download, refusals, `files` for the worker |
+| `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
+| `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
+
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
@@ -100,6 +104,18 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
+- **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
+  without the mention only if another part of the same person's album in that chat was meant for the bot), and
+  downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name
+  or Telegram's MIME type; only images (dimensions read from the header and capped), PDFs and UTF-8 text that
+  OpenCode won't sniff as media pass, within the size limits. One refused part (including a video or a command
+  caption in an album) refuses the whole message with a reason; refused album parts are stored as refusals for that.
+  Only the parts a prompt was built from are marked done, so a late album part is never dropped. Files are stored as BLOBs in the SQLite database (never as files on disk, never
+  under a sender-chosen name), and the database must stay outside every project folder (checked in
+  `Config::load`). They reach OpenCode only inline as `data:` URLs, never as `file:` URIs: OpenCode reads a `file:`
+  attachment on the server with no permission check, so a `file:` URI would bypass the plan rules and the admin fence.
+  A stored part is the persistence point for the Telegram update; the prompt, its files and the parts' end are
+  written in one transaction before the acknowledgement.
 - **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
   OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.

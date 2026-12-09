@@ -569,6 +569,16 @@ impl Config {
             Some(p) => expand_home(&p, env),
             None => default_database_path(env),
         };
+        // The database holds every person's prompts and the files they sent; a session that can read its
+        // project must never be able to read it.
+        let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let db_dir = database.parent().map(resolved).unwrap_or_default();
+        if let Some((name, _)) = projects
+            .iter()
+            .find(|(_, dir)| database.starts_with(dir) || db_dir.starts_with(resolved(dir)))
+        {
+            bail!("storage.database must not be inside a project folder (it is inside project {name})");
+        }
 
         Ok(Config {
             telegram: TelegramConfig {
@@ -700,6 +710,22 @@ mod tests {
         ] {
             assert_eq!(effect(&rules, action, resource), want, "{action} {resource}");
         }
+    }
+
+    #[test]
+    fn the_database_must_not_be_inside_a_project() {
+        let e = env(&[(BOT_TOKEN_ENV, "123:x")]);
+        for db in ["/srv/project/q.sqlite3", "/srv/other/sub/q.sqlite3"] {
+            let text =
+                format!("{MINIMAL}\n[opencode.projects]\nother = \"/srv/other\"\n[storage]\ndatabase = \"{db}\"\n");
+            let err = Config::parse(&text, &e).unwrap_err().to_string();
+            assert!(err.contains("must not be inside a project"), "{db}: {err}");
+        }
+        let ok = format!("{MINIMAL}\n[storage]\ndatabase = \"/srv/project-state/q.sqlite3\"\n");
+        assert!(
+            Config::parse(&ok, &e).is_ok(),
+            "a sibling folder with a similar name is fine"
+        );
     }
 
     #[test]

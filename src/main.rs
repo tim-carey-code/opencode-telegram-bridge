@@ -1,5 +1,6 @@
 //! `opencode-telegram`: send prompts to a local OpenCode V2 session from a private Telegram bot.
 
+mod attachments;
 mod bridge;
 mod config;
 mod dashboard;
@@ -130,10 +131,15 @@ async fn real_main() -> Result<()> {
         let b = bridge.clone();
         tokio::spawn(async move { b.poll().await })
     };
+    let media = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.media_loop().await })
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         r = worker => r.context("worker panicked")?.context("queue worker stopped")?,
         r = poller => r.context("poller panicked")?.context("Telegram polling stopped")?,
+        r = media => r.context("file handler panicked")?.context("file handling stopped")?,
         _ = tokio::signal::ctrl_c() => info!("interrupted; queued prompts stay on disk"),
         _ = term.recv() => info!("terminated; queued prompts stay on disk"),
     }
