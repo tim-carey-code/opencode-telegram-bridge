@@ -147,7 +147,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   the card's "Show full text" button (which leaves the card usable), and posted as the PR
   description at creation (no separate comment). `Closes #N` comes only from the bridge (the issue a session was
   spawned from, or "issue #N" in the prompt): lines the model writes that close or fix an issue are dropped. The PR is
-  always a draft. New files older than the session's first turn (`session_since:<session>`) are leftovers: shown as not
+  always a draft. New or edited files last changed before the session's first turn (`session_since:<session>`) are leftovers: shown as not
   included and never committed, and the offer is skipped when nothing else changed or when the checked-out branch
   already has an open PR.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
