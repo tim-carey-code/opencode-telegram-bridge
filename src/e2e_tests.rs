@@ -1934,6 +1934,36 @@ async fn an_admins_btw_is_refused_when_the_sessions_model_is_no_longer_theirs() 
     );
 }
 
+#[tokio::test]
+async fn the_queued_notice_is_deleted_once_the_answer_is_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("ackdel.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    Mock::given(path("/bot123:test-token/deleteMessage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": true})))
+        .mount(&tg)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("ackdel.sqlite3")).unwrap();
+    assert!(s.get("ack:1").unwrap().is_some(), "the notice is remembered");
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.pending().unwrap().is_empty()).await;
+    until(async || s.get("ack:1").unwrap().is_none()).await;
+    worker.abort();
+    let deletes = tg
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/deleteMessage"))
+        .count();
+    assert_eq!(deletes, 1, "only the bot's notice is deleted");
+}
+
 /// Sessions of two people in the same project, and failed prompts of both.
 async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Store) {
     let (bridge, tg, oc, _fake) = admin_setup(db, "").await;
