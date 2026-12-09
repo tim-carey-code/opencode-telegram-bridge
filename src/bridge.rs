@@ -56,13 +56,13 @@ mention the bot, or reply to one of its messages.\n\n\
 /models [filter] - list the available models, by provider\n\
 /model [name|default] - show or switch the model\n\
 /effort [level|default] - show or set reasoning effort\n\
-/mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
+/mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it (as a reply: that answer's session)\n\
 /compact - summarise the session's history\n\
 /projects - list the projects as buttons; tap one to switch (owner only)\n\
 /project [name] - show the current project, or switch to one by name (owner only)\n\
 /undo - put back the files the last turn changed and drop that turn (asks first)\n\
 /usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
-/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
+/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others; an issue session becomes your current one\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
 /schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
@@ -101,6 +101,8 @@ pub struct Bridge {
     session_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When this process started, for `/status`.
     started: std::time::Instant,
+    /// Another GitHub CLI to run for issues instead of `gh` (a stub script in tests).
+    gh: std::sync::OnceLock<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,7 +361,19 @@ impl Bridge {
             bot: std::sync::OnceLock::new(),
             session_locks: Default::default(),
             started: std::time::Instant::now(),
+            gh: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// The GitHub CLI used for issues.
+    fn gh(&self) -> &str {
+        self.gh.get().map_or("gh", String::as_str)
+    }
+
+    /// Use a stub `gh` (tests only).
+    #[cfg(test)]
+    pub fn set_gh(&self, bin: &str) {
+        let _ = self.gh.set(bin.to_string());
     }
 
     /// Check the bot token and the OpenCode connection, and make sure the session exists.
@@ -1052,7 +1066,14 @@ impl Bridge {
                 let text = self.effort_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
+            Command::Mode(arg) => {
+                // A reply to one of a session's messages picks that session, as with /stop.
+                let picked = match &msg.reply_to_message {
+                    Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
+                    None => None,
+                };
+                self.mode_cmd(who, chat, mid, arg, picked).await?
+            }
             Command::Schedule(args) => {
                 let text = self.schedule_cmd(who, chat, msg.message_id, args)?;
                 self.reply_only(chat, mid, &text).await;
