@@ -166,7 +166,7 @@ async fn setup_in(
 
     let ok = |v: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
     Mock::given(path("/bot123:test-token/getMe"))
-        .respond_with(ok(json!({"id": 1, "is_bot": true, "username": "wrench_dude_bot"})))
+        .respond_with(ok(json!({"id": 1, "is_bot": true, "username": "example_bot"})))
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/getWebhookInfo"))
@@ -676,21 +676,21 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
         .await
         .unwrap();
     bridge
-        .handle_update(update(2, 999, GROUP, "supergroup", "@wrench_dude_bot hack it"))
+        .handle_update(update(2, 999, GROUP, "supergroup", "@example_bot hack it"))
         .await
         .unwrap();
     bridge
-        .handle_update(update(3, USER, -555, "group", "@wrench_dude_bot hi"))
+        .handle_update(update(3, USER, -555, "group", "@example_bot hi"))
         .await
         .unwrap();
     assert!(chat_of_sends().await.is_empty());
 
     bridge
-        .handle_update(update(4, USER, GROUP, "supergroup", "@wrench_dude_bot what is this?"))
+        .handle_update(update(4, USER, GROUP, "supergroup", "@example_bot what is this?"))
         .await
         .unwrap();
     bridge
-        .handle_update(update(5, USER, GROUP, "supergroup", "/ask@wrench_dude_bot and tests?"))
+        .handle_update(update(5, USER, GROUP, "supergroup", "/ask@example_bot and tests?"))
         .await
         .unwrap();
     bridge
@@ -987,7 +987,7 @@ async fn models_card_picks_a_provider_then_a_model() {
 async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
     const ADMIN: i64 = 777;
     let dir = tempfile::tempdir().unwrap();
-    let tg_extra = "allowed_chat_ids = [-100]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"";
+    let tg_extra = "allowed_chat_ids = [-100]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]";
     let extra = "[opencode.projects]\nother = \"/srv/other\"";
     let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("u.sqlite3"), tg_extra, extra).await;
     let models = json!({"data": [
@@ -1141,7 +1141,9 @@ async fn an_admin_moved_to_another_project_gets_a_session_there() {
             .collect()
     };
     for (n, project) in ["other", "p"].iter().enumerate() {
-        let tg_extra = format!("[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"{project}\"");
+        let tg_extra = format!(
+            "[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"{project}\"\nproviders = [\"claude-agent\"]"
+        );
         let extra = "[opencode.projects]\nother = \"/srv/other\"";
         let (bridge, _tg, oc, _fake) = setup_full(&db, &tg_extra, extra).await;
         Mock::given(method("GET"))
@@ -1290,8 +1292,9 @@ async fn cancel_leaves_the_session_in_plan_and_a_new_session_starts_in_plan() {
 
 /// An admin in project "other" with the given extra settings (e.g. `build = "edits"`), models mocked.
 async fn admin_setup(db: &std::path::Path, build: &str) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
-    let tg_extra =
-        format!("[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\n{build}");
+    let tg_extra = format!(
+        "[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]\n{build}"
+    );
     let extra = "[opencode.projects]\nother = \"/srv/other\"";
     let (bridge, tg, oc, fake) = setup_full(db, &tg_extra, extra).await;
     let models = json!({"data": [
@@ -1814,7 +1817,7 @@ async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, Mo
     s.finish(
         a.id,
         store::State::Failed,
-        Some("cannot read /home/tim/.secret/key and /srv/other/file"),
+        Some("cannot read /home/alice/.secret/key and /srv/other/file"),
     )
     .unwrap();
     let b = s.enqueue(91, 777, 910, "theirs", "ses_buddy", 777).unwrap().prompt;
@@ -1840,7 +1843,7 @@ async fn the_owner_dashboard_shows_everyone_and_scrubs_paths() {
     );
     assert!(text.contains("buddy failure"), "owner sees admin errors: {text}");
     assert!(text.contains("cannot read <path> and <path>"), "{text}");
-    assert!(!text.contains("/home/tim") && !text.contains("/srv/other"), "{text}");
+    assert!(!text.contains("/home/alice") && !text.contains("/srv/other"), "{text}");
     let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
     assert_eq!(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
 }

@@ -446,7 +446,7 @@ mod tests {
         let db = dir.path().join("q.sqlite3");
         let cfg = Config::parse(
             &format!(
-                "[telegram]\nallowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"Buddy\"\nrole = \"admin\"\nproject = \"proj\"\n\
+                "[telegram]\nallowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"Buddy\"\nrole = \"admin\"\nproject = \"proj\"\nproviders = [\"claude-agent\"]\n\
                  [opencode]\nurl = \"{}\"\nproject_dir = \"/srv/proj\"\n[storage]\ndatabase = \"{}\"\n",
                 oc.uri(),
                 db.display()

@@ -104,10 +104,9 @@ struct UserFile {
     role: Role,
     /// For admins: a project name from `[opencode.projects]` (or the default project's name).
     project: Option<String>,
-    /// Providers whose models the guest may use. API-key providers bill the owner per token,
-    /// so the default is only the Claude Code login (the owner's Claude plan).
-    #[serde(default = "default_guest_providers")]
-    providers: Vec<String>,
+    /// Providers whose models the guest may use. Required: API-key providers bill the owner per token,
+    /// so the owner must name them on purpose (for example `["claude-agent"]` for a Claude Code login).
+    providers: Option<Vec<String>>,
     /// The guest's starting model as `provider/model`; else the owner's, when its provider is allowed.
     model: Option<String>,
     /// What `/mode build` may do in the guest's sessions. Off unless the owner opts in.
@@ -136,10 +135,6 @@ impl BuildLevel {
             BuildLevel::Full => "file edits and shell commands in the project folder",
         }
     }
-}
-
-fn default_guest_providers() -> Vec<String> {
-    vec!["claude-agent".into()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,7 +180,7 @@ struct StorageFile {
     database: Option<PathBuf>,
 }
 
-fn default_api_base() -> String {
+pub fn default_api_base() -> String {
     "https://api.telegram.org".into()
 }
 fn default_poll_timeout() -> u64 {
@@ -552,8 +547,12 @@ impl Config {
                     projects.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
                 );
             };
+            let providers = match g.providers {
+                Some(p) if !p.is_empty() => p,
+                _ => bail!("telegram.users: admin {name} needs `providers`, e.g. providers = [\"claude-agent\"]"),
+            };
             if let Some(m) = &g.model
-                && !g.providers.iter().any(|p| m.starts_with(&format!("{p}/")))
+                && !providers.iter().any(|p| m.starts_with(&format!("{p}/")))
             {
                 bail!("telegram.users: {name}'s model {m:?} is not from one of their providers");
             }
@@ -561,7 +560,7 @@ impl Config {
                 id: g.id,
                 name,
                 project: (project.clone(), dir.clone()),
-                providers: g.providers,
+                providers,
                 model: g.model,
                 build: g.build,
             });
@@ -885,7 +884,7 @@ mod tests {
 
         let with_guest = MINIMAL.replace(
             "allowed_user_id = 42",
-            "allowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"sam\"\nrole = \"admin\"\nproject = \"project\"",
+            "allowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"sam\"\nrole = \"admin\"\nproject = \"project\"\nproviders = [\"claude-agent\"]",
         );
         let g = &Config::parse(&with_guest, &e).unwrap().telegram.guests[0];
         assert_eq!((g.id, g.name.as_str(), g.project.0.as_str()), (7, "sam", "project"));

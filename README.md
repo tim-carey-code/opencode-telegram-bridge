@@ -1,6 +1,9 @@
 # opencode-telegram-bridge
 
 A small Rust program that lets you send prompts to [OpenCode](https://opencode.ai) from a private Telegram bot.
+Anyone can run it: you create your own bot with @BotFather, run it on your own Linux machine next to your own
+OpenCode, and it uses whatever model plans and API keys you have connected to OpenCode. Nothing is hosted or
+shared; the author never sees your bot, prompts or keys. Released under the [MIT license](LICENSE).
 It runs on the same Linux machine as the OpenCode V2 service, talks to it over loopback, and keeps one
 dedicated, persistent session pinned to a configured project directory.
 
@@ -131,8 +134,8 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
 - has their own queue, sessions, `/model` and `/effort`, in their project only, and can't see or continue the
   owner's sessions (a reply to someone else's answer starts nothing), cancel or stop the owner's prompts, or tap
   the owner's buttons;
-- can pick only models from their `providers` (default `["claude-agent"]`, the owner's Claude plan through Claude
-  Code). API-key providers stay the owner's;
+- can pick only models from their `providers`, which you must list for each admin (for example
+  `["claude-agent"]`, the owner's Claude plan through Claude Code). API-key providers stay the owner's unless you list them;
 - can't use `/project`, `/new` or `/spawn`;
 - starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
@@ -169,6 +172,20 @@ starting with `-100`). Put it in the config and restart:
 allowed_chat_ids = [-1001234567890]
 ```
 
+## Install
+
+Download the tarball for your machine (`x86_64-linux` or `aarch64-linux`) and `SHA256SUMS` from the
+[latest release](https://github.com/tim-carey-code/opencode-telegram-bridge/releases/latest), then:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar xzf opencode-telegram-*-linux.tar.gz
+install -Dm755 opencode-telegram-*-linux/opencode-telegram ~/.local/bin/opencode-telegram
+opencode-telegram setup
+```
+
+The binaries are built on Ubuntu 22.04 (glibc 2.35 or newer). Anything else, or to change the code, build from source:
+
 ## Build
 
 ```sh
@@ -177,6 +194,8 @@ install -Dm755 target/release/opencode-telegram ~/.local/bin/opencode-telegram
 ```
 
 ## Configure
+
+The quick way: run `opencode-telegram setup` (see [Setup](#setup)). The manual way is below.
 
 ```sh
 mkdir -p ~/.config/opencode-telegram/credentials
@@ -218,6 +237,7 @@ Error messages and logs never print either value.
 ## Run
 
 ```sh
+opencode-telegram doctor  # check everything the bridge needs and say how to fix what is wrong
 opencode-telegram check   # verify config, bot token, OpenCode connection and agent, then exit
 opencode-telegram run     # run in the foreground
 opencode-telegram watch   # live read-only dashboard (see below)
@@ -227,6 +247,23 @@ At startup the bridge checks the bot token (`getMe`), refuses to start if the bo
 webhook (long polling cannot run beside it), checks OpenCode auth and the configured agent (`GET /api/agent` in the
 project directory), and creates or reloads its session. On the very first start it skips Telegram messages that were
 sent before the bridge existed.
+
+### Setup
+
+`opencode-telegram setup` is the guided first run. It asks for your bot token (create the bot with @BotFather's
+`/newbot`; the token is checked with Telegram), your Telegram user ID (send the bot any message and it reads the ID, or
+type it), the project folder, and the OpenCode address. It reads the OpenCode password itself
+(`opencode service get password`), writes `config.toml` and the two credential files next to it (folder `0700`, files
+`0600`), offers to install and start the systemd user service, and ends by running `doctor`. It won't replace existing
+files unless you add `--force`, and it never prints the token or the password. Use `--config PATH` for another location.
+
+### Doctor
+
+`opencode-telegram doctor` is the first thing to run when something doesn't work. It reports each item as `ok`, `warn`
+or `FAIL`, with a one-line fix: the config file, the bot token (`getMe`, and whether a webhook blocks long polling),
+credential files other users can read, the OpenCode service, password and agent, project folders, and the optional
+tools (`opencode`, `gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
+anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
 
 ### Watch dashboard
 
