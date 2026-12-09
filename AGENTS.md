@@ -72,8 +72,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Save the answer before sending it.** When a turn ends, its final text is stored under the prompt
   (`answer:{id}`, `src/bridge/deliver.rs`) before anything goes to Telegram, and the number of pieces sent is kept in
   `answer_sent:{id}`. After a restart an active prompt with a saved answer is not run or waited for again;
-  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece that fails four
-  times ends the prompt as failed, so a dead chat can't stall its session. Chunking (`Client::markdown_chunks`) must
+  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece the chat refuses four
+  times ends the prompt as failed, so a dead chat can't stall its session; network failures and Telegram 5xx/429 are an
+  outage and are retried with backoff (up to six hours) with the saved answer kept. Chunking (`Client::markdown_chunks`) must
   stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
