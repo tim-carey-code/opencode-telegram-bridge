@@ -131,8 +131,21 @@ impl Bridge {
                 level.describe()
             ),
         };
-        let text =
-            format!("Switch {label} to build mode?\n\nThe agent will be able to {what} /mode plan switches back.");
+        let issue = if self
+            .store
+            .get(&super::issue::issue_key(session))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            "\n\n⚠️ This session was started from a GitHub issue. Its text was written by whoever filed it, and in build mode \
+             the agent can act on it. Read the issue first, or start a fresh session for the build."
+        } else {
+            ""
+        };
+        let text = format!(
+            "Switch {label} to build mode?\n\nThe agent will be able to {what} /mode plan switches back.{issue}"
+        );
         let rows = vec![vec![
             ("✅ Yes, build".to_string(), "c:o:2".to_string()),
             ("Cancel".to_string(), "c:o:3".to_string()),

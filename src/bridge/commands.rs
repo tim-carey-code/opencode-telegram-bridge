@@ -305,14 +305,27 @@ impl Bridge {
         })
     }
 
-    pub(super) fn retry(&self, who: &Who, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
+    pub(super) async fn retry(&self, who: &Who, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
         let Some(last) = self.store.last_finished(who.id, who.is_owner())? else {
             return Ok("Nothing to retry yet.".into());
         };
-        let session = match last.session_id.clone() {
+        let mut session = match last.session_id.clone() {
             Some(s) => s,
             None => self.current_session(who)?,
         };
+        // An admin moved to another project must not re-run an old prompt in the project they no longer have.
+        if let Some(g) = &who.guest {
+            let dir = self
+                .oc
+                .get_session(&session)
+                .await
+                .ok()
+                .and_then(|i| i.location)
+                .map(|l| l.directory);
+            if dir.as_deref() != Some(g.project.1.to_string_lossy().as_ref()) {
+                session = self.current_session(who)?;
+            }
+        }
         let Some(files) = self.store.attachments(last.id)? else {
             return Ok("Can't retry that prompt: the files sent with it were deleted after 7 days.".into());
         };
