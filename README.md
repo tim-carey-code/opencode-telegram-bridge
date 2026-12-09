@@ -176,8 +176,10 @@ Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
 | `/stop` | `POST /api/session/{id}/interrupt` |
 | `/btw` | `POST /api/session/{id}/generate` |
 
-The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny `edit`, `shell`,
-`external_directory` and `question`. They are hard denies because nobody can answer a permission prompt from
+The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny everything
+(`* * deny`) and then allow only `read` (not `.env` files), `grep`, `glob` and `todowrite`. That also blocks session
+search, automations, subagents, worktrees and web tools, which OpenCode would otherwise allow. The bridge resets a
+session's rules to these before each prompt, so sessions made by an older version are fixed on their next prompt. They are hard denies because nobody can answer a permission prompt from
 Telegram.
 
 ## Files kept off GitHub

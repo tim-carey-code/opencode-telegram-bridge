@@ -1050,6 +1050,20 @@ impl Bridge {
         }
     }
 
+    /// Make the session's permission rules the configured ones (read-only), replacing any other.
+    async fn ensure_rules(&self, session: &str) -> Result<()> {
+        let want = &self.cfg.opencode.permissions;
+        let info = self.oc.get_session(session).await?;
+        if info.permissions.as_ref() != Some(want) {
+            info!(session, "session rules differ from the configured ones; resetting them");
+            self.oc
+                .set_permissions(session, want)
+                .await
+                .context("cannot set the session's permission rules")?;
+        }
+        Ok(())
+    }
+
     async fn process(&self, mut p: Prompt, session: &str) -> Result<()> {
         let session = session.to_string();
         let Some(who) = p.user_id.map_or(Some(self.owner()), |u| self.who(u)) else {
@@ -1077,6 +1091,14 @@ impl Bridge {
             }
         }
         if p.state == State::Queued {
+            // Sessions made by an older bridge carry looser rules; bring them to today's before anything runs.
+            if let Err(e) = self.ensure_rules(&session).await {
+                let text = format!("Could not check the session's permission rules: {e:#}");
+                self.store.finish(p.id, State::Failed, Some(&text))?;
+                self.reply(p.chat_id, Some(p.tg_message_id), &short_error(&anyhow::anyhow!(text)))
+                    .await;
+                return Ok(());
+            }
             self.store.mark_active(p.id, &session)?;
             p.state = State::Active;
         }

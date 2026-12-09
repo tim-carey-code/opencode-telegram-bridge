@@ -112,6 +112,9 @@ pub struct SessionInfo {
     pub title: Option<String>,
     pub location: Option<SessionLocation>,
     pub model: Option<SessionModel>,
+    /// The session's own permission rules (applied after its agent's).
+    #[serde(default)]
+    pub permissions: Option<Vec<PermissionRule>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,6 +305,14 @@ impl Client {
         let req = self
             .request(reqwest::Method::POST, &format!("/api/session/{session}/model"))
             .json(&json!({ "model": model_json(m) }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `PATCH /api/session/{id}`: replace the session's permission rules (applied after the agent's own).
+    pub async fn set_permissions(&self, session: &str, rules: &[PermissionRule]) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
+            .json(&json!({ "permissions": rules }));
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 

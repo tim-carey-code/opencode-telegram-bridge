@@ -48,9 +48,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   and finishes a prompt only when an `idle` message follows it.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
-- **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
-  `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
-  a way to switch to a write-capable agent without the owner's explicit decision.
+- **Read-only by default.** Sessions use the `plan` agent plus session rules that start with `* * deny` and allow
+  back only `read` (not `.env` files), `grep`, `glob` and `todowrite`. OpenCode v2.4.6 agents start from "allow
+  everything", so a list of denies would leave session search (reads every project's sessions), automations, session
+  moves, worktree creation, subagents and web tools open. Nobody can answer an `ask` from Telegram, so nothing is
+  left as `ask`. The bridge resets a session's rules to these before each prompt. Don't add a way to switch to a
+  write-capable agent without the owner's explicit decision.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

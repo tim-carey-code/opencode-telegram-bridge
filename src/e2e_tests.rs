@@ -22,6 +22,23 @@ struct FakeOpenCode {
     prompt_posts: Mutex<u32>,
     /// Prompt texts whose turn doesn't end until they are removed from here.
     held: Mutex<Vec<String>>,
+    /// Each session's permission rules, as set by `PATCH` (absent: none yet).
+    rules: Mutex<std::collections::HashMap<String, Value>>,
+}
+
+/// GET and PATCH on one session, backed by [`FakeOpenCode::rules`].
+struct SessionState(Arc<FakeOpenCode>);
+impl Respond for SessionState {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let id = session_of(req);
+        let mut rules = self.0.rules.lock().unwrap();
+        if req.method.as_str() == "PATCH" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            rules.insert(id.clone(), body["permissions"].clone());
+        }
+        let permissions = rules.get(&id).cloned().unwrap_or(Value::Null);
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "permissions": permissions}}))
+    }
 }
 
 /// The session ID in `/api/session/{id}/…`.
@@ -165,9 +182,8 @@ async fn setup_full(
         .respond_with(SessionCreator)
         .mount(&oc)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/session/ses_test"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+    Mock::given(path_regex(r"^/api/session/ses_[^/]+$"))
+        .respond_with(SessionState(fake.clone()))
         .mount(&oc)
         .await;
     Mock::given(method("POST"))
@@ -753,7 +769,7 @@ async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
     let status = sent_texts(&tg).await.last().unwrap().clone();
     assert!(
         status.starts_with("No turn is running.")
-            && status.contains("Other sessions (up to 3 run at once):\n• ses_telegram_spawn_400: running"),
+            && status.contains("Other sessions (up to 3 run at once):\n• a new session: running"),
         "{status}"
     );
     let texts = sent_texts(&tg).await;
@@ -773,7 +789,7 @@ async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
     bridge.handle_update(follow).await.unwrap();
     let ack = sent_texts(&tg).await.last().unwrap().clone();
     assert!(
-        ack.starts_with("Queued in ses_telegram_spawn_400. 1 prompt ahead of it."),
+        ack.starts_with("Queued in a new session. 1 prompt ahead of it."),
         "{ack}"
     );
 
@@ -1132,4 +1148,33 @@ async fn prompts_from_a_removed_admin_are_dropped() {
     assert!(fake.prompts.lock().unwrap().is_empty(), "never submitted");
     assert!(sent_texts(&tg).await.is_empty());
     worker.abort();
+}
+
+#[tokio::test]
+async fn a_session_with_old_looser_rules_is_reset_to_read_only_before_its_prompt_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("rules.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // As an older bridge left it: only the four denies.
+    fake.rules.lock().unwrap().insert(
+        "ses_test".into(),
+        json!([{"action": "edit", "resource": "*", "effect": "deny"}]),
+    );
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let rules = fake.rules.lock().unwrap()["ses_test"].clone();
+    let rules = rules.as_array().unwrap();
+    assert_eq!(rules[0], json!({"action": "*", "resource": "*", "effect": "deny"}));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "read" && r["resource"] == "*" && r["effect"] == "allow")
+    );
+    assert!(rules.iter().any(|r| r["action"] == "subagent" && r["effect"] == "deny"));
 }
