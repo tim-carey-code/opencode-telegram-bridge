@@ -405,6 +405,12 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
+            (Card::Mode { session } | Card::ModeConfirm { session }, 'o')
+                if self.current_session(who).ok().as_deref() != Some(session.as_str()) =>
+            {
+                // The person moved to another session or project since this card was sent.
+                self.stale(who, chat, message, stale).await
+            }
             (Card::Mode { session }, 'o') => {
                 if n == 1 {
                     let (text, rows) = self.confirm_card(who, &session).await;

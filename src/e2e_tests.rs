@@ -1220,8 +1220,17 @@ async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
     send(4, "/mode plan").await;
     let (agent, rules) = agent_and_rules(&fake, "ses_test").await;
     assert_eq!(agent, "plan");
-    assert_eq!(rules.len(), 4);
-    assert!(rules.iter().all(|(_, r, e)| r == "*" && e == "deny"), "{rules:?}");
+    assert_eq!(
+        rules[0],
+        ("*".into(), "*".into(), "deny".into()),
+        "deny-all first: {rules:?}"
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|(a, _, e)| (a == "edit" || a == "shell") && e == "allow"),
+        "{rules:?}"
+    );
 }
 
 async fn card_text(tg: &MockServer) -> String {
@@ -1369,7 +1378,11 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
     let (agent, rules) = fake2.sessions.lock().unwrap()[&session].clone();
     assert_eq!(agent, "plan");
     assert!(
-        rules.as_array().unwrap().iter().all(|r| r["effect"] == "deny"),
+        !rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| (r["action"] == "edit" || r["action"] == "shell") && r["effect"] == "allow"),
         "{rules}"
     );
 }
@@ -1418,4 +1431,107 @@ async fn plan_answers_that_ask_to_switch_get_a_mode_hint_only_for_people_who_can
     assert!(hinted.contains("Send /mode to switch"), "{hinted}");
     worker.abort();
     let _ = fake;
+}
+
+#[tokio::test]
+async fn a_session_with_old_looser_rules_is_reset_to_read_only_before_its_prompt_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("rules.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // As an older bridge left it: only the four denies.
+    fake.sessions.lock().unwrap().insert(
+        "ses_test".into(),
+        (
+            "plan".into(),
+            json!([{"action": "edit", "resource": "*", "effect": "deny"}]),
+        ),
+    );
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let rules = fake.sessions.lock().unwrap()["ses_test"].1.clone();
+    let rules = rules.as_array().unwrap();
+    assert_eq!(rules[0], json!({"action": "*", "resource": "*", "effect": "deny"}));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["action"] == "read" && r["resource"] == "*" && r["effect"] == "allow")
+    );
+    assert!(rules.iter().any(|r| r["action"] == "subagent" && r["effect"] == "deny"));
+}
+
+/// Review finding 3: a session on the build agent whose rules are the plan rules (an interrupted
+/// `/mode plan`) must end up in plan, never in build.
+#[tokio::test]
+async fn a_build_agent_with_plan_rules_is_returned_to_plan_not_promoted_to_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("half.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    let plan_rules = serde_json::to_value(bridge.config_permissions()).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("build".into(), plan_rules));
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let (agent, rules) = agent_and_rules(&fake, "ses_test").await;
+    assert_eq!(agent, "plan");
+    assert!(!rules.iter().any(|(a, _, e)| a == "edit" && e == "allow"), "{rules:?}");
+}
+
+#[tokio::test]
+async fn build_rules_deny_everything_not_needed_including_subagents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("sub.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(2, USER, USER, card_id, "c:o:2"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let (_, rules) = agent_and_rules(&fake, "ses_test").await;
+    assert_eq!(rules[0], ("*".into(), "*".into(), "deny".into()), "{rules:?}");
+    for denied in ["subagent", "question", "external_directory"] {
+        assert!(
+            rules.iter().any(|(a, r, e)| a == denied && r == "*" && e == "deny"),
+            "{denied}: {rules:?}"
+        );
+    }
+}
+
+/// Review finding 6: a confirmation card from before a project move can't switch the session any more.
+#[tokio::test]
+async fn an_old_mode_card_is_refused_after_the_session_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("old.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    // The person's current session is now another one.
+    bridge.set_current_session_for_test(USER, "ses_other");
+    bridge
+        .handle_update(tap(2, USER, USER, card_id, "c:o:2"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
 }

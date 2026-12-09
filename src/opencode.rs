@@ -115,6 +115,7 @@ pub struct SessionInfo {
     /// The session's primary agent (`plan` or `build` for bridge sessions).
     #[serde(default)]
     pub agent: Option<String>,
+    /// The session's own permission rules (applied after its agent's).
     #[serde(default)]
     pub permissions: Option<Vec<PermissionRule>>,
 }

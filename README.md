@@ -177,9 +177,13 @@ Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
 | `/stop` | `POST /api/session/{id}/interrupt` |
 | `/btw` | `POST /api/session/{id}/generate` |
 
-The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny `edit`, `shell`,
-`external_directory` and `question` (`/mode` changes them, see [Build mode](#build-mode)). `/mode` uses
-`POST /api/session/{id}/agent` and `PATCH /api/session/{id}`. They are hard denies because nobody can answer a permission prompt from
+The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny everything
+(`* * deny`) and then allow only `read` (not `.env` files), `grep`, `glob` and `todowrite`. That also blocks session
+search, automations, subagents, worktrees and web tools, which OpenCode would otherwise allow. `/mode` replaces these
+rules (see [Build mode](#build-mode)) and uses `POST /api/session/{id}/agent` and `PATCH /api/session/{id}`. The
+bridge checks a session's rules before each prompt, so sessions made by an older version are fixed on their next
+prompt, and any mismatch between a session's agent and its rules is resolved to plan. They are hard denies because
+nobody can answer a permission prompt from
 Telegram.
 
 ## Build mode
@@ -201,7 +205,13 @@ re-checks them before every prompt. What the rules allow depends on the person:
 | Admin | `build = "full"` | Same as the owner. Only for someone you'd give a shell on your machine. |
 | Admin | not set (default) | No build mode. |
 
-Things to know before enabling edits for an admin: they can still change project files that you or your agents later
+Build rules, like plan rules, deny everything and allow back only what is needed, so subagents, session search,
+automations and web tools stay off in build too.
+
+Things to know before enabling edits for an admin: **turn OpenCode's formatter off in their project** by putting
+`{"formatter": false}` in that project's `opencode.json` (the bridge's edit-only rules keep them from changing that
+file). Otherwise an admin who can write a `package.json` and a `prettier.config.mjs` can make OpenCode install and run
+prettier, which executes that config as your user. Beyond that, they can still change project files that you or your agents later
 trust, such as `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
 folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
 visible to everyone there.

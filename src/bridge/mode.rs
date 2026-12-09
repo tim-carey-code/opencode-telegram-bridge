@@ -146,6 +146,9 @@ impl Bridge {
         if build && level == BuildLevel::None {
             return Ok(NOT_ALLOWED.into());
         }
+        // Serialised with the worker handing a prompt to this session (see `process`).
+        let lock = self.session_lock(session);
+        let _guard = lock.lock().await;
         let running = self
             .store
             .pending()?
@@ -194,34 +197,36 @@ impl Bridge {
         Ok(())
     }
 
-    /// Before a prompt runs: bring the session's agent and rules in line with what `who` may do now.
-    /// Returns whether the session is in build mode.
+    /// Before a prompt runs: make the session's agent and rules agree with each other and with what `who`
+    /// may do now. Any doubt resolves to plan: a session is only left in build when its agent is build AND its
+    /// rules are exactly the build rules for this person's level. Returns whether it is in build mode.
     pub(super) async fn reconcile_mode(&self, who: &Who, session: &str) -> Result<bool> {
         let info = self.oc.get_session(session).await?;
-        let build = info.agent.as_deref() == Some(BUILD_AGENT);
         let level = who.build_level();
-        if build && level == BuildLevel::None {
+        let build_rules = build_permissions(level);
+        let plan_rules = &self.cfg.opencode.permissions;
+        let agent_is_build = info.agent.as_deref() == Some(BUILD_AGENT);
+        if agent_is_build && level != BuildLevel::None && info.permissions.as_ref() == Some(&build_rules) {
+            return Ok(true);
+        }
+        if agent_is_build {
             warn!(
                 session,
                 user = who.id,
-                "build mode is no longer allowed; switching the session to plan"
+                "build agent without matching build rules; returning the session to plan"
             );
             self.to_plan(session).await?;
-            return Ok(false);
-        }
-        let want = if build {
-            build_permissions(level)
-        } else {
-            self.cfg.opencode.permissions.clone()
-        };
-        if info.permissions.as_ref() != Some(&want) {
-            info!(session, build, "session rules differ from its mode; resetting them");
+        } else if info.permissions.as_ref() != Some(plan_rules) {
+            info!(
+                session,
+                "plan session has other rules than the plan rules; resetting them"
+            );
             self.oc
-                .set_permissions(session, &want)
+                .set_permissions(session, plan_rules)
                 .await
                 .context("cannot set the session's permission rules")?;
         }
-        Ok(build)
+        Ok(false)
     }
 }
 

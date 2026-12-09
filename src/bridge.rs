@@ -64,6 +64,9 @@ pub struct Bridge {
     tg: telegram::Client,
     wake: Notify,
     bot: std::sync::OnceLock<BotIdentity>,
+    /// One lock per session, held while a prompt is handed over and while `/mode` switches it, so a switch
+    /// can't land between the "is a turn running?" check and a prompt starting.
+    session_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,6 +298,7 @@ impl Bridge {
             tg,
             wake: Notify::new(),
             bot: std::sync::OnceLock::new(),
+            session_locks: Default::default(),
         }))
     }
 
@@ -383,6 +387,23 @@ impl Bridge {
                 anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_permissions(&self) -> Vec<opencode::PermissionRule> {
+        self.cfg.opencode.permissions.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_current_session_for_test(&self, user: i64, session: &str) {
+        let who = self.who(user).unwrap();
+        self.store.set(&who.key(store::KEY_SESSION), session).unwrap();
+    }
+
+    /// The lock that orders `/mode` switches and prompt hand-overs on one session.
+    pub(crate) fn session_lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(locks.entry(session.to_string()).or_default())
     }
 
     /// The person behind a Telegram user ID, if they may use the bot.
@@ -1083,6 +1104,10 @@ impl Bridge {
                 Err(e) => warn!("cannot read the session model: {e:#}"),
             }
         }
+        // Hold the session's lock from the mode check until the prompt is marked active, so `/mode` can't
+        // switch the session in between (it takes the same lock and then sees the active prompt).
+        let lock = self.session_lock(&session);
+        let guard = lock.lock().await;
         // The session's mode must match what its person may do now (the owner may have narrowed it).
         // A prompt resumed after a restart was already handed over, so it only needs the mode for the hint.
         let build = if p.state == State::Queued {
@@ -1103,6 +1128,7 @@ impl Bridge {
             self.store.mark_active(p.id, &session)?;
             p.state = State::Active;
         }
+        drop(guard);
         info!(prompt = p.id, resumed = p.submitted, "processing prompt");
 
         if let Err(e) = self.submit(&p, &session).await {
