@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn renders_sessions_queues_and_errors() {
         let s = Snapshot {
-            project: "rimeblood".into(),
+            project: "myproject".into(),
             sessions: vec![SessionRow {
                 title: "Fix login".into(),
                 current: true,
@@ -319,7 +319,7 @@ mod tests {
             errors: vec![(125_000, "boom".into())],
         };
         let text = render(&s, "12:00:00 UTC");
-        assert!(text.starts_with("📊 Dashboard · rimeblood · 12:00:00 UTC\nRunning 1 of 3 · waiting 2"));
+        assert!(text.starts_with("📊 Dashboard · myproject · 12:00:00 UTC\nRunning 1 of 3 · waiting 2"));
         assert!(text.contains("1. Fix login ✅\n   running · 2 queued · 🔨 build\n   claude-agent/sonnet high"));
         assert!(text.contains("• buddy: 0 running, 0 waiting"));
         assert!(text.contains("• 2m ago: boom"));
