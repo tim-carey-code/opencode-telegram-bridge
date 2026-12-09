@@ -96,6 +96,11 @@ progress_after_secs = 10
 # owner_starts_in_build = false
 # external_dirs = ["/home/YOU/Projects/worktrees"]
 
+# Pull requests from the "Push and open a PR" button go to the repository's default branch (main). To send a
+# project's PRs to another branch, name it here by project name:
+# [opencode.pr_base]
+# myapp = "develop"
+
 # Other projects /project can switch between, by name. project_dir above is
 # always the first. Each project keeps its own session.
 # [opencode.projects]

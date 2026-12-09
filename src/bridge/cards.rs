@@ -45,6 +45,9 @@ pub(super) enum Card {
     /// "Push and open a PR?" after a build turn.
     OpenPr {
         session: String,
+        /// The branch the PR goes to, as the card showed it (empty on cards from older versions).
+        #[serde(default)]
+        base: String,
         title: String,
         /// The pull request description shown on the card and posted as the PR body.
         #[serde(default)]
@@ -569,6 +572,7 @@ impl Bridge {
             (
                 Card::OpenPr {
                     session,
+                    base,
                     title,
                     body,
                     since_ms,
@@ -590,6 +594,7 @@ impl Bridge {
                         who,
                         chat,
                         &session,
+                        &base,
                         &title,
                         &body,
                         since_ms,

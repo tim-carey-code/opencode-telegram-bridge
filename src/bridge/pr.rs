@@ -105,6 +105,25 @@ fn build_body(issue: Option<i64>, sections: &str) -> String {
     body
 }
 
+/// The card's lines about where the PR goes, with a warning when the folder's branch is not simply on top of it.
+fn base_note(b: &github::Base) -> String {
+    let mut s = format!("\nThe pull request goes to {}.", b.branch);
+    if b.ahead > 0 {
+        s.push_str(&format!(
+            "\n⚠️ The checked-out branch {} has {} commit(s) that are not on {}. They would be part of this pull request too.",
+            b.checked_out, b.ahead, b.branch
+        ));
+    }
+    if b.behind > 0 {
+        s.push_str(&format!(
+            "\n⚠️ The folder is {} commit(s) behind {} on GitHub, so this starts from older code. If the PR shows conflicts, merge {} into the folder's branch first.",
+            b.behind, b.branch, b.branch
+        ));
+    }
+    s.push('\n');
+    s
+}
+
 /// A warning when many of the new files look generated or like tool settings, which are easy to commit by accident.
 fn generated_warning(files: &[Entry]) -> Option<String> {
     let odd: Vec<&str> = files
@@ -140,6 +159,16 @@ impl Bridge {
             .into_iter()
             .any(|d| d.as_path() == Path::new(&dir))
             .then(|| PathBuf::from(dir))
+    }
+
+    /// The branch configured for PRs from `dir` (`opencode.pr_base`), if any; otherwise the default branch is used.
+    fn pr_base_of(&self, dir: &Path) -> Option<&str> {
+        self.cfg
+            .opencode
+            .pr_base
+            .iter()
+            .find(|(d, _)| d.as_path() == dir)
+            .map(|(_, b)| b.as_str())
     }
 
     /// The lock for PR operations on one folder.
@@ -212,6 +241,14 @@ impl Bridge {
             }
             Err(_) => return,
         }
+        let base = match github::pr_base(&dir, self.pr_base_of(&dir)).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.reply_only(chat, None, &format!("Not offering a pull request: {e}"))
+                    .await;
+                return;
+            }
+        };
         let mut text = String::new();
         if changes.files.is_empty() {
             text.push_str(
@@ -257,6 +294,7 @@ impl Bridge {
             self.reply_only(chat, None, text.trim_end()).await;
             return;
         }
+        text.push_str(&base_note(&base));
         text.push_str("\nNothing else is touched, and your working folder stays exactly as it is.");
         let issue = self.issue_for(session, prompt_text);
         let (title, body, drafted) = self.draft_pr(session, &dir, issue, &changes.files, prompt_text).await;
@@ -280,6 +318,7 @@ impl Bridge {
             &rows,
             &Card::OpenPr {
                 session: session.to_string(),
+                base: base.branch,
                 title,
                 body,
                 since_ms,
@@ -356,6 +395,7 @@ impl Bridge {
         who: &Who,
         chat: i64,
         session: &str,
+        base: &str,
         title: &str,
         body: &str,
         since_ms: i64,
@@ -393,7 +433,20 @@ impl Bridge {
             Err(e) => return Ok(format!("Could not check the folder: {e}")),
         }
         let branch = format!("telegram/{}", crate::store::now_ms());
-        let url = match github::open_pr(&dir, files, &branch, title, body).await {
+        // Cards from before the base was stored target the configured or default branch, never the checked-out one.
+        let base = if base.is_empty() {
+            match github::pr_base(&dir, self.pr_base_of(&dir)).await {
+                Ok(b) => b.branch,
+                Err(e) => {
+                    return Ok(format!(
+                        "Could not open the pull request: {e}\nYour files are untouched."
+                    ));
+                }
+            }
+        } else {
+            base.to_string()
+        };
+        let url = match github::open_pr(&dir, files, &branch, &base, title, body).await {
             Ok(u) => u,
             Err(e) => {
                 warn!("opening a PR failed: {e:#}");
