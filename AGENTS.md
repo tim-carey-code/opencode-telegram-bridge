@@ -41,6 +41,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 
 | `src/github.rs` | Reads GitHub through the logged-in `gh` CLI (no token held by the bridge); issue text is untrusted data |
 | `src/bridge/issue.rs` | `/issue <n>`: a new plan session seeded from a GitHub issue (owner only) |
+| `src/bridge/pr.rs` | After an owner's build turn: the "Push and open a PR" card, the git/gh steps, CI report back |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
@@ -104,7 +105,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
   logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
   (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.
-  `/issue` is owner-only like `/spawn`.
+  `/issue` is owner-only like `/spawn`. A pull request is opened only by the owner tapping the card that lists every
+  changed file (`src/bridge/pr.rs`, `github::changes`); files that look secret are never committed. The tap re-checks the
+  folder against the card's fingerprint (paths and contents), refuses while any turn is queued or running, takes a
+  per-folder lock, and is used once per card. The commit is built in a temporary index (`GIT_INDEX_FILE`) with
+  `commit-tree` and pushed by commit ID, so the working tree, index and checked-out branch are never touched. Admins never
+  get the card.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

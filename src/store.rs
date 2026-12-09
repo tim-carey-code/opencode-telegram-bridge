@@ -612,6 +612,14 @@ impl Store {
         })
     }
 
+    /// Set `key` only if it is not set yet; true for the one caller that set it. Atomic, so two taps can't both win.
+    pub fn claim(&self, key: &str) -> Result<bool> {
+        self.with(|conn| {
+            conn.execute("INSERT OR IGNORE INTO kv (key, value) VALUES (?1, '1')", params![key])
+                .map(|n| n == 1)
+        })
+    }
+
     /// Prompts not yet finished: the active one first, then the queue in order.
     pub fn pending(&self) -> Result<Vec<Prompt>> {
         self.with(|conn| {

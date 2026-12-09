@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::{error, warn};
 
 use super::commands::{label_of, provider_heading};
@@ -39,6 +40,15 @@ pub(super) enum Card {
     ModeConfirm { session: String },
     /// "Undo the last turn?" for one session; `message_id` is that turn's prompt.
     Undo { session: String, message_id: String },
+    /// "Push and open a PR?" after a build turn.
+    OpenPr {
+        session: String,
+        title: String,
+        /// The files and contents the card showed, as `github::Changes::fingerprint`.
+        fingerprint: String,
+        /// The listed files, committed exactly as shown.
+        files: Vec<crate::github::Entry>,
+    },
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -333,7 +343,7 @@ impl Bridge {
     }
 
     /// A button tap. Only the person who asked for the card, in an allowed chat, may use it.
-    pub(super) async fn handle_callback(&self, cq: CallbackQuery) {
+    pub(super) async fn handle_callback(self: &Arc<Self>, cq: CallbackQuery) {
         let answer = |text: Option<&'static str>| {
             let id = cq.id.clone();
             async move {
@@ -374,7 +384,15 @@ impl Bridge {
         }
     }
 
-    async fn tap(&self, who: &Who, chat: i64, message: i64, card: Card, action: char, n: usize) -> Result<()> {
+    async fn tap(
+        self: &Arc<Self>,
+        who: &Who,
+        chat: i64,
+        message: i64,
+        card: Card,
+        action: char,
+        n: usize,
+    ) -> Result<()> {
         let stale = "This card is out of date. Send the command again.";
         match (card, action) {
             (Card::Providers { items }, 'p') => {
@@ -495,6 +513,29 @@ impl Bridge {
             (Card::Undo { session, message_id }, 'u') => {
                 self.edit(who, chat, message, "Working on it…", &[], None).await;
                 let text = self.undo_tap(who, &session, &message_id, n == 0).await?;
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (
+                Card::OpenPr {
+                    session,
+                    title,
+                    fingerprint,
+                    files,
+                },
+                'p',
+            ) => {
+                let key = format!("prtap:{chat}:{message}");
+                // One tap per card, recorded before anything runs, so a double tap (or a replayed one) is harmless.
+                if !self.store.claim(&key)? {
+                    return Ok(());
+                }
+                if n == 0 {
+                    self.edit(who, chat, message, "Working on it…", &[], None).await;
+                }
+                let text = self
+                    .open_pr_tap(who, chat, &session, &title, &fingerprint, &files, n == 0)
+                    .await?;
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }

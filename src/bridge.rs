@@ -80,6 +80,7 @@ mod digest;
 
 mod issue;
 mod mode;
+mod pr;
 mod progress;
 mod schedule;
 mod silence;
@@ -1356,7 +1357,11 @@ impl Bridge {
         if build && who.is_owner() {
             self.record_turn(&session, &p, turn_started_ms).await;
         }
-        self.deliver(&p, &saved).await
+        let delivered = self.deliver(&p, &saved).await;
+        if build && result.outcome == "succeeded" && delivered.is_ok() {
+            self.offer_pr(&who, p.chat_id, &session, &p.text).await;
+        }
+        delivered
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
