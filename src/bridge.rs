@@ -990,7 +990,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Status => {
-                let text = self.status_text(who).await?;
+                let text = self.status_text(who, msg.chat.kind == "private").await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Stop(arg) => {
@@ -1116,7 +1116,7 @@ impl Bridge {
         }
     }
 
-    async fn status_text(&self, who: &Who) -> Result<String> {
+    async fn status_text(&self, who: &Who, private: bool) -> Result<String> {
         let pending = self.visible_pending(who)?;
         let session = self.current_session(who)?;
         let running = match self.oc.is_running(&session).await {
@@ -1141,7 +1141,7 @@ impl Bridge {
             n => format!("{n} prompts waiting."),
         };
         let mode = self.mode_line(who, &session).await;
-        let about = self.status_details(who, &session, running.is_some()).await;
+        let about = self.status_details(who, &session, running.is_some(), private).await;
         let mut text = format!("{turn} {waiting}\n{mode}\n\n{about}");
         // Other sessions with work, in the order they started.
         let mut others: Vec<(String, bool, usize)> = Vec::new();
@@ -1178,8 +1178,10 @@ impl Bridge {
     }
 
     /// The details under `/status`: who you are, the project, branch, session, model and the bridge itself. An admin
-    /// gets only their own project and session, and never a folder path.
-    async fn status_details(&self, who: &Who, session: &str, opencode_ok: bool) -> String {
+    /// gets only their own project and session, and never a folder path. The folder path and the open PR are shown
+    /// only to the owner in their private chat: in a group everyone can read the answer.
+    async fn status_details(&self, who: &Who, session: &str, opencode_ok: bool, private: bool) -> String {
+        let full = who.is_owner() && private;
         let dir = self.current_dir(who).unwrap_or_default();
         let mut lines = Vec::new();
         let role = match &who.guest {
@@ -1201,9 +1203,11 @@ impl Bridge {
                     .iter()
                     .find(|(_, d)| d.to_string_lossy() == dir)
                     .map(|(n, _)| n.clone());
-                match name {
-                    Some(n) => format!("{n} ({dir})"),
-                    None => dir.clone(),
+                match (name, full) {
+                    (Some(n), true) => format!("{n} ({dir})"),
+                    (Some(n), false) => n,
+                    (None, true) => dir.clone(),
+                    (None, false) => "(not one of the named projects)".into(),
                 }
             }
         };
@@ -1212,7 +1216,7 @@ impl Bridge {
         if let Some(branch) = crate::github::current_branch(path).await {
             let mut line = format!("🌿 Branch: {branch}");
             // Asking GitHub is the owner's business (`gh` is logged in as them), and it is slow, so it is capped.
-            if who.is_owner()
+            if full
                 && let Ok(Ok(Some(url))) =
                     tokio::time::timeout(Duration::from_secs(5), crate::github::open_pr_of_current_branch(path)).await
             {

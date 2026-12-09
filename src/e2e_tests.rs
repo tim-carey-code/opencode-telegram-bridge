@@ -1354,6 +1354,29 @@ async fn admin_setup(db: &std::path::Path, build: &str) -> (Arc<Bridge>, MockSer
 }
 
 #[tokio::test]
+async fn the_owners_status_in_a_group_shows_no_folder_path() {
+    let dir = tempfile::tempdir().unwrap();
+    const GROUP: i64 = -1001234;
+    let (bridge, tg, _oc, _fake) =
+        setup_full(&dir.path().join("sg.sqlite3"), "allowed_chat_ids = [-1001234]", "").await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, GROUP, "supergroup", "/status"))
+        .await
+        .unwrap();
+    let status = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(status.contains("👤 You: owner"), "{status}");
+    assert!(status.contains("📁 Project: p\n"), "{status}");
+    assert!(!status.contains("/srv"), "a group can't see folder paths: {status}");
+    // In the private chat the owner does see it.
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/status"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("📁 Project: p (/srv/p)"));
+}
+
+#[tokio::test]
 async fn an_admins_status_shows_only_their_own_project_and_no_paths() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("st.sqlite3"), "build = \"edits\"").await;
