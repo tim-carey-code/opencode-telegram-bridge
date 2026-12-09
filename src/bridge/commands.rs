@@ -284,6 +284,27 @@ impl Bridge {
         }
     }
 
+    /// `/cancel stuck`: drop the running prompts that OpenCode is no longer working on (the worker sees the mark,
+    /// fails the prompt and moves on). A prompt OpenCode is really running is never touched; use /stop for that.
+    pub(super) async fn cancel_stuck(&self, who: &Who) -> Result<String> {
+        let mut dropped = 0;
+        for p in self.visible_pending(who)? {
+            let Some(session) = p.session_id.as_deref() else {
+                continue;
+            };
+            if p.state != State::Active || self.oc.is_running(session).await.unwrap_or(true) {
+                continue;
+            }
+            self.store.set(&super::cancel_key(p.id), "1")?;
+            dropped += 1;
+        }
+        Ok(match dropped {
+            0 => "Nothing is stuck: every running prompt is being worked on by OpenCode (use /stop to interrupt one)."
+                .into(),
+            n => format!("Dropping {n} running prompt(s) that OpenCode is no longer working on."),
+        })
+    }
+
     pub(super) async fn retry(&self, who: &Who, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
         let Some(last) = self.store.last_finished(who.id, who.is_owner())? else {
             return Ok("Nothing to retry yet.".into());
