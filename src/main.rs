@@ -11,6 +11,7 @@ mod schedule;
 mod snapshot;
 mod store;
 mod telegram;
+mod usage;
 mod watch;
 
 #[cfg(test)]

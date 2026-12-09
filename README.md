@@ -35,6 +35,8 @@ dedicated, persistent session pinned to a configured project directory.
 | `/schedule in 30m\|every 2h\|daily 09:00 <prompt>` | Owner only. Runs the prompt later or repeatedly (times are UTC; repeats are at least 5 minutes apart; at most 10 schedules). Each schedule has its own read-only plan session in the project it was created in, and answers come back as a reply to the `/schedule` message. If the bot was off, a due schedule runs once, not once per missed slot, and a run is skipped while the previous one is still waiting or running. |
 | `/schedules`, `/unschedule <n>` | List the schedules, or remove one (its session and history are kept). |
 | `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. **🔄 Refresh** updates it in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
+| `/usage` | Tokens and cost for today and the last 7 days (UTC), per model; you also see it per person, but only in your private chat (never in a group). An admin sees only their own sessions. The numbers are what OpenCode records per reply: plan-based models (claude-agent) usually report $0, and `/btw` questions and automatic session titles are not included. |
+
 | `/spawn #12` (or `/spawn 12`) | Owner only, like `/spawn <prompt>`. When the argument is just an issue number, the new read-only session is seeded with that GitHub issue (title and body) of the current project, read through the `gh` CLI that is already logged in on your PC; no GitHub token is stored by the bot. The issue text is passed as untrusted data. Needs `gh` installed and logged in. `/issue 12` still works as a hidden alias. Any other text after `/spawn` is a normal prompt. |
 | Open a pull request (button) | Owner only. After a build turn that left changes, the bot lists **every** changed file (untracked folders expanded, ignored files never) and any files **left out because they look secret** (`.env`, keys, tokens, databases). Only your tap does anything, and only if the folder still holds exactly what the card showed and no turn is queued or running. It then commits exactly the listed files on top of the current commit in a temporary index, pushes that as a new `telegram/<time>` branch and opens a pull request with the logged-in `gh`. Your working folder, index and checked-out branch are never touched, so a failed push loses nothing and the error names the branch. More than 60 files is refused. The bot reports CI in the chat for up to 30 minutes (and says so when the repository has no CI). If the folder is also Nick's project, the card says the list may include his edits. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
@@ -111,6 +113,14 @@ bot also sends one "⏳ Working…" message and edits it, at most every few seco
 (`🔧 read lib.rs`, a file name or search pattern only, never a command line or a directory) and how many tool calls
 have run. It is deleted when the answer arrives, so quick turns never show it. In a shared group it is visible to
 everyone there, like the answer itself.
+
+## Morning digest
+
+Set `[digest] time = "08:00"` (and `utc_offset_minutes` for your time zone) and the owner gets one message a day with
+how many prompts finished since the last digest (ok and failed, how many were scheduled runs, who sent them), up to three
+recent errors with file paths cut down, and what is running or waiting now. It goes only to the owner's private chat.
+The offset is a fixed number of minutes and does not follow daylight saving, so adjust it when your clocks change. The last send is kept in the database, so a restart doesn't repeat it, and after downtime you get one digest for the
+gap. If Telegram refuses it, it is tried again every few minutes until it goes through; each digest counts from when the previous one was actually sent. The first start only starts the clock. It is off unless `time` is set.
 
 ## Sharing the bot
 
