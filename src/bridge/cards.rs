@@ -337,15 +337,8 @@ impl Bridge {
         // Stop the client's spinner first; the work below may take a moment.
         answer(None).await;
         if let Err(e) = self.tap(who, chat, msg.message_id, card, action, n).await {
-            self.edit(
-                who,
-                chat,
-                msg.message_id,
-                &format!("That didn't work: {e:#}"),
-                &[],
-                None,
-            )
-            .await;
+            self.edit(who, chat, msg.message_id, &super::short_error(&e), &[], None)
+                .await;
         }
     }
 

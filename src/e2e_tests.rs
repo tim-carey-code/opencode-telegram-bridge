@@ -1047,3 +1047,89 @@ async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
         .unwrap();
     assert_eq!(sent_texts(&tg).await.len(), before);
 }
+
+#[tokio::test]
+async fn an_admin_failure_is_reported_and_does_not_block_others() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    // No provider of this admin lists a model, so their session can't be set up.
+    let tg_extra = "[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"p\"\nproviders = [\"gone\"]";
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("f.sqlite3"), tg_extra, "").await;
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(800, ADMIN, ADMIN, "private", "hello"))
+        .await
+        .expect("the update counts as handled, so polling moves on");
+    let reply = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(reply.starts_with("That failed:") && reply.contains("gone"), "{reply}");
+    bridge
+        .handle_update(update(801, USER, USER, "private", "owner prompt"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await.last().unwrap(), "Queued. Nothing ahead of it.");
+}
+
+#[tokio::test]
+async fn an_admin_moved_to_another_project_gets_a_session_there() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.sqlite3");
+    let models = json!({"data": [{"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "variants": []}]});
+    let created_dirs = async |oc: &MockServer| -> Vec<Value> {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+            .filter(|b| b["metadata"]["telegramUser"] == ADMIN)
+            .map(|b| b["location"]["directory"].clone())
+            .collect()
+    };
+    for (n, project) in ["other", "p"].iter().enumerate() {
+        let tg_extra = format!("[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"{project}\"");
+        let extra = "[opencode.projects]\nother = \"/srv/other\"";
+        let (bridge, _tg, oc, _fake) = setup_full(&db, &tg_extra, extra).await;
+        Mock::given(method("GET"))
+            .and(path("/api/model"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(models.clone()))
+            .mount(&oc)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/session/[^/]+/model$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&oc)
+            .await;
+        bridge.startup_checks().await.unwrap();
+        bridge
+            .handle_update(update(810 + n as i64, ADMIN, ADMIN, "private", "hi"))
+            .await
+            .unwrap();
+        let expected = if n == 0 { "/srv/other" } else { "/srv/p" };
+        assert_eq!(created_dirs(&oc).await, [json!(expected)], "project {project}");
+    }
+}
+
+#[tokio::test]
+async fn prompts_from_a_removed_admin_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("r.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    let s = Store::open(&db).unwrap();
+    // Queued while user 999 was still an admin; they are no longer in the config.
+    s.enqueue(820, 999, 8200, "left over", "ses_test", 999).unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || s.pending().unwrap().is_empty()).await;
+    assert!(fake.prompts.lock().unwrap().is_empty(), "never submitted");
+    assert!(sent_texts(&tg).await.is_empty());
+    worker.abort();
+}

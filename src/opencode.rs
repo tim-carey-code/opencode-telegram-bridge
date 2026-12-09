@@ -110,7 +110,13 @@ struct Cursor {
 pub struct SessionInfo {
     pub id: String,
     pub title: Option<String>,
+    pub location: Option<SessionLocation>,
     pub model: Option<SessionModel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionLocation {
+    pub directory: String,
 }
 
 /// One entry of `GET /api/session`.

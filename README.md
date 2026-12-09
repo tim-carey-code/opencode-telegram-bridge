@@ -21,7 +21,7 @@ dedicated, persistent session pinned to a configured project directory.
 | `/spawn <prompt>` | Runs the prompt in a brand-new session, alongside the others (see *Parallel sessions*). |
 | Reply to a bot message | Continues the session that message came from, even if another session is current. |
 | `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work. |
-| `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn. A session's next prompt starts once OpenCode records the turn's end. |
+| `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn, and `/stop` as a reply to a session's message interrupts that session. A session's next prompt starts once OpenCode records the turn's end. |
 | `/new` | Starts a fresh session for your next prompts. Prompts already queued stay in their sessions. |
 | `/queue` | Lists the running prompts and the waiting ones, numbered, with their session when several have work. |
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
@@ -58,6 +58,9 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
 - can't use `/project`, `/new` or `/spawn`;
 - uses the same read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets.
+
+In a shared group, the bot answers in the group, so everyone there sees both the owner's and the admins' answers
+(queues, sessions and buttons stay separate). Keep prompts you want private to your own chat with the bot.
 
 The owner sees everyone's prompts in `/queue` and `/status` and can cancel or stop them. To find someone's user ID,
 have them message the bot: the log shows `user_id` for messages from people who aren't allowed (never the text).
