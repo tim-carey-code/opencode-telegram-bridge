@@ -404,6 +404,8 @@ fn resolve_secret(
     credential: &str,
     env_key: &str,
     file: Option<&Path>,
+    // `<config folder>/credentials/<credential>`: where the README's manual install and `setup` store it.
+    fallback: Option<PathBuf>,
     what: &str,
 ) -> Result<Option<Secret>> {
     if let Some(dir) = env.env("CREDENTIALS_DIRECTORY").filter(|v| !v.is_empty()) {
@@ -422,6 +424,9 @@ fn resolve_secret(
     if let Some(file) = file {
         let file = expand_home(file, env);
         return read_secret_file(&file, what).map(Some);
+    }
+    if let Some(path) = fallback.filter(|p| p.exists()) {
+        return read_secret_file(&path, what).map(Some);
     }
     Ok(None)
 }
@@ -449,7 +454,7 @@ impl Config {
     pub fn load(path: &Path, env: &dyn CredentialSource) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
-        Self::parse(&text, env)
+        Self::parse_inner(&text, env, true, path.parent())
     }
 
     /// Like [`Self::load`] for the read-only `watch` command: the bot token is neither read nor checked
@@ -457,14 +462,20 @@ impl Config {
     pub fn load_for_watch(path: &Path, env: &dyn CredentialSource) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
-        Self::parse_inner(&text, env, false)
+        Self::parse_inner(&text, env, false, path.parent())
     }
 
+    #[cfg(test)]
     pub fn parse(text: &str, env: &dyn CredentialSource) -> Result<Self> {
-        Self::parse_inner(text, env, true)
+        Self::parse_inner(text, env, true, None)
     }
 
-    fn parse_inner(text: &str, env: &dyn CredentialSource, need_token: bool) -> Result<Self> {
+    fn parse_inner(
+        text: &str,
+        env: &dyn CredentialSource,
+        need_token: bool,
+        config_dir: Option<&Path>,
+    ) -> Result<Self> {
         let file: FileConfig = toml::from_str(text).context("invalid config file")?;
 
         if file.telegram.allowed_user_id.is_some_and(|id| id <= 0) || file.telegram.users.iter().any(|u| u.id <= 0) {
@@ -572,11 +583,12 @@ impl Config {
                 BOT_TOKEN_CREDENTIAL,
                 BOT_TOKEN_ENV,
                 file.telegram.token_file.as_deref(),
+                config_dir.map(|d| d.join("credentials").join(BOT_TOKEN_CREDENTIAL)),
                 "Telegram bot token",
             )?
             .with_context(|| {
                 format!(
-                    "no Telegram bot token: provide the systemd credential {BOT_TOKEN_CREDENTIAL}, set {BOT_TOKEN_ENV}, or set telegram.token_file"
+                    "no Telegram bot token: provide the systemd credential {BOT_TOKEN_CREDENTIAL}, set {BOT_TOKEN_ENV}, or set telegram.token_file (or put it in credentials/{BOT_TOKEN_CREDENTIAL} next to the config file)"
                 )
             })?;
             if !token.expose().contains(':') {
@@ -592,6 +604,7 @@ impl Config {
             OPENCODE_PASSWORD_CREDENTIAL,
             OPENCODE_PASSWORD_ENV,
             file.opencode.password_file.as_deref(),
+            config_dir.map(|d| d.join("credentials").join(OPENCODE_PASSWORD_CREDENTIAL)),
             "OpenCode password",
         )?;
 
@@ -814,11 +827,11 @@ mod tests {
     #[test]
     fn watch_needs_no_bot_token_even_a_malformed_one() {
         let (text, home) = (MINIMAL, ("HOME", "/home/x"));
-        let cfg = Config::parse_inner(text, &env(&[home]), false).unwrap();
+        let cfg = Config::parse_inner(text, &env(&[home]), false, None).unwrap();
         assert!(cfg.telegram.token.expose().contains(':'));
         let bad = env(&[home, (BOT_TOKEN_ENV, "garbage")]);
         assert!(Config::parse(text, &bad).is_err());
-        assert!(Config::parse_inner(text, &bad, false).is_ok());
+        assert!(Config::parse_inner(text, &bad, false, None).is_ok());
     }
 
     #[test]
@@ -918,5 +931,22 @@ mod tests {
         let cfg = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
         assert_eq!(cfg.opencode.permissions.len(), 1);
         assert_eq!(cfg.opencode.model.unwrap().provider_id, "anthropic");
+    }
+
+    #[test]
+    fn credentials_next_to_the_config_file_are_found_without_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = dir.path().join("credentials");
+        std::fs::create_dir(&creds).unwrap();
+        std::fs::write(creds.join(BOT_TOKEN_CREDENTIAL), "1:from-folder\n").unwrap();
+        std::fs::write(creds.join(OPENCODE_PASSWORD_CREDENTIAL), "pw-folder\n").unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, MINIMAL).unwrap();
+        let cfg = Config::load(&cfg_path, &env(&[])).unwrap();
+        assert_eq!(cfg.telegram.token.expose(), "1:from-folder");
+        assert_eq!(cfg.opencode.password.as_ref().unwrap().expose(), "pw-folder");
+        // An environment variable still wins.
+        let cfg = Config::load(&cfg_path, &env(&[(BOT_TOKEN_ENV, "2:from-env")])).unwrap();
+        assert_eq!(cfg.telegram.token.expose(), "2:from-env");
     }
 }
