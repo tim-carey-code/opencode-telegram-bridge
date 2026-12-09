@@ -39,7 +39,14 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-      - run: cargo test --release
+      - name: Test
+        # The push-and-PR tests make real git commits, which need an author identity (a fresh runner has none).
+        env:
+          GIT_AUTHOR_NAME: ci
+          GIT_AUTHOR_EMAIL: ci@example.invalid
+          GIT_COMMITTER_NAME: ci
+          GIT_COMMITTER_EMAIL: ci@example.invalid
+        run: run: cargo test --release
       - run: cargo build --release --locked
       - name: Package
         run: contrib/release/package.sh "${{ steps.v.outputs.version }}" "${{ matrix.label }}"
