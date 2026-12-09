@@ -4,15 +4,17 @@ A small Rust program that lets you send prompts to [OpenCode](https://opencode.a
 Anyone can run it: you create your own bot with @BotFather, run it on your own Linux machine next to your own
 OpenCode, and it uses whatever model plans and API keys you have connected to OpenCode. Nothing is hosted or
 shared; the author never sees your bot, prompts or keys. Released under the [MIT license](LICENSE).
-It runs on the same Linux machine as the OpenCode V2 service, talks to it over loopback, and keeps one
-dedicated, persistent session pinned to a configured project directory.
+It runs on the same Linux machine as the OpenCode V2 service and talks to it over loopback. Every new session
+starts read-only (plan mode), and you can run several sessions side by side.
 
 - Long polling only, so there is no public listener.
-- Only your numeric Telegram user ID is accepted: in your private chat with the bot, or in group chats you list in
-  the config. Other users, and groups you haven't listed, are ignored.
-- Every prompt is written to a local SQLite queue before it is acknowledged. One worker submits prompts in arrival
-  order, one turn at a time. Each prompt carries a stable OpenCode message ID, so retries and restarts never submit
-  it twice.
+- Only people you configure are accepted: the owner (your numeric Telegram user ID) and any admins you add, in
+  their own private chat with the bot, or in group chats you list in the config. Everyone else is ignored.
+- Every prompt is written to a local SQLite queue before it is acknowledged. Each session runs one turn at a time,
+  in arrival order, and up to `max_parallel` sessions run at once. Each prompt carries a stable OpenCode message ID,
+  so retries and restarts never submit it twice.
+- Telegram's servers see every prompt and answer: bot chats are not end-to-end encrypted. Don't send what you
+  would not put through a cloud service.
 
 ## Telegram commands
 
@@ -40,9 +42,8 @@ dedicated, persistent session pinned to a configured project directory.
 | `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. **🔄 Refresh** updates it in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
 | `/undo` | Owner only, build sessions only. Puts back the files the last **build** turn changed (files it created are removed, files it deleted come back) and removes that turn from the session, using OpenCode's snapshots. OpenCode's own revert overwrites without looking, so the bot refuses unless it is safe: the turn is the session's very last message, nobody else ran a prompt or used an OpenCode session in that folder since the turn started, and every file the turn changed still has exactly the content it had when the turn ended. The card lists exactly those files and needs a tap; the checks run again at the tap. It can't be undone, and it works one turn at a time, newest first. |
 | `/usage` | Tokens and cost for today and the last 7 days (UTC), per model; you also see it per person, but only in your private chat (never in a group). An admin sees only their own sessions. The numbers are what OpenCode records per reply: plan-based models (claude-agent) usually report $0, and `/btw` questions and automatic session titles are not included. |
-
 | `/spawn #12` (or `/spawn 12`) | Owner only, like `/spawn <prompt>`. When the argument is just an issue number, the new read-only session is seeded with that GitHub issue (title and body) of the current project, read through the `gh` CLI that is already logged in on your PC; no GitHub token is stored by the bot. The issue text is passed as untrusted data. Needs `gh` installed and logged in. `/issue 12` still works as a hidden alias. Any other text after `/spawn` is a normal prompt. |
-| Open a pull request (button) | Owner only. After a build turn that left changes, the bot lists **every** changed file (untracked folders expanded, ignored files never) and any files **left out because they look secret**: by name (`.env`, keys, tokens, databases) or by content (private keys, well-known token formats, `NAME=value` lines that look like real secrets). The content check is a safety net that can miss things, so keep real secrets in `.gitignore`. Before pushing it also checks that the finished commit holds exactly the files the card listed. Only your tap does anything, and only if the folder still holds exactly what the card showed and no turn is queued or running. It then commits exactly the listed files on top of the current commit in a temporary index, pushes that as a new `telegram/<time>` branch and opens a pull request with the logged-in `gh`. Your working folder, index and checked-out branch are never touched, so a failed push loses nothing and the error names the branch. More than 60 files is refused. The bot reports CI in the chat for up to 30 minutes (and says so when the repository has no CI). If the folder is also Nick's project, the card says the list may include his edits. |
+| Open a pull request (button) | Owner only. After a build turn that left changes, the bot lists **every** changed file (untracked folders expanded, ignored files never) and any files **left out because they look secret**: by name (`.env`, keys, tokens, databases) or by content (private keys, well-known token formats, `NAME=value` lines that look like real secrets). The content check is a safety net that can miss things, so keep real secrets in `.gitignore`. Before pushing it also checks that the finished commit holds exactly the files the card listed. Only your tap does anything, and only if the folder still holds exactly what the card showed and no turn is queued or running. It then commits exactly the listed files on top of the current commit in a temporary index, pushes that as a new `telegram/<time>` branch and opens a pull request with the logged-in `gh`. Your working folder, index and checked-out branch are never touched, so a failed push loses nothing and the error names the branch. More than 60 files is refused. The bot reports CI in the chat for up to 30 minutes (and says so when the repository has no CI). If the folder is also an admin's project, the card says the list may include their edits. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 
@@ -55,7 +56,7 @@ follow-up always sees the answer before it. Different sessions run at the same t
 which OpenCode writes from the first prompt. Sessions start read-only; if you put several in build mode, their parallel turns can edit the same files.
 Each running session uses your model quota at the same time.
 
-Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
+Buttons obey the same rules as commands: only the person a card belongs to can use it (the owner, or an admin for their own cards), in their private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
 
 ## Photos and files
@@ -174,7 +175,7 @@ allowed_chat_ids = [-1001234567890]
 
 ## Install
 
-Download the tarball for your machine (`x86_64-linux` or `aarch64-linux`) and `SHA256SUMS` from the
+No release has been published yet; until one is, build from source (see [Build](#build)). Once there is one, download the tarball for your machine (`x86_64-linux` or `aarch64-linux`) and `SHA256SUMS` from the
 [latest release](https://github.com/tim-carey-code/opencode-telegram-bridge/releases/latest), then:
 
 ```sh
@@ -292,6 +293,8 @@ systemctl --user enable --now opencode-telegram
 journalctl --user -u opencode-telegram -f
 ```
 
+A user service stops when you log out and doesn't start at boot unless you run `loginctl enable-linger $USER` once.
+
 The unit passes the credential files with `LoadCredential=`. If your systemd is too old to support credentials in
 user services, remove those two lines and set `token_file` / `password_file` in the config instead.
 
@@ -349,6 +352,12 @@ prettier, which executes that config as your user. Beyond that, they can still c
 trust, such as `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
 folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
 visible to everyone there.
+
+## What plan mode can read
+
+Plan mode is read-only, but not blind: the model can read files in the project folder and `grep` them, and what it
+reads goes to your model provider and into the chat. `read` is denied for `.env` files, but `grep` is not, so
+a search can still show their contents. Keep secrets out of project folders you point the bot at.
 
 ## Files kept off GitHub
 

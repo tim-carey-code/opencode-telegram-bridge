@@ -284,6 +284,27 @@ impl Bridge {
         }
     }
 
+    /// `/cancel stuck`: drop the running prompts that OpenCode is no longer working on (the worker sees the mark,
+    /// fails the prompt and moves on). A prompt OpenCode is really running is never touched; use /stop for that.
+    pub(super) async fn cancel_stuck(&self, who: &Who) -> Result<String> {
+        let mut dropped = 0;
+        for p in self.visible_pending(who)? {
+            let Some(session) = p.session_id.as_deref() else {
+                continue;
+            };
+            if p.state != State::Active || self.oc.is_running(session).await.unwrap_or(true) {
+                continue;
+            }
+            self.store.set(&super::cancel_key(p.id), "1")?;
+            dropped += 1;
+        }
+        Ok(match dropped {
+            0 => "Nothing is stuck: every running prompt is being worked on by OpenCode (use /stop to interrupt one)."
+                .into(),
+            n => format!("Dropping {n} running prompt(s) that OpenCode is no longer working on."),
+        })
+    }
+
     pub(super) fn retry(&self, who: &Who, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
         let Some(last) = self.store.last_finished(who.id, who.is_owner())? else {
             return Ok("Nothing to retry yet.".into());
@@ -661,13 +682,13 @@ mod tests {
             summary("ses_a", None, now - 3.0 * 86_400_000.0),
         ];
         assert_eq!(
-            sessions_text(&list, "ses_a", "rimeblood", now),
-            "Sessions in rimeblood:\n1. Fix the login bug · 5m ago\n2. (untitled) ✅ · 3d ago\n\n\
+            sessions_text(&list, "ses_a", "myproject", now),
+            "Sessions in myproject:\n1. Fix the login bug · 5m ago\n2. (untitled) ✅ · 3d ago\n\n\
              Switch with /sessions <n>. /new starts another."
         );
         assert_eq!(
-            sessions_text(&[], "x", "rimeblood", now),
-            "No Telegram sessions in rimeblood yet."
+            sessions_text(&[], "x", "myproject", now),
+            "No Telegram sessions in myproject yet."
         );
         let other: SessionSummary = serde_json::from_value(serde_json::json!({
             "id": "ses_tui", "time": {"created": 0, "updated": 0}, "metadata": {}

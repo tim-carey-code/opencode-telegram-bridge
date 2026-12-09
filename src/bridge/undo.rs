@@ -114,6 +114,25 @@ fn older_than(path: &Path, started_ms: i64) -> bool {
     ms < started_ms - 2000
 }
 
+/// Whether any folder between `root` and a path (not the file itself) is a symlink. A revert or a copy would then
+/// act on whatever the link points at, possibly outside the project, so such turns are never undone.
+fn goes_through_symlink(root: &Path, path: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(_) => return false, // nothing there (a created or deleted folder): nothing to follow
+        }
+    }
+    false
+}
+
 /// Most bytes of files copied aside before one undo.
 const BACKUP_CAP: u64 = 100 * 1024 * 1024;
 /// Backups are kept this long.
@@ -143,7 +162,12 @@ fn back_up(db: &Path, root: &Path, files: &[FileState], stamp: i64) -> Result<St
     let dest = base.join(&name);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dest)?;
     let mut total = 0u64;
+    let mut links = String::new();
     for f in files {
+        anyhow::ensure!(
+            !goes_through_symlink(root, &f.path),
+            "a file of this turn is reached through a symlinked folder"
+        );
         let src = root.join(&f.path);
         let Ok(m) = std::fs::symlink_metadata(&src) else {
             continue;
@@ -153,7 +177,8 @@ fn back_up(db: &Path, root: &Path, files: &[FileState], stamp: i64) -> Result<St
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
         }
         if m.file_type().is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &target)?;
+            // Only noted, never recreated: a copy of a link would make later writes go through it.
+            links.push_str(&format!("{} -> {}\n", f.path, std::fs::read_link(&src)?.display()));
         } else if m.is_file() {
             total += m.len();
             anyhow::ensure!(
@@ -163,6 +188,9 @@ fn back_up(db: &Path, root: &Path, files: &[FileState], stamp: i64) -> Result<St
             std::fs::copy(&src, &target)?;
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
         }
+    }
+    if !links.is_empty() {
+        std::fs::write(dest.join("symlinks.txt"), links)?;
     }
     Ok(name)
 }
@@ -211,6 +239,10 @@ impl Bridge {
             // that edited an ignore file or listed a file that is older than the turn itself.
             if paths.iter().any(|p| p.rsplit('/').next() == Some(".gitignore")) {
                 tracing::warn!("a turn edited .gitignore; /undo not offered");
+                return Ok(());
+            }
+            if paths.iter().any(|p| goes_through_symlink(&root, p)) {
+                tracing::warn!("a turn's files go through a symlinked folder; /undo not offered");
                 return Ok(());
             }
             if paths.iter().any(|p| older_than(&root.join(p), started_ms)) {
@@ -331,6 +363,13 @@ impl Bridge {
             )
         {
             return Err("I can't tell where that turn's files are on disk. Not undoing.".into());
+        }
+        if record
+            .files
+            .iter()
+            .any(|f| goes_through_symlink(Path::new(&record.root), &f.path))
+        {
+            return Err("One of that turn's files is now reached through a symlinked folder. Not undoing.".into());
         }
         // Every file still exactly as the turn left it.
         let paths: Vec<String> = record.files.iter().map(|f| f.path.clone()).collect();
@@ -458,7 +497,9 @@ impl Bridge {
                 "The files were put back, but OpenCode could not drop the turn from the history: {e}"
             ));
         }
-        Ok(format!("Undone: the files the turn listed are back as they were, and that turn is gone from the session. Git commits, branches and stashes the turn made are not undone, and neither is a pull request already opened. Copies of those files as they were just before are in `undo-backups/{backup}` next to the bot's database, kept for a week."))
+        Ok(format!(
+            "Undone: the files the turn listed are back as they were, and that turn is gone from the session. Git commits, branches and stashes the turn made are not undone, and neither is a pull request already opened. Copies of those files as they were just before are in `undo-backups/{backup}` next to the bot's database, kept for a week."
+        ))
     }
 
     /// A turn is queued for, active in, or running in `session`.
@@ -604,5 +645,46 @@ mod tests {
         big.set_len(BACKUP_CAP + 1).unwrap();
         let files = hash_files(root.path(), &["big.bin".into()]).unwrap();
         assert!(back_up(&db, root.path(), &files, 6).is_err());
+    }
+
+    #[test]
+    fn backups_never_follow_symlinks() {
+        let root = dir_with(&[("real/a.txt", "precious")]);
+        let outside = dir_with(&[("victim.txt", "outside the project")]);
+        // The turn swapped the folder `dir` for a symlink to somewhere else, and "listed" a file below it.
+        std::os::unix::fs::symlink(outside.path(), root.path().join("dir")).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("q.sqlite3");
+        let files = vec![
+            FileState {
+                path: "dir".into(),
+                hash: "link:x".into(),
+            },
+            FileState {
+                path: "dir/victim.txt".into(),
+                hash: "h".into(),
+            },
+        ];
+        assert!(goes_through_symlink(root.path(), "dir/victim.txt"));
+        assert!(!goes_through_symlink(root.path(), "real/a.txt"));
+        assert!(back_up(&db, root.path(), &files, 1).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("victim.txt")).unwrap(),
+            "outside the project",
+            "the file behind the link is untouched"
+        );
+        // A symlink listed on its own is noted in a file, not recreated.
+        let files = vec![FileState {
+            path: "dir".into(),
+            hash: "link:x".into(),
+        }];
+        let name = back_up(&db, root.path(), &files, 2).unwrap();
+        let dest = state.path().join("undo-backups").join(name);
+        assert!(!dest.join("dir").exists());
+        assert!(
+            std::fs::read_to_string(dest.join("symlinks.txt"))
+                .unwrap()
+                .starts_with("dir -> ")
+        );
     }
 }

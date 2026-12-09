@@ -1798,6 +1798,92 @@ async fn an_answer_that_cannot_be_delivered_fails_the_prompt_instead_of_stalling
     assert!(s.get("answer:1").unwrap().is_none());
 }
 
+#[tokio::test]
+async fn an_answer_survives_a_telegram_outage_and_is_delivered_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("outage.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // Telegram answers 502 for a while (more tries than a refusal would be given), then recovers.
+    Mock::given(path("/bot123:test-token/sendMessage"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_json(json!({"ok": false, "error_code": 502, "description": "Bad Gateway"})),
+        )
+        .up_to_n_times(12)
+        .with_priority(1)
+        .mount(&tg)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("outage.sqlite3")).unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.pending().unwrap().is_empty()).await;
+    worker.abort();
+    assert!(s.get("answer:1").unwrap().is_none());
+    let last = s.last_finished(USER, true).unwrap().unwrap();
+    assert_eq!(last.state, store::State::Done, "the prompt is done, not failed");
+}
+
+#[tokio::test]
+async fn a_prompt_whose_turn_end_never_comes_is_failed_instead_of_holding_its_session_for_ever() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("stuck.sqlite3"), "stuck_after_secs = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("lost".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "lost"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("stuck.sqlite3")).unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.pending().unwrap().is_empty()).await;
+    worker.abort();
+    let last = s.last_finished(USER, true).unwrap().unwrap();
+    assert_eq!(last.state, store::State::Failed);
+    assert!(
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("never reported an end"))
+    );
+}
+
+#[tokio::test]
+async fn cancel_stuck_drops_a_running_prompt_opencode_is_not_working_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("stuck2.sqlite3"), "stuck_after_secs = 3600").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("lost".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "lost"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("stuck2.sqlite3")).unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.active().unwrap().is_some()).await;
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/cancel stuck"))
+        .await
+        .unwrap();
+    assert!(
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("Dropping 1 running prompt"))
+    );
+    until(async || s.pending().unwrap().is_empty()).await;
+    worker.abort();
+    assert_eq!(
+        s.last_finished(USER, true).unwrap().unwrap().state,
+        store::State::Failed
+    );
+}
+
 /// Sessions of two people in the same project, and failed prompts of both.
 async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Store) {
     let (bridge, tg, oc, _fake) = admin_setup(db, "").await;
