@@ -127,7 +127,8 @@ pub fn to_telegram_html(md: &str) -> String {
                 TagEnd::Table => out.push('\n'),
                 _ => {}
             },
-            Event::Text(t) => out.push_str(&escape(&t)),
+            Event::Text(t) if in_code_block => out.push_str(&escape(&t)),
+            Event::Text(t) => out.push_str(&escape(&replace_shortcodes(&t))),
             Event::Code(t) => {
                 out.push_str("<code>");
                 out.push_str(&escape(&t));
@@ -191,6 +192,91 @@ fn trim_end_ws(s: &mut String) {
     s.truncate(len);
 }
 
+/// Common `:shortcode:` emoji, in case the model writes them instead of the emoji itself.
+const SHORTCODES: &[(&str, &str)] = &[
+    ("joy", "😂"),
+    ("rocket", "🚀"),
+    ("smile", "😄"),
+    ("grin", "😁"),
+    ("laughing", "😆"),
+    ("rofl", "🤣"),
+    ("wink", "😉"),
+    ("blush", "😊"),
+    ("thinking", "🤔"),
+    ("sweat_smile", "😅"),
+    ("sob", "😭"),
+    ("cry", "😢"),
+    ("heart", "❤️"),
+    ("fire", "🔥"),
+    ("tada", "🎉"),
+    ("sparkles", "✨"),
+    ("star", "⭐"),
+    ("eyes", "👀"),
+    ("+1", "👍"),
+    ("thumbsup", "👍"),
+    ("-1", "👎"),
+    ("thumbsdown", "👎"),
+    ("clap", "👏"),
+    ("pray", "🙏"),
+    ("muscle", "💪"),
+    ("wave", "👋"),
+    ("ok_hand", "👌"),
+    ("100", "💯"),
+    ("bulb", "💡"),
+    ("warning", "⚠️"),
+    ("x", "❌"),
+    ("white_check_mark", "✅"),
+    ("heavy_check_mark", "✔️"),
+    ("check", "✅"),
+    ("bug", "🐛"),
+    ("wrench", "🔧"),
+    ("hammer", "🔨"),
+    ("gear", "⚙️"),
+    ("lock", "🔒"),
+    ("key", "🔑"),
+    ("memo", "📝"),
+    ("package", "📦"),
+    ("zap", "⚡"),
+    ("boom", "💥"),
+    ("construction", "🚧"),
+    ("skull", "💀"),
+    ("sunglasses", "😎"),
+    ("party", "🥳"),
+    ("partying_face", "🥳"),
+    ("crab", "🦀"),
+    ("robot", "🤖"),
+];
+
+fn replace_shortcodes(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(':') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(':') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '+' || c == '-'))
+            .unwrap_or(after.len());
+        let emoji = (name_len > 0 && after[name_len..].starts_with(':'))
+            .then(|| SHORTCODES.iter().find(|(n, _)| *n == &after[..name_len]))
+            .flatten();
+        match emoji {
+            Some((_, e)) => {
+                out.push_str(e);
+                rest = &after[name_len + 1..];
+            }
+            None => {
+                out.push(':');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -252,5 +338,16 @@ mod tests {
             let html = to_telegram_html(c);
             assert_eq!(html.matches("<pre>").count(), html.matches("</pre>").count());
         }
+    }
+
+    #[test]
+    fn shortcodes_become_emoji_outside_code() {
+        assert_eq!(to_telegram_html("ship it :rocket: :joy:"), "ship it 🚀 😂");
+        assert_eq!(
+            to_telegram_html("time 12:30:45 and :unknown: and a:b"),
+            "time 12:30:45 and :unknown: and a:b"
+        );
+        assert!(to_telegram_html("`:joy:`").contains(":joy:"));
+        assert!(to_telegram_html("```\n:rocket:\n```").contains(":rocket:"));
     }
 }
