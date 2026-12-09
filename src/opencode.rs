@@ -81,6 +81,15 @@ pub struct Message {
     /// `succeeded`, `failed` or `interrupted` on `idle` messages.
     pub outcome: Option<String>,
     pub error: Option<Value>,
+    /// Assistant messages only: the files OpenCode's snapshots saw change during the step.
+    #[serde(default)]
+    pub snapshot: Option<MessageSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MessageSnapshot {
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 impl Message {
@@ -93,18 +102,6 @@ impl Message {
             .collect::<Vec<_>>()
             .join("")
     }
-}
-
-/// One file of a turn's diff.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ChangedFile {
-    pub file: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub additions: i64,
-    #[serde(default)]
-    pub deletions: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -350,14 +347,33 @@ impl Client {
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 
-    /// `GET /api/session/{id}/diff`: the files the session's last turn changed (patches are not read).
-    pub async fn last_turn_files(&self, session: &str) -> Result<Vec<ChangedFile>, Error> {
+    /// The ID of the newest message of `session`, if it has any.
+    pub async fn newest_message_id(&self, session: &str) -> Result<Option<String>, Error> {
+        let req = self
+            .request(reqwest::Method::GET, &format!("/api/session/{session}/message"))
+            .query(&[("order", "desc"), ("limit", "1")]);
+        let page: MessagePage = self.json(req, Self::SHORT).await?;
+        Ok(page.data.into_iter().next().map(|m| m.id))
+    }
+
+    /// Every session of `dir`, archived or not, from any client (not only the bridge's), newest first, at most 100
+    /// each. Used to find out whether anyone else worked in a folder.
+    pub async fn all_sessions(&self, dir: &str) -> Result<Vec<SessionSummary>, Error> {
         #[derive(Deserialize)]
         struct R {
-            data: Vec<ChangedFile>,
+            data: Vec<SessionSummary>,
         }
-        let req = self.request(reqwest::Method::GET, &format!("/api/session/{session}/diff"));
-        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+        let mut out = Vec::new();
+        for archived in ["false", "true"] {
+            let req = self.request(reqwest::Method::GET, "/api/session").query(&[
+                ("directory", dir),
+                ("order", "desc"),
+                ("limit", "100"),
+                ("archived", archived),
+            ]);
+            out.extend(self.json::<R>(req, Self::SHORT).await?.data);
+        }
+        Ok(out)
     }
 
     /// Stage a revert to just before `message_id` and put the files back as they were.

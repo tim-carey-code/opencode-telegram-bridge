@@ -731,18 +731,26 @@ impl Store {
         })
     }
 
-    /// The newest prompt of `session` that ran to an end (done or failed).
-    pub fn last_finished_in(&self, session: &str) -> Result<Option<Prompt>> {
+    /// The newest prompts of `session` that ran to an end (done or failed), newest first.
+    pub fn finished_in(&self, session: &str, limit: usize) -> Result<Vec<Prompt>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') AND session_id = ?1
+                 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            stmt.query_map(params![session, limit as i64], row_to_prompt)?.collect()
+        })
+    }
+
+    /// How many prompts of other sessions were queued, started or finished at or after `since_ms`.
+    pub fn other_prompts_since(&self, session: &str, since_ms: i64) -> Result<usize> {
         self.with(|conn| {
             conn.query_row(
-                &format!(
-                    "SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') AND session_id = ?1
-                     ORDER BY id DESC LIMIT 1"
-                ),
-                params![session],
-                row_to_prompt,
+                "SELECT COUNT(*) FROM prompts WHERE session_id IS NOT NULL AND session_id != ?1 AND updated_at >= ?2",
+                params![session, since_ms],
+                |r| r.get::<_, i64>(0),
             )
-            .optional()
+            .map(|n| n as usize)
         })
     }
 

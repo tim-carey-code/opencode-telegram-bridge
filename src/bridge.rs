@@ -1269,6 +1269,7 @@ impl Bridge {
                 return Ok(());
             }
         };
+        let turn_started_ms = store::now_ms();
         let submitted = self.submit(&p, &session, &files).await;
         // Files can be large; don't hold them for the whole turn (a re-send reads them again).
         drop(files);
@@ -1320,6 +1321,10 @@ impl Bridge {
         // Save before sending, so a restart resumes delivery instead of running or sending it again.
         self.save_answer(&p, &saved)?;
         info!(prompt = p.id, outcome = %result.outcome, "turn finished");
+        // What a later /undo needs to check that undoing is safe (owner's build turns only).
+        if build && who.is_owner() {
+            self.record_turn(&session, &p, turn_started_ms).await;
+        }
         self.deliver(&p, &saved).await
     }
 

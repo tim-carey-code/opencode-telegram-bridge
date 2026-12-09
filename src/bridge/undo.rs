@@ -1,71 +1,238 @@
-//! `/undo`: put back the files the current session's last turn changed, and drop that turn from the session's
-//! history, using OpenCode's own snapshot and revert support. Needs a confirmation tap that lists the files; only
-//! the person's own current session is ever touched, and never while a turn is running.
+//! `/undo`: put back the files a build turn changed and drop that turn from the session, using OpenCode's snapshot
+//! and revert support. OpenCode's revert restores every file the turn touched to its pre-turn state without looking
+//! at what is on disk now, so the bridge only offers it when it is provably safe, and refuses otherwise:
+//!
+//! - owner only, and only for a **build** turn the bridge itself recorded (a plan turn can have "seen" other people's
+//!   changes, which a revert would then undo);
+//! - the session's newest message is still the end of that turn (nothing was added since, by Telegram or the TUI);
+//! - nobody else used the folder from the turn's start on: no other prompt of any bridge session and no session of any
+//!   client in that folder was active since;
+//! - every file the turn changed (the union of OpenCode's per-step snapshot lists) still has exactly the content it
+//!   had when the turn ended, so no later edit, deletion or new file can be overwritten.
+//!
+//! The card lists exactly those files and needs a tap; the tap runs every check again under the session lock.
+
+use std::path::{Component, Path};
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::cards::Card;
 use super::{Bridge, Who};
+use crate::store::Prompt;
 use crate::telegram::Button;
 
-/// Files shown on the card before "and N more".
-const LIST_MAX: usize = 15;
+/// Most files an undo may touch; more than this can't be reviewed on a phone.
+const MAX_FILES: usize = 60;
+/// How many recent prompts of a session are looked at for the one to undo.
+const LOOKBACK: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FileState {
+    pub path: String,
+    /// SHA-256 of the content, `-` when the file does not exist, `dir` for a folder.
+    pub hash: String,
+}
+
+/// What the bridge saw when a build turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TurnRecord {
+    pub dir: String,
+    /// When the turn was handed to OpenCode (epoch ms).
+    pub started_ms: i64,
+    /// The session's newest message when the turn ended.
+    pub last_message_id: String,
+    pub files: Vec<FileState>,
+}
+
+fn record_key(prompt_id: i64) -> String {
+    format!("turn:{prompt_id}")
+}
+
+fn undone_key(prompt_id: i64) -> String {
+    format!("undone:{prompt_id}")
+}
+
+/// A relative path that stays inside its folder.
+fn safe_relative(path: &str) -> bool {
+    let p = Path::new(path);
+    !path.is_empty() && p.is_relative() && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// The content hash of each of `paths` under `dir` right now.
+pub(super) fn hash_files(dir: &Path, paths: &[String]) -> Result<Vec<FileState>> {
+    let mut out = Vec::new();
+    for path in paths {
+        anyhow::ensure!(safe_relative(path), "unexpected path in a turn's file list");
+        let full = dir.join(path);
+        let hash = match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "-".to_string(),
+            Err(e) => return Err(e.into()),
+            Ok(m) if m.is_dir() => "dir".to_string(),
+            Ok(m) if m.file_type().is_symlink() => {
+                format!("link:{}", std::fs::read_link(&full)?.to_string_lossy())
+            }
+            Ok(_) => format!("{:x}", Sha256::digest(std::fs::read(&full)?)),
+        };
+        out.push(FileState {
+            path: path.clone(),
+            hash,
+        });
+    }
+    Ok(out)
+}
+
+/// The files whose content differs from what was recorded.
+pub(super) fn changed_since(recorded: &[FileState], now: &[FileState]) -> Vec<String> {
+    recorded
+        .iter()
+        .zip(now)
+        .filter(|(a, b)| a != b)
+        .map(|(a, _)| a.path.clone())
+        .collect()
+}
+
+const MOVED_ON: &str = "The session has moved on since that turn.";
 
 impl Bridge {
+    /// Remember what a finished build turn left behind. Only for the owner's build turns; never fails the turn.
+    pub(super) async fn record_turn(&self, session: &str, prompt: &Prompt, started_ms: i64) {
+        let result: Result<()> = async {
+            let Some(after) = self.oc.messages_after(session, &prompt.oc_message_id).await? else {
+                return Ok(());
+            };
+            let Some(last) = after.last() else { return Ok(()) };
+            let mut paths: Vec<String> = after
+                .iter()
+                .filter(|m| m.kind == "assistant")
+                .filter_map(|m| m.snapshot.as_ref())
+                .flat_map(|s| s.files.iter().cloned())
+                .collect();
+            paths.sort();
+            paths.dedup();
+            let Some(dir) = self.oc.get_session(session).await?.location.map(|l| l.directory) else {
+                return Ok(());
+            };
+            if paths.is_empty() || paths.len() > MAX_FILES {
+                return Ok(());
+            }
+            let files = hash_files(Path::new(&dir), &paths)?;
+            let record = TurnRecord {
+                dir,
+                started_ms,
+                last_message_id: last.id.clone(),
+                files,
+            };
+            self.store
+                .set(&record_key(prompt.id), &serde_json::to_string(&record)?)?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!("could not record the turn for /undo: {e:#}");
+        }
+    }
+
+    /// Every check, in order. `Ok` carries the prompt and what was recorded; `Err` is the reason to show.
+    async fn undo_check(&self, who: &Who, session: &str) -> Result<(Prompt, TurnRecord), String> {
+        let internal = |e: &dyn std::fmt::Display| format!("Can't check that safely right now: {e}");
+        if !who.is_owner() {
+            return Err("Only the bot's owner can use /undo.".into());
+        }
+        if self.session_busy(session).await {
+            return Err("A turn is queued or running in this session. /stop it first, then /undo.".into());
+        }
+        if !self.is_build(session).await.map_err(|e| internal(&e))? {
+            return Err("/undo only works in a build session (see /mode).".into());
+        }
+        // The newest finished prompt that was not already undone.
+        let prompts = self.store.finished_in(session, LOOKBACK).map_err(|e| internal(&e))?;
+        let mut newest = None;
+        for p in prompts {
+            if self.store.get(&undone_key(p.id)).map_err(|e| internal(&e))?.is_none() {
+                newest = Some(p);
+                break;
+            }
+        }
+        let Some(prompt) = newest else {
+            return Err("Nothing to undo in this session.".into());
+        };
+        let Some(record) = self
+            .store
+            .get(&record_key(prompt.id))
+            .map_err(|e| internal(&e))?
+            .and_then(|r| serde_json::from_str::<TurnRecord>(&r).ok())
+        else {
+            return Err(
+                "The last turn isn't one I recorded as a build turn that changed files, so I won't undo it.".into(),
+            );
+        };
+        // Only that turn: nothing newer in the session (a later Telegram turn, or one from the TUI).
+        match self.oc.newest_message_id(session).await {
+            Ok(Some(id)) if id == record.last_message_id => {}
+            Ok(_) => return Err(format!("{MOVED_ON} /undo only reverts the very last turn.")),
+            Err(e) => return Err(internal(&e)),
+        }
+        // Nobody else worked in the folder since the turn started.
+        if self
+            .store
+            .other_prompts_since(session, record.started_ms)
+            .map_err(|e| internal(&e))?
+            > 0
+        {
+            return Err("Another session or person ran prompts while or after this turn ran, so their changes could be mixed in. Not undoing.".into());
+        }
+        let sessions = self.oc.all_sessions(&record.dir).await.map_err(|e| internal(&e))?;
+        if sessions
+            .iter()
+            .any(|s| s.id != session && s.time.updated >= record.started_ms as f64)
+        {
+            return Err("Another OpenCode session in this folder was active since this turn started, so its changes could be mixed in. Not undoing.".into());
+        }
+        // Every file still exactly as the turn left it.
+        let paths: Vec<String> = record.files.iter().map(|f| f.path.clone()).collect();
+        let now = hash_files(Path::new(&record.dir), &paths).map_err(|e| internal(&e))?;
+        let changed = changed_since(&record.files, &now);
+        if !changed.is_empty() {
+            let dir = &record.dir;
+            let shown: Vec<String> = changed
+                .iter()
+                .take(10)
+                .map(|p| crate::dashboard::scrub(p, dir))
+                .collect();
+            return Err(format!(
+                "These files changed after the turn, and undoing would overwrite those changes: {}. Not undoing.",
+                shown.join(", ")
+            ));
+        }
+        Ok((prompt, record))
+    }
+
     pub(super) async fn undo_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
         let session = self.current_session(who)?;
-        if self.session_busy(&session).await {
-            self.reply_only(
-                chat,
-                reply_to,
-                "A turn is running in this session. /stop it first, then /undo.",
-            )
-            .await;
-            return Ok(());
-        }
-        let Some(last) = self.store.last_finished_in(&session)? else {
-            self.reply_only(chat, reply_to, "Nothing to undo in this session yet.")
-                .await;
-            return Ok(());
-        };
-        let files = match self.oc.last_turn_files(&session).await {
-            Ok(f) => f,
-            Err(e) => {
-                self.reply_only(chat, reply_to, &format!("Can't read the last turn's changes: {e}"))
-                    .await;
+        let (prompt, record) = match self.undo_check(who, &session).await {
+            Ok(ok) => ok,
+            Err(why) => {
+                self.reply_only(chat, reply_to, &why).await;
                 return Ok(());
             }
         };
-        if files.is_empty() {
-            self.reply_only(
-                chat,
-                reply_to,
-                "The last turn changed no files, so there is nothing to undo.",
-            )
-            .await;
-            return Ok(());
-        }
-        let dir = self.current_dir(who)?;
-        let mut lines: Vec<String> = files
+        let lines: Vec<String> = record
+            .files
             .iter()
-            .take(LIST_MAX)
             .map(|f| {
-                format!(
-                    "{} {} (+{} −{})",
-                    f.status,
-                    crate::dashboard::scrub(&f.file, &dir),
-                    f.additions,
-                    f.deletions
-                )
+                let what = if f.hash == "-" { "(deleted by the turn)" } else { "" };
+                format!("{} {what}", crate::dashboard::scrub(&f.path, &record.dir))
+                    .trim_end()
+                    .to_string()
             })
             .collect();
-        if files.len() > LIST_MAX {
-            lines.push(format!("… and {} more", files.len() - LIST_MAX));
-        }
         let label = self.session_label(&session).await;
         let text = format!(
-            "Undo the last turn of {label}?\n{}\n\nThese files go back to how they were before that turn, and the turn \
-             (your prompt and the answer) is removed from the session's history. This can't be undone.",
+            "Undo the last turn of {label}?\nThese files go back to how they were before that turn (files it created are \
+             removed, files it deleted come back):\n{}\n\nThe turn (your prompt and the answer) is removed from the session. \
+             I checked that nothing else touched them since. This can't be undone.",
             lines.join("\n")
         );
         let rows: Vec<Vec<Button>> = vec![vec![
@@ -80,7 +247,7 @@ impl Bridge {
             &rows,
             &Card::Undo {
                 session,
-                message_id: last.oc_message_id,
+                message_id: prompt.oc_message_id,
             },
         )
         .await;
@@ -98,17 +265,19 @@ impl Bridge {
         // Shared with the queue worker, so no prompt starts mid-revert.
         let lock = self.session_lock(session);
         let _guard = lock.lock().await;
-        if self.session_busy(session).await {
-            return Ok("A turn is running in this session. /stop it first, then /undo.".into());
-        }
-        // Only the turn the card showed: if another one ran since, the card is stale.
-        match self.store.last_finished_in(session)? {
-            Some(p) if p.oc_message_id == message_id => {}
-            _ => return Ok("The session has moved on since that card. Send /undo again.".into()),
+        let (prompt, _record) = match self.undo_check(who, session).await {
+            Ok(ok) => ok,
+            Err(why) => return Ok(why),
+        };
+        // Only the turn the card showed.
+        if prompt.oc_message_id != message_id {
+            return Ok("The session has moved on since that card. Send /undo again.".into());
         }
         if let Err(e) = self.oc.revert_stage(session, message_id).await {
             return Ok(format!("OpenCode could not put the files back: {e}"));
         }
+        // Recorded as soon as the files are back, so a second /undo never lists this turn again.
+        self.store.set(&undone_key(prompt.id), "1")?;
         if let Err(e) = self.oc.revert_commit(session).await {
             return Ok(format!(
                 "The files were put back, but OpenCode could not drop the turn from the history: {e}"
@@ -125,5 +294,63 @@ impl Bridge {
             .map(|p| p.iter().any(|p| p.session_id.as_deref() == Some(session)))
             .unwrap_or(true);
         queued || self.oc.is_running(session).await.unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for (p, c) in files {
+            let full = d.path().join(p);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, c).unwrap();
+        }
+        d
+    }
+
+    fn state(d: &Path, paths: &[&str]) -> Vec<FileState> {
+        hash_files(d, &paths.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn unchanged_files_pass_and_later_edits_deletions_and_creations_are_caught() {
+        let d = dir_with(&[("a.txt", "one"), ("sub/b.txt", "two")]);
+        let at_turn_end = state(d.path(), &["a.txt", "sub/b.txt", "new.txt"]);
+        assert!(changed_since(&at_turn_end, &state(d.path(), &["a.txt", "sub/b.txt", "new.txt"])).is_empty());
+        // Edited later.
+        std::fs::write(d.path().join("a.txt"), "one, edited by someone").unwrap();
+        // Deleted later.
+        std::fs::remove_file(d.path().join("sub/b.txt")).unwrap();
+        // A file the turn had deleted (absent at the end) was created again by someone else.
+        std::fs::write(d.path().join("new.txt"), "theirs").unwrap();
+        let changed = changed_since(&at_turn_end, &state(d.path(), &["a.txt", "sub/b.txt", "new.txt"]));
+        assert_eq!(changed, ["a.txt", "sub/b.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn a_file_changed_and_changed_back_is_still_the_same_and_a_symlink_swap_is_caught() {
+        let d = dir_with(&[("a.txt", "one")]);
+        let before = state(d.path(), &["a.txt"]);
+        std::fs::write(d.path().join("a.txt"), "other").unwrap();
+        std::fs::write(d.path().join("a.txt"), "one").unwrap();
+        assert!(changed_since(&before, &state(d.path(), &["a.txt"])).is_empty());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(d.path().join("a.txt")).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", d.path().join("a.txt")).unwrap();
+            assert_eq!(changed_since(&before, &state(d.path(), &["a.txt"])), ["a.txt"]);
+        }
+    }
+
+    #[test]
+    fn paths_that_leave_the_folder_are_refused() {
+        let d = dir_with(&[]);
+        for bad in ["../x", "/etc/passwd", "", "a/../../b"] {
+            assert!(hash_files(d.path(), &[bad.to_string()]).is_err(), "{bad}");
+        }
+        assert!(hash_files(d.path(), &["ok/file.txt".to_string()]).is_ok());
     }
 }

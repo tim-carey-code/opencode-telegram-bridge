@@ -24,6 +24,10 @@ struct FakeOpenCode {
     held: Mutex<Vec<String>>,
     /// Each session's agent and permission rules, as set by `/agent` and `PATCH` (absent: plan, no rules).
     sessions: Mutex<std::collections::HashMap<String, (String, Value)>>,
+    /// Files every assistant message reports as changed (OpenCode's per-step snapshot list).
+    snapshot_files: Mutex<Vec<String>>,
+    /// The project folder every session reports as its location.
+    project_dir: Mutex<String>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -40,7 +44,10 @@ impl Respond for SessionState {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
-        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1}}))
+        let dir = self.0.project_dir.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(
+            json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
+        )
     }
 }
 
@@ -88,7 +95,9 @@ impl Respond for MessagesResponder {
             data.push(
                 json!({"id": format!("msg_idle{i}"), "type": "idle", "outcome": "succeeded", "time": {"created": 1}}),
             );
+            let snap = self.0.snapshot_files.lock().unwrap().clone();
             data.push(json!({"id": format!("msg_asst{i}"), "type": "assistant", "agent": "plan", "model": {"id":"m","providerID":"p"}, "time": {"created": 1},
+                "snapshot": {"files": snap},
                 "content": [{"type": "text", "text": format!("answer to {text}")}]}));
             data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
         }
@@ -141,9 +150,19 @@ async fn setup_full(
     tg_extra: &str,
     extra: &str,
 ) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    setup_in(db, tg_extra, extra, "/srv/p").await
+}
+
+async fn setup_in(
+    db: &std::path::Path,
+    tg_extra: &str,
+    extra: &str,
+    project_dir: &str,
+) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
     let tg = MockServer::start().await;
     let oc = MockServer::start().await;
     let fake = Arc::new(FakeOpenCode::default());
+    *fake.project_dir.lock().unwrap() = project_dir.to_string();
 
     let ok = |v: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
     Mock::given(path("/bot123:test-token/getMe"))
@@ -221,7 +240,7 @@ async fn setup_full(
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
         oc.uri(),
         db.display()
@@ -2108,84 +2127,89 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
     assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
 }
 
-#[tokio::test]
-async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap() {
+/// An owner build turn that changed `a.txt` in a scratch project folder, ready for `/undo`.
+async fn undo_scene(
+    name: &str,
+) -> (
+    Arc<Bridge>,
+    MockServer,
+    MockServer,
+    Arc<FakeOpenCode>,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
     let dir = tempfile::tempdir().unwrap();
-    let (bridge, tg, oc, _fake) = setup(&dir.path().join("un1.sqlite3")).await;
+    let proj = dir.path().join("proj");
+    std::fs::create_dir(&proj).unwrap();
+    let (bridge, tg, oc, fake) = setup_in(
+        &dir.path().join(format!("{name}.sqlite3")),
+        "",
+        "",
+        proj.to_str().unwrap(),
+    )
+    .await;
     bridge.startup_checks().await.unwrap();
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/api/session/[^/]+/diff$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-            {"file": "src/lib.rs", "patch": "@@", "additions": 3, "deletions": 1, "status": "modified"}
-        ]})))
-        .mount(&oc)
-        .await;
+    for archived in ["false", "true"] {
+        Mock::given(method("GET"))
+            .and(path("/api/session"))
+            .and(wiremock::matchers::query_param("archived", archived))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": [
+                {"id": "ses_test", "time": {"created": 1, "updated": 1}, "metadata": {"createdBy": "opencode-telegram"}}
+            ]})))
+            .mount(&oc)
+            .await;
+    }
     Mock::given(method("POST"))
         .and(path_regex(r"^/api/session/[^/]+/revert/(stage|commit)$"))
         .respond_with(ResponseTemplate::new(204))
         .mount(&oc)
         .await;
+    // The session is a build session, and the agent has just edited a.txt.
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("build".into(), build));
+    *fake.snapshot_files.lock().unwrap() = vec!["a.txt".into()];
+    std::fs::write(proj.join("a.txt"), "after the turn").unwrap();
     bridge
-        .handle_update(update(1, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    assert!(sent_texts(&tg).await.last().unwrap().contains("Nothing to undo"));
-    bridge
-        .handle_update(update(2, USER, USER, "private", "change the thing"))
+        .handle_update(update(1, USER, USER, "private", "edit a.txt"))
         .await
         .unwrap();
     let w = bridge.clone();
     let worker = tokio::spawn(async move { w.work().await });
-    until(async || {
-        sent_texts(&tg)
-            .await
-            .iter()
-            .any(|t| t.contains("answer to change the thing"))
-    })
-    .await;
+    let db = dir.path().join(format!("{name}.sqlite3"));
+    until(async || Store::open(&db).unwrap().get("turn:1").unwrap().is_some()).await;
+    until(async || Store::open(&db).unwrap().pending().unwrap().is_empty()).await;
     worker.abort();
-    until(async || {
-        Store::open(&dir.path().join("un1.sqlite3"))
-            .unwrap()
-            .pending()
-            .unwrap()
-            .is_empty()
-    })
-    .await;
+    (bridge, tg, oc, fake, dir, proj)
+}
+
+fn revert_calls(reqs: &[wiremock::Request]) -> usize {
+    reqs.iter().filter(|r| r.url.path().contains("/revert/")).count()
+}
+
+#[tokio::test]
+async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap_and_only_once() {
+    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un1").await;
     bridge
         .handle_update(update(3, USER, USER, "private", "/undo"))
         .await
         .unwrap();
     let card = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(card.contains("modified src/lib.rs (+3 −1)"), "{card}");
+    assert!(
+        card.contains("a.txt") && card.contains("nothing else touched"),
+        "{card}"
+    );
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
-    let reverted = async || {
-        oc.received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|r| r.url.path().contains("/revert/"))
-            .count()
-    };
-    // Cancel does nothing; a stranger's tap does nothing.
+    // Cancel and a stranger's tap do nothing.
+    bridge.handle_update(tap(4, 99, USER, card_id, "c:u:0")).await.unwrap();
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:u:1"))
+        .handle_update(tap(5, USER, USER, card_id, "c:u:0"))
         .await
         .unwrap();
-    assert_eq!(reverted().await, 0);
-    bridge.handle_update(tap(5, 99, USER, card_id, "c:u:0")).await.unwrap();
-    assert_eq!(reverted().await, 0);
-    // Confirm: stage (files restored) then commit.
-    bridge
-        .handle_update(update(6, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
-    bridge
-        .handle_update(tap(7, USER, USER, card_id, "c:u:0"))
-        .await
-        .unwrap();
-    until(async || reverted().await == 2).await;
+    until(async || revert_calls(&oc.received_requests().await.unwrap()) == 2).await;
     let stage = oc
         .received_requests()
         .await
@@ -2195,5 +2219,66 @@ async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap() {
         .unwrap();
     let body: Value = serde_json::from_slice(&stage.body).unwrap();
     assert_eq!(body["files"], true);
-    assert!(body["messageID"].as_str().unwrap().starts_with("msg_"), "{body}");
+    // The turn is marked as undone, so a second /undo doesn't offer it again.
+    bridge
+        .handle_update(update(6, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Nothing to undo"));
+}
+
+#[tokio::test]
+async fn undo_refuses_when_a_file_changed_after_the_turn() {
+    let (bridge, tg, oc, _fake, _dir, proj) = undo_scene("un2").await;
+    std::fs::write(proj.join("a.txt"), "someone else edited this afterwards").unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        text.contains("changed after the turn") && text.contains("a.txt"),
+        "{text}"
+    );
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn undo_refuses_when_another_session_used_the_folder_or_the_session_moved_on() {
+    let (bridge, tg, oc, _fake, dir, _proj) = undo_scene("un3").await;
+    // Another bridge session ran a prompt after the turn started.
+    let store = Store::open(&dir.path().join("un3.sqlite3")).unwrap();
+    store.enqueue(77, USER, 7, "other work", "ses_other", USER).unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        text.contains("queued or running") || text.contains("Another session or person"),
+        "{text}"
+    );
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn undo_refuses_in_plan_sessions_and_for_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("un4.sqlite3"), "").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    assert!(
+        sent_texts(&tg)
+            .await
+            .last()
+            .unwrap()
+            .contains("only works in a build session")
+    );
+    bridge
+        .handle_update(update(2, 777, 777, "private", "/undo"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
 }

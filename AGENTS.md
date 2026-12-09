@@ -88,9 +88,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
   through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
   crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
-- **`/undo` touches only your current session, never a running one.** It lists the last turn's files first, needs a tap,
-  takes the per-session lock, refuses if a turn is queued or running, and refuses a card whose turn is no longer the
-  last one. It uses OpenCode's `revert/stage` (files restored) then `revert/commit`.
+- **`/undo` only when it is provably safe.** OpenCode's revert restores every file a turn's steps touched without looking at
+  the disk, so `src/bridge/undo.rs` records, when an owner's build turn ends (`record_turn`), the union of the steps'
+  `snapshot.files`, each file's SHA-256 and the session's newest message. `/undo` (owner, build session, not busy) only
+  proceeds if that message is still the newest, no other bridge prompt or any other OpenCode session in the folder was
+  active since the turn started, and every recorded file still hashes the same. The tap re-runs every check under the
+  session lock; an undone turn is marked so it is never offered twice. Don't loosen these checks.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
