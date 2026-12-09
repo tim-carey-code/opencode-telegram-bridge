@@ -1473,6 +1473,11 @@ impl Bridge {
         }
         drop(guard);
         info!(prompt = p.id, resumed = p.submitted, "processing prompt");
+        // A build session may also work in its person's extra folders; say which, so the agent doesn't put a
+        // worktree somewhere its rules block. Deterministic, so a re-send after a restart sends the same text.
+        if build && !session.starts_with(schedule::SCHEDULE_SESSION_PREFIX) {
+            p.text.push_str(&mode::folders_note(self.extra_dirs(&who)));
+        }
 
         let files = match self.prompt_files(&p) {
             Ok(f) => f,

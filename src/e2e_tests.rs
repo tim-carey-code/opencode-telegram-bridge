@@ -2200,6 +2200,58 @@ async fn new_sessions_start_in_build_with_the_worktree_folder_only_when_the_owne
 }
 
 #[tokio::test]
+async fn build_prompts_name_the_extra_folders_and_plan_prompts_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "owner_starts_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]";
+    let (bridge, _tg, _oc, fake) = setup_with(&dir.path().join("fn1.sqlite3"), extra).await;
+    bridge.startup_checks().await.unwrap();
+    // The session is in build with exactly the owner's build rules.
+    fake.sessions.lock().unwrap().insert(
+        "ses_test".into(),
+        (
+            "build".into(),
+            serde_json::to_value(crate::config::build_permissions(
+                crate::config::BuildLevel::Full,
+                &[std::path::PathBuf::from("/srv/work/trees")],
+            ))
+            .unwrap(),
+        ),
+    );
+    bridge
+        .handle_update(update(2, USER, USER, "private", "start the work"))
+        .await
+        .unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || !fake.prompts.lock().unwrap().is_empty()).await;
+    worker.abort();
+    let sent = fake.prompts.lock().unwrap()[0].2.clone();
+    assert!(
+        sent.starts_with("start the work")
+            && sent.contains("only read and write inside these folders: /srv/work/trees"),
+        "{sent}"
+    );
+
+    // A plan session gets the prompt as written.
+    let (bridge, _tg, _oc, fake) =
+        setup_with(&dir.path().join("fn2.sqlite3"), "external_dirs = [\"/srv/work/trees\"]").await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "look around"))
+        .await
+        .unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || !fake.prompts.lock().unwrap().is_empty()).await;
+    worker.abort();
+    assert_eq!(fake.prompts.lock().unwrap()[0].2, "look around");
+}
+
+#[tokio::test]
 async fn the_queued_notice_is_deleted_once_the_answer_is_delivered() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, _oc, _fake) = setup(&dir.path().join("ackdel.sqlite3")).await;

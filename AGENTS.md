@@ -101,7 +101,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Trusted people are configured, never hard-coded.** `opencode.owner_starts_in_build`, and per admin `start_in_build`,
   make new sessions start with the build agent and exactly the build rules; `opencode.external_dirs`, and per admin
   `external_dirs` (admins need `build = "full"`), add `external_directory` allow rules for those folders after the
-  blanket deny (`build_permissions(level, dirs)`), so `reconcile_mode` keeps comparing against the same rules. Folders
+  blanket deny (`build_permissions(level, dirs)`), so `reconcile_mode` keeps comparing against the same rules. Prompts in
+  a build session get a note naming those folders (`mode::folders_note`), so the agent puts worktrees where its rules
+  allow; the note only describes the rules, it never widens them. Folders
   must be plain absolute paths (no wildcards, no `..`, not a top-level folder) and may not contain the bridge's
   credentials. Schedules always start in plan (`create_plan_session_with_id`). A session seeded from a GitHub issue
   starts in plan too, unless the owner ran `/spawn #N` and the issue's author is listed in
