@@ -845,14 +845,14 @@ pub async fn pr_template(dir: &Path) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Splits `files` into those from this turn and new files that were already lying there before it started
-/// (changed before `since_ms`): leftovers of earlier work, never swept into a pull request. Edited and deleted
-/// files always count as this turn's.
+/// Splits `files` into those from this turn and new or edited files that were already like that before it started
+/// (last changed before `since_ms`): leftovers of earlier work, never swept into a pull request. Deleted files
+/// can't be dated and count as this turn's.
 pub async fn split_older(dir: &Path, files: &[Entry], since_ms: i64) -> Result<(Vec<Entry>, Vec<Entry>)> {
     let top = top_of(dir).await?;
     let (mut fresh, mut older) = (Vec::new(), Vec::new());
     for f in files {
-        let old = f.status == "A"
+        let old = (f.status == "A" || f.status == "M")
             && std::fs::symlink_metadata(top.join(&f.path)).ok().is_some_and(|m| {
                 // The change time too: renaming a file leaves its modification time alone but moves its change time.
                 use std::os::unix::fs::MetadataExt;
@@ -1175,25 +1175,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_files_from_before_the_session_are_set_aside() {
+    async fn new_and_edited_files_from_before_the_session_are_set_aside() {
         let d = tempfile::tempdir().unwrap();
         git(d.path(), &["init"]);
         std::fs::write(d.path().join("a.txt"), "1").unwrap();
+        std::fs::write(d.path().join("gone.txt"), "1").unwrap();
         git(d.path(), &["add", "-A"]);
         git(d.path(), &["commit", "-m", "first"]);
         std::fs::write(d.path().join("a.txt"), "edited").unwrap();
         std::fs::write(d.path().join("new.txt"), "x").unwrap();
+        std::fs::remove_file(d.path().join("gone.txt")).unwrap();
         let files = changes(d.path()).await.unwrap().files;
         let (fresh, older) = split_older(d.path(), &files, 1).await.unwrap();
-        assert_eq!((fresh.len(), older.len()), (2, 0), "everything is newer than the epoch");
+        assert_eq!((fresh.len(), older.len()), (3, 0), "everything is newer than the epoch");
         let later = i64::MAX / 2;
         let (fresh, older) = split_older(d.path(), &files, later).await.unwrap();
         assert_eq!(
             fresh.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
-            ["a.txt"],
-            "an edit always counts"
+            ["gone.txt"],
+            "a deletion can't be dated, so it counts"
         );
-        assert_eq!(older.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.txt"]);
+        assert_eq!(
+            older.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["a.txt", "new.txt"],
+            "an edit made before the session is a leftover, like an old new file"
+        );
     }
 
     #[tokio::test]

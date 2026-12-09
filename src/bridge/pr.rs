@@ -287,7 +287,7 @@ impl Bridge {
             Ok(c) if !c.files.is_empty() || !c.left_out.is_empty() => c,
             _ => return,
         };
-        // New files that were already lying there before this turn are leftovers: shown, never committed.
+        // New or edited files that were already like that before this session are leftovers: shown, never committed.
         let (fresh, older) = match github::split_older(&dir, &changes.files, since_ms).await {
             Ok(x) => x,
             Err(_) => return,
@@ -300,7 +300,7 @@ impl Bridge {
                     chat,
                     None,
                     &format!(
-                        "Not offering a pull request: the only changes are {} new file(s) that were there before this turn (such as {}).",
+                        "Not offering a pull request: the only changes are {} file(s) that were already new or edited before this session (such as {}).",
                         older.len(),
                         older.iter().take(3).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")
                     ),
@@ -358,7 +358,7 @@ impl Bridge {
         }
         if !older.is_empty() {
             text.push_str(&format!(
-                "\nNot included: {} new file(s) that were there before this turn started ({}).\n",
+                "\nNot included: {} file(s) that were already new or edited before this session started ({}).\n",
                 older.len(),
                 older
                     .iter()
