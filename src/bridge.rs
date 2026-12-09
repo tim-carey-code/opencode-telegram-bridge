@@ -694,13 +694,17 @@ impl Bridge {
             .context("no session yet (startup checks did not run, or this user has not sent a prompt)")
     }
 
-    /// An admin's first message creates their session, and a new project assignment a new one.
+    /// An admin's first message creates their session, a new project assignment a new one, and so does a session
+    /// that no longer exists in OpenCode (admins can't use /new, so they could never leave a deleted one).
     async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
         if !who.is_owner() {
             let dir = self.current_dir(who)?;
-            if self.store.get(&who.key(store::KEY_SESSION))?.is_none()
-                || self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() != Some(dir.as_str())
-            {
+            let stored = self.store.get(&who.key(store::KEY_SESSION))?;
+            let gone = match &stored {
+                Some(id) => matches!(self.oc.get_session(id).await, Err(e) if e.is_not_found()),
+                None => true,
+            };
+            if gone || self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() != Some(dir.as_str()) {
                 self.ensure_session(who).await?;
             }
         }
