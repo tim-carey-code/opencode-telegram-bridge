@@ -32,4 +32,4 @@ jobs:
           GIT_AUTHOR_EMAIL: ci@example.invalid
           GIT_COMMITTER_NAME: ci
           GIT_COMMITTER_EMAIL: ci@example.invalid
-        run: run: cargo test
+        run: cargo test

@@ -46,7 +46,7 @@ jobs:
           GIT_AUTHOR_EMAIL: ci@example.invalid
           GIT_COMMITTER_NAME: ci
           GIT_COMMITTER_EMAIL: ci@example.invalid
-        run: run: cargo test --release
+        run: cargo test --release
       - run: cargo build --release --locked
       - name: Package
         run: contrib/release/package.sh "${{ steps.v.outputs.version }}" "${{ matrix.label }}"
