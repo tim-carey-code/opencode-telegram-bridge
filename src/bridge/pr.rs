@@ -38,7 +38,7 @@ TITLE: <one line, under 70 characters, saying what changed (not what was asked)>
 ## How tested\n- <what was really run and how it ended; write 'Not tested' if nothing was>\n\
 ## Open questions\n- <guesses or assumptions a reviewer should check, or 'None'>";
 
-/// Longest PR title and body that are drafted (the body is shown whole on a Telegram message).
+/// Longest PR title and body that are drafted (the body must fit one Telegram message when shown in full).
 const TITLE_MAX: usize = 72;
 const BODY_MAX: usize = 3200;
 
@@ -103,6 +103,43 @@ fn build_body(issue: Option<i64>, sections: &str) -> String {
     body.push_str(sections.trim());
     body.push_str("\n\n---\n_Opened from Telegram by opencode-telegram._");
     body
+}
+
+/// Most summary lines the PR card shows; the whole text is one tap away ("Show full text").
+const SUMMARY_LINES: usize = 5;
+
+/// A short preview of the PR text for the card: the title, the `Closes` line and the first few lines of the body
+/// (headings, blank lines and the footer skipped). The exact text is sent only when asked for.
+fn compact_preview(title: &str, body: &str) -> String {
+    let mut out = format!("Pull request (draft): {title}\n");
+    let mut summary = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line == "---" {
+            break;
+        }
+        if line.starts_with("Closes #") {
+            out.push_str(line);
+            out.push('\n');
+        } else if !line.is_empty() && !line.starts_with('#') && summary.len() < SUMMARY_LINES {
+            let short: String = line.chars().take(160).collect();
+            summary.push(if short.len() < line.len() {
+                format!("{short}…")
+            } else {
+                short
+            });
+        }
+    }
+    for l in summary {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// The exact text "Show full text" sends: what the tap will post.
+pub(super) fn full_pr_text(title: &str, body: &str) -> String {
+    format!("Pull request text (this is exactly what will be posted):\n\nTitle: {title}\n\n{body}")
 }
 
 /// A warning when many of the new files look generated or like tool settings, which are easy to commit by accident.
@@ -223,7 +260,10 @@ impl Bridge {
                 changes.files.len()
             ));
         } else {
-            text.push_str("These files would be committed on a new branch and opened as a pull request:\n");
+            text.push_str(&format!(
+                "These {} file(s) would be committed on a new branch and opened as a pull request:\n",
+                changes.files.len()
+            ));
             for f in &changes.files {
                 text.push_str(&format!("{} {}\n", status_word(&f.status), f.path));
             }
@@ -260,18 +300,21 @@ impl Bridge {
         text.push_str("\nNothing else is touched, and your working folder stays exactly as it is.");
         let issue = self.issue_for(session, prompt_text);
         let (title, body, drafted) = self.draft_pr(session, &dir, issue, &changes.files, prompt_text).await;
-        let mut draft = format!("Pull request text (this is exactly what will be posted):\n\nTitle: {title}\n\n{body}");
+        let mut preview = compact_preview(&title, &body);
         if !drafted {
-            draft.push_str("\n\n(I could not draft this from the session, so it is generic. Cancel and ask the session to describe its work, or edit the PR on GitHub afterwards.)");
+            preview.push_str("(I could not draft this from the session, so it is generic. Cancel and ask the session to describe its work, or edit the PR on GitHub afterwards.)\n");
         }
-        self.reply_only(chat, None, &draft).await;
+        text = format!("{preview}\n{text}");
         if let Some(w) = generated_warning(&changes.files) {
             text.push_str(&format!("\n{w}\n"));
         }
-        let rows: Vec<Vec<Button>> = vec![vec![
-            ("✅ Push and open a PR".into(), "c:p:0".into()),
-            ("No thanks".into(), "c:p:1".into()),
-        ]];
+        let rows: Vec<Vec<Button>> = vec![
+            vec![
+                ("✅ Push and open a PR".into(), "c:p:0".into()),
+                ("No thanks".into(), "c:p:1".into()),
+            ],
+            vec![("📄 Show full text".into(), "c:p:2".into())],
+        ];
         self.send_card(
             who,
             chat,
@@ -493,6 +536,22 @@ mod tests {
         assert_eq!(issue_in_text("Begin work on Issue #266 now"), Some(266));
         assert_eq!(issue_in_text("fix #12"), None);
         assert_eq!(issue_in_text("issue #0"), None);
+    }
+
+    #[test]
+    fn the_card_preview_is_short_and_keeps_the_closes_line() {
+        let body = build_body(
+            Some(7),
+            "## What changed\n- a\n- b\n- c\n- d\n- e\n- f\n## How tested\n- cargo test",
+        );
+        let p = compact_preview("Fix it", &body);
+        assert!(p.starts_with("Pull request (draft): Fix it\nCloses #7\n"), "{p}");
+        assert_eq!(p.lines().count(), 2 + SUMMARY_LINES, "{p}");
+        assert!(
+            !p.contains("##") && !p.contains("Opened from Telegram") && !p.contains("- f"),
+            "{p}"
+        );
+        assert!(full_pr_text("Fix it", &body).ends_with(&body));
     }
 
     #[test]

@@ -71,6 +71,46 @@ fn outage_pause(attempt: u32) -> Duration {
     }
 }
 
+/// One thing delivery sends.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    /// A Markdown piece from [`telegram::Client::markdown_chunks`].
+    Text(String),
+    /// The whole answer as a file, after a head in a group chat.
+    File(String),
+}
+
+/// The file name a long group answer is sent under (fixed: never taken from the answer).
+const ANSWER_FILE: &str = "answer.md";
+
+/// What delivering `text` to `chat` sends, in order. Deterministic, so delivery resumes at the same piece after a
+/// restart. In a group (negative chat ID) an answer over `cap` characters becomes its first paragraphs plus the
+/// whole answer as a file; private chats, and `cap` 0, get every piece in full.
+fn pieces(text: &str, chat: i64, cap: usize) -> Vec<Piece> {
+    let len = text.chars().count();
+    if chat >= 0 || cap == 0 || len <= cap {
+        return telegram::Client::markdown_chunks(text)
+            .into_iter()
+            .map(Piece::Text)
+            .collect();
+    }
+    let cut: String = text.chars().take(cap).collect();
+    // Stop at a paragraph (or else a line) break in the second half, so the head ends cleanly.
+    let half = cut.len() / 2;
+    let at = cut
+        .rfind("\n\n")
+        .filter(|&i| i > half)
+        .or_else(|| cut.rfind('\n').filter(|&i| i > half))
+        .unwrap_or(cut.len());
+    let head = crate::markdown::balance_fences(vec![cut[..at].trim_end().to_string()]).remove(0);
+    vec![
+        Piece::Text(format!(
+            "{head}\n\n_…cut short for the group: the whole answer ({len} characters) is in the file below._"
+        )),
+        Piece::File(text.to_string()),
+    ]
+}
+
 impl Bridge {
     /// Delete the "Queued" notice of a finished prompt (only the bot's own message; failures are ignored).
     async fn forget_acks(&self, p: &Prompt) {
@@ -98,7 +138,7 @@ impl Bridge {
     /// Send every piece not yet sent, then finish the prompt. A piece that keeps failing ends the prompt as
     /// failed (the answer is dropped, with the error recorded) so a dead chat can't stall its session.
     pub(super) async fn deliver(&self, p: &Prompt, saved: &Saved) -> Result<()> {
-        let chunks = telegram::Client::markdown_chunks(&saved.text);
+        let chunks = pieces(&saved.text, p.chat_id, self.cfg.opencode.group_reply_max_chars);
         let mut done: usize = self
             .store
             .get(&sent_key(p.id))?
@@ -121,7 +161,15 @@ impl Bridge {
             let outage_since = std::time::Instant::now();
             let ids = loop {
                 attempt += 1;
-                match self.tg.send_markdown_chunk(p.chat_id, &chunks[done], reply_to).await {
+                let sent = match &chunks[done] {
+                    Piece::Text(t) => self.tg.send_markdown_chunk(p.chat_id, t, reply_to).await,
+                    Piece::File(t) => self
+                        .tg
+                        .send_document(p.chat_id, ANSWER_FILE, t.as_bytes(), "The whole answer", reply_to)
+                        .await
+                        .map(|id| vec![id]),
+                };
+                match sent {
                     Ok(ids) => break Some(ids),
                     // The answer is saved: wait out an outage rather than throw it away.
                     Err(e) if is_outage(&e) && outage_since.elapsed() < OUTAGE_LIMIT => {
@@ -173,6 +221,30 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_group_answers_become_a_head_and_a_file() {
+        let para = "word ".repeat(60);
+        let long = format!("{para}\n\n{para}\n\n```\n{}\n```\n\n{para}", "code\n".repeat(200));
+        // Private chat: unchanged.
+        assert!(pieces(&long, 5, 1500).iter().all(|p| matches!(p, Piece::Text(_))));
+        // Group, off: unchanged.
+        assert!(pieces(&long, -5, 0).iter().all(|p| matches!(p, Piece::Text(_))));
+        // Group, short: unchanged.
+        assert_eq!(pieces("hi", -5, 1500), vec![Piece::Text("hi".into())]);
+        let p = pieces(&long, -5, 1500);
+        assert_eq!(p.len(), 2);
+        let Piece::Text(head) = &p[0] else { panic!() };
+        assert!(head.chars().count() < 1700, "{}", head.len());
+        assert!(head.contains("the whole answer") && head.starts_with("word"), "{head}");
+        assert_eq!(
+            head.matches("```").count() % 2,
+            0,
+            "a fence cut in the head is closed: {head}"
+        );
+        assert_eq!(p[1], Piece::File(long.clone()), "the file is exactly the answer");
+        assert_eq!(pieces(&long, -5, 1500), p, "deterministic");
+    }
 
     #[test]
     fn outages_are_told_apart_from_refusals() {

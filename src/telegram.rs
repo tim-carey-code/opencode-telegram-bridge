@@ -261,6 +261,11 @@ impl Client {
             .send()
             .await
             .map_err(transport)?;
+        Self::result(resp).await
+    }
+
+    /// The result of a Bot API response, or its error.
+    async fn result<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T, Error> {
         let env: Envelope<T> = resp.json().await.map_err(transport)?;
         if env.ok
             && let Some(result) = env.result
@@ -479,6 +484,57 @@ impl Client {
                 Err(Error::Transport(_)) if attempts < 5 => {
                     tokio::time::sleep(Duration::from_secs(2 * attempts)).await;
                 }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Send `bytes` as a document named `name` (a fixed name chosen by the bridge), with a short plain caption.
+    /// Returns the message's ID. Flood control and network errors are retried a few times, like messages.
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        name: &str,
+        bytes: &[u8],
+        caption: &str,
+        reply_to: Option<i64>,
+    ) -> Result<i64, Error> {
+        let url = format!("{}/bot{}/sendDocument", self.api_base, self.token.expose());
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(name.to_string())
+                .mime_str("text/markdown")
+                .map_err(transport)?;
+            let mut form = reqwest::multipart::Form::new()
+                .text("chat_id", chat_id.to_string())
+                .text("caption", caption.to_string())
+                .part("document", part);
+            if let Some(id) = reply_to {
+                form = form.text(
+                    "reply_parameters",
+                    json!({ "message_id": id, "allow_sending_without_reply": true }).to_string(),
+                );
+            }
+            let sent = async {
+                let resp = self
+                    .http
+                    .post(&url)
+                    .multipart(form)
+                    .timeout(Duration::from_secs(60))
+                    .send()
+                    .await
+                    .map_err(transport)?;
+                Self::result::<Value>(resp).await
+            }
+            .await;
+            match sent {
+                Ok(m) => return Ok(m.get("message_id").and_then(Value::as_i64).unwrap_or(0)),
+                Err(Error::Api {
+                    retry_after: Some(s), ..
+                }) if attempts < 5 => tokio::time::sleep(Duration::from_secs(s.min(60))).await,
+                Err(Error::Transport(_)) if attempts < 5 => tokio::time::sleep(Duration::from_secs(2 * attempts)).await,
                 Err(e) => return Err(e),
             }
         }

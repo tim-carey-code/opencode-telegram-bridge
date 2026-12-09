@@ -690,6 +690,60 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
 }
 
 #[tokio::test]
+async fn a_long_answer_in_a_group_is_a_short_head_plus_the_whole_answer_as_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    const GROUP: i64 = -1001234;
+    let (bridge, tg, _oc, _fake) = setup_full(
+        &dir.path().join("gl.sqlite3"),
+        "allowed_chat_ids = [-1001234]",
+        "group_reply_max_chars = 300",
+    )
+    .await;
+    Mock::given(path("/bot123:test-token/sendDocument"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"message_id": 4242}})))
+        .mount(&tg)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    let long = "lots of words here\n\n".repeat(60);
+    bridge
+        .handle_update(update(1, USER, GROUP, "supergroup", &format!("@example_bot {long}")))
+        .await
+        .unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    let docs = async || {
+        tg.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/sendDocument"))
+            .collect::<Vec<_>>()
+    };
+    until(async || !docs().await.is_empty()).await;
+    worker.abort();
+    let doc = &docs().await[0];
+    let raw = String::from_utf8_lossy(&doc.body);
+    assert!(
+        raw.contains("filename=\"answer.md\"") && raw.contains(&format!("{GROUP}")),
+        "{raw}"
+    );
+    assert!(
+        raw.contains(&format!("answer to {}", long.trim())),
+        "the file holds the whole answer"
+    );
+    let head = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        head.contains("the whole answer") && head.chars().count() < 500,
+        "{head}"
+    );
+    // Replying to the file continues the session.
+    let s = Store::open(&dir.path().join("gl.sqlite3")).unwrap();
+    assert!(s.reply_session(GROUP, 4242, USER, true).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     let dir = tempfile::tempdir().unwrap();
     const GROUP: i64 = -1001234;
@@ -2884,6 +2938,29 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
             .iter()
             .position(|t| t.contains("would be committed"))
             .unwrap() as i64;
+    // The card shows a short preview; "Show full text" sends exactly what would be posted, and the card stays usable.
+    assert!(
+        card.starts_with("Pull request (draft): ") && !card.contains("this is exactly what will be posted"),
+        "{card}"
+    );
+    assert!(
+        !sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("this is exactly what will be posted")),
+        "no separate full-text message unless asked"
+    );
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:p:2"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("this is exactly what will be posted"))
+    })
+    .await;
     // Two taps at the same moment: one pull request attempt.
     let (a, b) = tokio::join!(
         bridge.handle_update(tap(5, USER, USER, card_id, "c:p:0")),

@@ -176,6 +176,10 @@ struct OpenCodeFile {
     /// Delete the bot's "Queued…" notice once the prompt's answer has been delivered.
     #[serde(default = "default_true")]
     delete_acks: bool,
+    /// In group chats, an answer longer than this many characters is sent as a short head plus the whole answer as a
+    /// file. 0 sends every answer in full, as in private chats.
+    #[serde(default = "default_group_reply_max")]
+    group_reply_max_chars: usize,
     /// How many sessions may run a turn at the same time (each session still runs one at a time).
     #[serde(default = "default_max_parallel")]
     max_parallel: usize,
@@ -229,6 +233,10 @@ fn default_silence_alert() -> u64 {
 fn default_progress_after() -> u64 {
     10
 }
+fn default_group_reply_max() -> usize {
+    1500
+}
+
 fn default_max_parallel() -> usize {
     3
 }
@@ -400,6 +408,8 @@ pub struct OpenCodeConfig {
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
     pub delete_acks: bool,
+    /// Group-chat answers longer than this (characters) become a head plus a file; 0 = off. At most 3000.
+    pub group_reply_max_chars: usize,
     /// How many sessions may run a turn at once, at least 1.
     pub max_parallel: usize,
     pub permissions: Vec<PermissionRule>,
@@ -789,6 +799,7 @@ impl Config {
                 external_dirs: owner_external_dirs,
                 progress_after_secs: file.opencode.progress_after_secs,
                 delete_acks: file.opencode.delete_acks,
+                group_reply_max_chars: file.opencode.group_reply_max_chars.min(3000),
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,

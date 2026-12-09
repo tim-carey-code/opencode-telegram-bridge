@@ -71,8 +71,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `answer_sent:{id}`. After a restart an active prompt with a saved answer is not run or waited for again;
   delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece the chat refuses four
   times ends the prompt as failed, so a dead chat can't stall its session; network failures and Telegram 5xx/429 are an
-  outage and are retried with backoff (up to six hours) with the saved answer kept. Chunking (`Client::markdown_chunks`) must
-  stay deterministic.
+  outage and are retried with backoff (up to six hours) with the saved answer kept. Chunking (`Client::markdown_chunks`, and `deliver::pieces`,
+  which in a group turns an answer over `opencode.group_reply_max_chars` into a head plus the whole answer as a file
+  named `answer.md`) must stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
@@ -128,7 +129,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   per-folder lock, and is used once per card. The commit is built in a temporary index (`GIT_INDEX_FILE`) with
   `commit-tree` and pushed by commit ID, so the working tree, index and checked-out branch are never touched. Admins never
   get the card. The PR's title and body are drafted by the session's own model through `generate` (using the repository's
-  `.github/pull_request_template.md` when there is one), shown to the owner whole before the tap, and posted as the PR
+  `.github/pull_request_template.md` when there is one), previewed on the card (title, `Closes` line, first lines), sent whole and exactly as it will be posted by
+  the card's "Show full text" button (which leaves the card usable), and posted as the PR
   description at creation (no separate comment). `Closes #N` comes only from the bridge (the issue a session was
   spawned from, or "issue #N" in the prompt): lines the model writes that close or fix an issue are dropped. The PR is
   always a draft. New files older than the session's first turn (`session_since:<session>`) are leftovers: shown as not

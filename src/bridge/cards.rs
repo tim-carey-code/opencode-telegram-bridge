@@ -576,6 +576,23 @@ impl Bridge {
                     files,
                 },
                 'p',
+            ) if n == 2 => {
+                // Exactly the text a tap would post; the card stays usable.
+                let _ = (session, since_ms, fingerprint, files);
+                self.reply_only(chat, Some(message), &super::pr::full_pr_text(&title, &body))
+                    .await;
+                Ok(())
+            }
+            (
+                Card::OpenPr {
+                    session,
+                    title,
+                    body,
+                    since_ms,
+                    fingerprint,
+                    files,
+                },
+                'p',
             ) => {
                 let key = format!("prtap:{chat}:{message}");
                 // One tap per card, recorded before anything runs, so a double tap (or a replayed one) is harmless.
