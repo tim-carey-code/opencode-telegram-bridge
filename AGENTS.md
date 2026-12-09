@@ -93,7 +93,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
   mismatch to plan: a session stays in build only if its agent is build and its rules are exactly the build rules
   for that person. The one exception: for someone configured to start in build, a build-agent session with other rules (their
-  folders or level changed) gets exactly their current build rules, since they may never use `/mode`. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
+  folders or level changed), but not the plan rules, gets exactly their current build rules, since they may never use `/mode`. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
   `subagent`, `external_directory` and `question` stay denied in every mode (a subagent copies its parent's rules
   once and never updates them). The owner gets edit + shell; an admin gets only their `build` level (`none`
   default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't

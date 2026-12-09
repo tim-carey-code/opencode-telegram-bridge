@@ -1704,6 +1704,71 @@ async fn a_start_in_build_session_gets_the_current_build_rules_instead_of_droppi
     );
 }
 
+/// Review of PR 46: a build agent with the plan rules (a `/mode plan` cut short, or the agent switched in the TUI)
+/// goes to plan, even for someone who starts in build.
+#[tokio::test]
+async fn a_start_in_build_session_on_the_build_agent_with_plan_rules_goes_to_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "owner_starts_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]";
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("half2.sqlite3"), extra).await;
+    bridge.startup_checks().await.unwrap();
+    let plan_rules = serde_json::to_value(bridge.config_permissions()).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("build".into(), plan_rules));
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let (agent, rules) = agent_and_rules(&fake, "ses_test").await;
+    assert_eq!(agent, "plan");
+    assert!(
+        !rules
+            .iter()
+            .any(|(a, _, e)| (a == "edit" || a == "shell") && e == "allow"),
+        "{rules:?}"
+    );
+}
+
+/// `/mode plan` switches the agent before the rules, so a failure between the two can't leave a build agent with
+/// the plan rules.
+#[tokio::test]
+async fn mode_plan_switches_the_agent_before_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "owner_starts_in_build = true";
+    let (bridge, _tg, oc, fake) = setup_with(&dir.path().join("order.sqlite3"), extra).await;
+    bridge.startup_checks().await.unwrap();
+    fake.sessions.lock().unwrap().insert(
+        "ses_test".into(),
+        (
+            "build".into(),
+            serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap(),
+        ),
+    );
+    let before = oc.received_requests().await.unwrap().len();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/mode plan"))
+        .await
+        .unwrap();
+    let reqs = oc.received_requests().await.unwrap();
+    let calls: Vec<&str> = reqs[before..]
+        .iter()
+        .filter(|r| r.url.path().starts_with("/api/session/ses_test"))
+        .filter_map(|r| match r.method.as_str() {
+            "POST" if r.url.path().ends_with("/agent") => Some("agent"),
+            "PATCH" => Some("rules"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["agent", "rules"]);
+    assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
+}
+
 #[tokio::test]
 async fn plan_answers_that_ask_to_switch_get_a_mode_hint_only_for_people_who_can() {
     let dir = tempfile::tempdir().unwrap();

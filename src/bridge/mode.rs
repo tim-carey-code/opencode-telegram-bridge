@@ -259,21 +259,25 @@ impl Bridge {
     }
 
     async fn to_plan(&self, session: &str) -> Result<()> {
+        // Agent first: if the second call fails, a plan agent with build rules is reset to plan by
+        // `reconcile_mode`, whereas a build agent with the plan rules could be read as a trusted build session.
         let o = &self.cfg.opencode;
-        self.oc
-            .set_permissions(session, &o.permissions)
-            .await
-            .context("cannot restore the read-only rules")?;
         self.oc
             .set_agent(session, &o.agent)
             .await
             .context("cannot switch the agent back")?;
+        self.oc
+            .set_permissions(session, &o.permissions)
+            .await
+            .context("cannot restore the read-only rules")?;
         Ok(())
     }
 
     /// Before a prompt runs: make the session's agent and rules agree with each other and with what `who`
     /// may do now. Any doubt resolves to plan: a session is only left in build when its agent is build AND its
-    /// rules are exactly the build rules for this person's level. Returns whether it is in build mode.
+    /// rules are exactly the build rules for this person's level, or the person starts in build and the session is on
+    /// the build agent with older rules that aren't the plan rules (it then gets exactly their current build rules).
+    /// Returns whether it is in build mode.
     pub(super) async fn reconcile_mode(&self, who: &Who, session: &str) -> Result<bool> {
         let info = self.oc.get_session(session).await?;
         // A schedule's session never builds, whatever its person may do.
@@ -290,8 +294,14 @@ impl Bridge {
         }
         // Someone configured to start in build (their settings changed since the session began, say a new
         // folder): give the session their current build rules rather than dropping it to plan, because they may
-        // never use /mode. Only ever the exact rules their configuration grants now.
-        if agent_is_build && level != BuildLevel::None && self.starts_in_build(who) {
+        // never use /mode. Only ever the exact rules their configuration grants now, and never for a session that
+        // has the plan rules (a `/mode plan` cut short, or the agent switched outside the bridge): that goes to plan.
+        if agent_is_build
+            && level != BuildLevel::None
+            && self.starts_in_build(who)
+            && info.permissions.is_some()
+            && info.permissions.as_ref() != Some(plan_rules)
+        {
             info!(
                 session,
                 user = who.id,
