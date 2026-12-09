@@ -63,6 +63,7 @@ mod dash;
 mod deliver;
 mod mode;
 mod progress;
+mod silence;
 
 pub struct Bridge {
     cfg: Config,
@@ -1246,15 +1247,44 @@ impl Bridge {
             p.chat_id,
             p.tg_message_id,
         );
-        // With progress on, wake every few seconds to refresh it; otherwise wait long.
-        let poll = Duration::from_secs(if secs > 0 { 4 } else { 300 });
+        let limit = self.cfg.opencode.silence_alert_secs;
+        let mut silence = silence::Silence::new(
+            (limit > 0).then(|| Duration::from_secs(limit)),
+            std::time::Instant::now(),
+        );
+        let mut alert: Option<i64> = None;
+        // Wake often enough to refresh progress and to notice a stall; otherwise wait long.
+        let mut poll = Duration::from_secs(300);
+        if secs > 0 {
+            poll = poll.min(Duration::from_secs(4));
+        }
+        if limit > 0 {
+            poll = poll.min(Duration::from_secs((limit / 3).clamp(1, 20)));
+        }
         let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
-                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await? {
-                    if let Some(r) = opencode::turn_result(&after) {
+                let after = self.oc.messages_after(session, &p.oc_message_id).await?;
+                if let Some(after) = &after {
+                    if let Some(r) = opencode::turn_result(after) {
                         return Ok(Some(r));
                     }
-                    progress.update(&self.tg, &after).await;
+                    progress.update(&self.tg, after).await;
+                }
+                let print = after.as_deref().map_or(0, silence::fingerprint);
+                match silence.observe(print, std::time::Instant::now()) {
+                    silence::Step::Alert(quiet) => {
+                        alert = self
+                            .tg
+                            .send_plain(p.chat_id, &silence::alert_text(quiet), Some(p.tg_message_id))
+                            .await
+                            .ok();
+                    }
+                    silence::Step::Resumed => {
+                        if let Some(id) = alert.take() {
+                            let _ = self.tg.delete_message(p.chat_id, id).await;
+                        }
+                    }
+                    silence::Step::Nothing => {}
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
@@ -1293,6 +1323,10 @@ impl Bridge {
             }
         };
         progress.finish(&self.tg).await;
+        // The turn is over, so a stall warning is out of date.
+        if let Some(id) = alert.take() {
+            let _ = self.tg.delete_message(p.chat_id, id).await;
+        }
         result
     }
 }

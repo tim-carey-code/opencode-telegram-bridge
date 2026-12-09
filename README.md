@@ -47,6 +47,14 @@ Each running session uses your model quota at the same time.
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
 
+## Silence alert
+
+If a running turn shows no sign of progress (no new text, no tool starting or finishing) for
+`opencode.silence_alert_secs` (default 300, 0 turns it off), the bot sends one "⚠️ No progress for N minutes"
+message in that prompt's chat and suggests `/stop`. It never interrupts anything itself, because a long tool can
+legitimately go quiet. The warning is deleted when progress resumes or the turn ends, and a later stall
+alerts again. It goes only to the chat that sent the prompt, so an admin's stalls are not sent to the owner.
+
 ## Long answers and restarts
 
 A long answer goes out as several messages. The bot saves the finished answer before sending the first one and counts

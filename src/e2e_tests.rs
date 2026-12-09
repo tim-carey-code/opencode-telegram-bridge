@@ -1861,3 +1861,50 @@ async fn refresh_edits_the_dashboard_in_place_and_only_for_its_owner() {
     assert!(edit["text"].as_str().unwrap().starts_with("📊 Dashboard"));
     assert_eq!(edit["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
 }
+
+#[tokio::test]
+async fn a_turn_with_no_progress_gets_one_alert_that_is_removed_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("quiet.sqlite3"), "silence_alert_secs = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("stuck".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "stuck"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("⚠️ No progress"))).await;
+    // Still quiet: it does not repeat.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let alerts = sent_texts(&tg)
+        .await
+        .iter()
+        .filter(|t| t.starts_with("⚠️ No progress"))
+        .count();
+    assert_eq!(alerts, 1, "one alert per stall");
+    assert!(bodies(&tg, "/deleteMessage").await.is_empty());
+    assert!(sent_texts(&tg).await.iter().any(|t| t.contains("/stop")));
+    // The turn ends: the answer arrives and the warning is cleaned up.
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to stuck"))).await;
+    until(async || !bodies(&tg, "/deleteMessage").await.is_empty()).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn quick_turns_and_a_disabled_alert_send_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("quiet2.sqlite3"), "silence_alert_secs = 0").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "slow"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    worker.abort();
+    assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⚠️")));
+}
