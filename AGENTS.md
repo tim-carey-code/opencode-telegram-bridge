@@ -38,10 +38,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
 | `src/bridge/digest.rs` | Morning digest to the owner (`[digest] time`), sent from the worker loop, once per day |
-
 | `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
 | `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
-
 | `src/github.rs` | Reads GitHub through the logged-in `gh` CLI (no token held by the bridge); issue text is untrusted data |
 | `src/bridge/issue.rs` | `/issue <n>`: a new plan session seeded from a GitHub issue (owner only) |
 | `src/bridge/pr.rs` | After an owner's build turn: the "Push and open a PR" card, the git/gh steps, CI report back |
@@ -53,10 +51,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
-
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
-| `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
 | `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
 | `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
@@ -72,8 +68,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Save the answer before sending it.** When a turn ends, its final text is stored under the prompt
   (`answer:{id}`, `src/bridge/deliver.rs`) before anything goes to Telegram, and the number of pieces sent is kept in
   `answer_sent:{id}`. After a restart an active prompt with a saved answer is not run or waited for again;
-  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece that fails four
-  times ends the prompt as failed, so a dead chat can't stall its session. Chunking (`Client::markdown_chunks`) must
+  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece the chat refuses four
+  times ends the prompt as failed, so a dead chat can't stall its session; network failures and Telegram 5xx/429 are an
+  outage and are retried with backoff (up to six hours) with the saved answer kept. Chunking (`Client::markdown_chunks`) must
   stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
@@ -125,6 +122,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
   `dashboard::collect` or the same rules. `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
   rows from their own sessions and no per-person lines.
+- **The poll loop stays quick.** Each `getUpdates` update is decoded on its own (a bad one is skipped and its ID still
+  moves the offset), the offset is saved once per batch, and the commands that only look things up (`/status`, `/usage`,
+  `/dashboard`, `/queue`) and `/stop` run in their own task. Anything that queues a prompt or changes state stays on the
+  loop, so messages keep their order.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
