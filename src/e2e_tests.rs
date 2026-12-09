@@ -2141,6 +2141,15 @@ async fn undo_scene(
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("proj");
     std::fs::create_dir(&proj).unwrap();
+    // OpenCode's paths are relative to the git work tree, so the project is one.
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&proj)
+            .status()
+            .unwrap()
+            .success()
+    );
     let (bridge, tg, oc, fake) = setup_in(
         &dir.path().join(format!("{name}.sqlite3")),
         "",
@@ -2258,6 +2267,39 @@ async fn undo_refuses_when_another_session_used_the_folder_or_the_session_moved_
         text.contains("queued or running") || text.contains("Another session or person"),
         "{text}"
     );
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn undo_refuses_while_another_session_is_still_running_in_opencode() {
+    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un6").await;
+    // A long step in another session that began before the turn: no new prompt row, not recently updated.
+    Mock::given(method("GET"))
+        .and(path("/api/session/active"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"ses_long": {}}})))
+        .with_priority(1)
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("Another prompt or session is running"), "{text}");
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn undo_refuses_when_a_listed_path_is_a_folder_now() {
+    let (bridge, tg, oc, _fake, _dir, proj) = undo_scene("un7").await;
+    std::fs::remove_file(proj.join("a.txt")).unwrap();
+    std::fs::create_dir(proj.join("a.txt")).unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("is a folder now"), "{text}");
     assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
 }
 

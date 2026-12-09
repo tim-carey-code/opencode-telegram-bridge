@@ -33,7 +33,7 @@ fn status_word(s: &str) -> &'static str {
 
 impl Bridge {
     /// The project folder of `session` if it is one of the owner's configured projects.
-    async fn pr_dir(&self, session: &str) -> Option<PathBuf> {
+    pub(super) async fn pr_dir(&self, session: &str) -> Option<PathBuf> {
         let dir = self.oc.get_session(session).await.ok()?.location?.directory;
         let o = &self.cfg.opencode;
         let known = std::iter::once(&o.project_dir).chain(o.projects.iter().map(|(_, d)| d));
@@ -44,7 +44,7 @@ impl Bridge {
     }
 
     /// The lock for PR operations on one folder.
-    fn dir_lock(&self, dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn dir_lock(&self, dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
         self.session_lock(&format!("dir:{}", dir.display()))
     }
 

@@ -104,7 +104,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   session lock; an undone turn is marked so it is never offered twice. OpenCode's file paths are relative to the git work
   tree's top (`github::top_of`), which can sit above the project folder, so files are hashed from that root; a path that
   doesn't resolve inside the project folder means no undo. Edits by an editor or by a session in a parent or child folder
-  can't be seen, and the card says so. Don't loosen these checks.
+  can't be seen, and the card says so. A turn whose files include a folder is never recorded (OpenCode removes a created
+  folder whole), and undo is refused while any other prompt is queued or any other OpenCode session is running. The turn's
+  start time is stored (`turn_start:<id>`) so a restart doesn't move it; no git root means no record. Don't loosen these checks.
 - **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
   logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
   (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.

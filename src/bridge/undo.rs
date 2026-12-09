@@ -130,14 +130,19 @@ impl Bridge {
                 return Ok(());
             }
             // OpenCode reports paths relative to the git work tree's top, which can sit above the project folder.
-            let root = crate::github::top_of(Path::new(&dir))
-                .await
-                .unwrap_or_else(|_| std::path::PathBuf::from(&dir));
+            // No git root, no record: without it the paths can't be resolved the way OpenCode does.
+            let root = crate::github::top_of(Path::new(&dir)).await?;
             if !all_inside(&root, Path::new(&dir), &paths) {
                 tracing::warn!("a turn's files do not resolve inside the project folder; /undo not offered");
                 return Ok(());
             }
             let files = hash_files(&root, &paths)?;
+            // A folder (a nested repo the turn cloned, or a file it replaced by a folder) is restored by deleting it
+            // whole, and its contents aren't hashed, so such a turn is never offered for undo.
+            if files.iter().any(|f| f.hash == "dir") {
+                tracing::warn!("a turn's files include a folder; /undo not offered");
+                return Ok(());
+            }
             let record = TurnRecord {
                 root: root.to_string_lossy().into_owned(),
                 dir,
@@ -204,6 +209,23 @@ impl Bridge {
         {
             return Err("Another session or person ran prompts while or after this turn ran, so their changes could be mixed in. Not undoing.".into());
         }
+        // A prompt that started before the turn may still be running in another session.
+        let others_pending = self
+            .store
+            .pending()
+            .map_err(|e| internal(&e))?
+            .iter()
+            .any(|p| p.session_id.as_deref() != Some(session));
+        let others_running = self
+            .oc
+            .active_sessions()
+            .await
+            .map_err(|e| internal(&e))?
+            .iter()
+            .any(|s| s != session);
+        if others_pending || others_running {
+            return Err("Another prompt or session is running, and its changes could be mixed in. Try again when everything is idle.".into());
+        }
         let sessions = self.oc.all_sessions(&record.dir).await.map_err(|e| internal(&e))?;
         if sessions
             .iter()
@@ -223,6 +245,12 @@ impl Bridge {
         // Every file still exactly as the turn left it.
         let paths: Vec<String> = record.files.iter().map(|f| f.path.clone()).collect();
         let now = hash_files(Path::new(&record.root), &paths).map_err(|e| internal(&e))?;
+        if now.iter().any(|f| f.hash == "dir") || record.files.iter().any(|f| f.hash == "dir") {
+            return Err(
+                "One of that turn's paths is a folder now, and undoing would delete everything inside it. Not undoing."
+                    .into(),
+            );
+        }
         let changed = changed_since(&record.files, &now);
         if !changed.is_empty() {
             let dir = &record.dir;
@@ -248,9 +276,10 @@ impl Bridge {
                 return Ok(());
             }
         };
-        let lines: Vec<String> = record
+        let mut lines: Vec<String> = record
             .files
             .iter()
+            .take(40)
             .map(|f| {
                 let what = if f.hash == "-" { "(deleted by the turn)" } else { "" };
                 format!("{} {what}", crate::dashboard::scrub(&f.path, &record.dir))
@@ -258,11 +287,14 @@ impl Bridge {
                     .to_string()
             })
             .collect();
+        if record.files.len() > 40 {
+            lines.push(format!("… and {} more", record.files.len() - 40));
+        }
         let label = self.session_label(&session).await;
         let text = format!(
             "Undo the last turn of {label}?\nThese files go back to how they were before that turn (files it created are \
              removed, files it deleted come back):\n{}\n\nThe turn (your prompt and the answer) is removed from the session. \
-             I checked that nothing else touched them since, but I can't see edits made by an editor or by an OpenCode \
+             I checked that nothing else touched those files since, but I can't see edits made by an editor or by an OpenCode \
              session in a parent or child folder during the turn: those would be reverted too. This can't be undone.",
             lines.join("\n")
         );
@@ -296,6 +328,12 @@ impl Bridge {
         // Shared with the queue worker, so no prompt starts mid-revert.
         let lock = self.session_lock(session);
         let _guard = lock.lock().await;
+        // Also one at a time with a PR being opened from the same folder.
+        let dir_lock = self.pr_dir(session).await.map(|d| self.dir_lock(&d));
+        let _dir_guard = match &dir_lock {
+            Some(l) => Some(l.lock().await),
+            None => None,
+        };
         let (prompt, _record) = match self.undo_check(who, session).await {
             Ok(ok) => ok,
             Err(why) => return Ok(why),
@@ -305,7 +343,9 @@ impl Bridge {
             return Ok("The session has moved on since that card. Send /undo again.".into());
         }
         if let Err(e) = self.oc.revert_stage(session, message_id).await {
-            return Ok(format!("OpenCode could not put the files back: {e}"));
+            return Ok(format!(
+                "OpenCode could not put the files back: {e}. Some files may already be back; check the folder before trying again."
+            ));
         }
         // Recorded as soon as the files are back, so a second /undo never lists this turn again.
         self.store.set(&undone_key(prompt.id), "1")?;
@@ -314,7 +354,7 @@ impl Bridge {
                 "The files were put back, but OpenCode could not drop the turn from the history: {e}"
             ));
         }
-        Ok("Undone: the files are back as they were, and that turn is gone from the session.".into())
+        Ok("Undone: the files the turn listed are back as they were, and that turn is gone from the session. Git commits, branches and stashes the turn made are not undone, and neither is a pull request already opened.".into())
     }
 
     /// A turn is queued for, active in, or running in `session`.
@@ -417,5 +457,13 @@ mod tests {
         // A path in another part of the repo is outside the project: refused.
         assert!(!all_inside(&root, &proj, &["other/b.txt".to_string()]));
         assert!(!all_inside(&root, &proj, &["../x".to_string()]));
+    }
+
+    #[test]
+    fn a_folder_is_recorded_as_a_folder_so_the_turn_is_not_offered() {
+        let d = dir_with(&[("lib/x.txt", "x"), ("f.txt", "f")]);
+        let states = hash_files(d.path(), &["lib".to_string(), "f.txt".to_string()]).unwrap();
+        assert_eq!(states[0].hash, "dir");
+        assert_ne!(states[1].hash, "dir");
     }
 }

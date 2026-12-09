@@ -1301,7 +1301,16 @@ impl Bridge {
                 return Ok(());
             }
         };
-        let turn_started_ms = store::now_ms();
+        // Kept across restarts: a turn resumed after a restart still started when it first did.
+        let start_key = format!("turn_start:{}", p.id);
+        let turn_started_ms = match self.store.get(&start_key)?.and_then(|v| v.parse::<i64>().ok()) {
+            Some(t) => t,
+            None => {
+                let t = store::now_ms();
+                self.store.set(&start_key, &t.to_string())?;
+                t
+            }
+        };
         let submitted = self.submit(&p, &session, &files).await;
         // Files can be large; don't hold them for the whole turn (a re-send reads them again).
         drop(files);
