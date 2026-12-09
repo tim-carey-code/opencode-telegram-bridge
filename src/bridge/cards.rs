@@ -1,0 +1,466 @@
+//! Inline-keyboard cards: tap to pick a model (provider first, then a page of its models), an
+//! effort level or a session. A card's choices are stored under its message, and each button
+//! carries only a short action and an index, since Telegram caps `callback_data` at 64 bytes.
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use tracing::{error, warn};
+
+use super::Bridge;
+use super::commands::{label_of, provider_heading};
+use crate::config::ModelRef;
+use crate::opencode::ModelInfo;
+use crate::telegram::{Button, CallbackQuery};
+
+/// Model buttons per page.
+const PAGE: usize = 8;
+
+/// What a card offers, kept in the kv table under [`card_key`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Card {
+    /// Provider IDs.
+    Providers { items: Vec<String> },
+    /// `provider/model` labels of one provider, shown a page at a time.
+    Models { provider: String, items: Vec<String> },
+    /// Effort levels, `default` first.
+    Effort { items: Vec<String> },
+    /// Session IDs, in `/sessions` order.
+    Sessions { items: Vec<String> },
+}
+
+fn card_key(chat: i64, message: i64) -> String {
+    format!("card:{chat}:{message}")
+}
+
+fn button(text: impl Into<String>, data: String) -> Button {
+    let mut text: String = text.into();
+    if text.chars().count() > 48 {
+        text = text.chars().take(47).collect::<String>() + "…";
+    }
+    (text, data)
+}
+
+/// Rows of `per_row` buttons.
+fn rows(buttons: Vec<Button>, per_row: usize) -> Vec<Vec<Button>> {
+    buttons.chunks(per_row).map(<[Button]>::to_vec).collect()
+}
+
+/// Providers in OpenCode's order, with how many models each has.
+fn providers(models: &[ModelInfo]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for m in models {
+        match out.iter_mut().find(|(p, _)| *p == m.provider_id) {
+            Some((_, n)) => *n += 1,
+            None => out.push((m.provider_id.clone(), 1)),
+        }
+    }
+    out
+}
+
+fn current_line(current: Option<&ModelRef>) -> String {
+    match current {
+        Some(c) => format!("Current: {}", label_of(c)),
+        None => "No model is set.".into(),
+    }
+}
+
+/// The first card of `/models`: one button per provider.
+pub(super) fn provider_card(models: &[ModelInfo], current: Option<&ModelRef>) -> (String, Vec<Vec<Button>>, Card) {
+    let list = providers(models);
+    let buttons = list
+        .iter()
+        .enumerate()
+        .map(|(i, (p, n))| {
+            let mark = if current.is_some_and(|c| c.provider_id == *p) {
+                "✅ "
+            } else {
+                ""
+            };
+            let hint = match p.as_str() {
+                "anthropic" => " · API key",
+                "claude-agent" => " · Claude plan",
+                _ => "",
+            };
+            button(format!("{mark}{p}{hint} ({n})"), format!("c:p:{i}"))
+        })
+        .collect();
+    let text = format!("{}\n\nPick a provider:", current_line(current));
+    let card = Card::Providers {
+        items: list.into_iter().map(|(p, _)| p).collect(),
+    };
+    (text, rows(buttons, 2), card)
+}
+
+/// One page of a provider's models, with paging and a way back to the providers.
+pub(super) fn model_page(
+    models: &[ModelInfo],
+    provider: &str,
+    current: Option<&ModelRef>,
+    page: usize,
+) -> (String, Vec<Vec<Button>>, Card) {
+    let mine: Vec<&ModelInfo> = models.iter().filter(|m| m.provider_id == provider).collect();
+    let pages = mine.len().div_ceil(PAGE).max(1);
+    let page = page.min(pages - 1);
+    let mut out: Vec<Vec<Button>> = mine
+        .iter()
+        .enumerate()
+        .skip(page * PAGE)
+        .take(PAGE)
+        .map(|(i, m)| {
+            let mark = if current.is_some_and(|c| m.matches(c)) {
+                "✅ "
+            } else {
+                ""
+            };
+            let name = m.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(m.ref_id());
+            vec![button(format!("{mark}{name}"), format!("c:m:{i}"))]
+        })
+        .collect();
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push(button("« Prev", format!("c:g:{}", page - 1)));
+    }
+    nav.push(button("Providers", "c:b:0".into()));
+    if page + 1 < pages {
+        nav.push(button("Next »", format!("c:g:{}", page + 1)));
+    }
+    out.push(nav);
+    let paging = if pages > 1 {
+        format!(" (page {} of {pages})", page + 1)
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "{}\n\n{}{paging}. Tap a model to switch to it.",
+        current_line(current),
+        provider_heading(provider)
+    );
+    let card = Card::Models {
+        provider: provider.to_string(),
+        items: mine.iter().map(|m| m.label()).collect(),
+    };
+    (text, out, card)
+}
+
+/// The `/effort` card for the current model.
+pub(super) fn effort_card(current: &ModelRef, levels: &[&str]) -> (String, Vec<Vec<Button>>, Card) {
+    let now = current.variant.as_deref().unwrap_or("default");
+    let items: Vec<String> = std::iter::once("default")
+        .chain(levels.iter().copied())
+        .map(str::to_string)
+        .collect();
+    let buttons = items
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mark = if l == now { "✅ " } else { "" };
+            button(format!("{mark}{l}"), format!("c:e:{i}"))
+        })
+        .collect();
+    let text = format!("Effort for {}: {now}\n\nTap a level:", label_of(current));
+    (text, rows(buttons, 3), Card::Effort { items })
+}
+
+/// Number buttons for the `/sessions` list.
+pub(super) fn session_buttons(ids: &[String], current: &str) -> (Vec<Vec<Button>>, Card) {
+    let buttons = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mark = if id == current { "✅ " } else { "" };
+            button(format!("{mark}{}", i + 1), format!("c:s:{i}"))
+        })
+        .collect();
+    (rows(buttons, 5), Card::Sessions { items: ids.to_vec() })
+}
+
+/// Parse `c:<action>:<n>`.
+fn parse_data(data: &str) -> Option<(char, usize)> {
+    let rest = data.strip_prefix("c:")?;
+    let (action, n) = rest.split_once(':')?;
+    let mut chars = action.chars();
+    let a = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some((a, n.parse().ok()?))
+}
+
+impl Bridge {
+    /// Send a card and remember what it offers.
+    async fn send_card(&self, chat: i64, reply_to: Option<i64>, text: &str, rows: &[Vec<Button>], card: &Card) {
+        match self.tg.send_card(chat, text, rows, reply_to).await {
+            Ok(id) => {
+                if let Err(e) = self
+                    .store
+                    .set(&card_key(chat, id), &serde_json::to_string(card).unwrap_or_default())
+                {
+                    error!("cannot store a card: {e:#}");
+                }
+            }
+            Err(e) => error!("sending a Telegram card failed: {e}"),
+        }
+    }
+
+    async fn edit(&self, chat: i64, message: i64, text: &str, rows: &[Vec<Button>], card: Option<&Card>) {
+        if let Err(e) = self.tg.edit_card(chat, message, text, rows).await {
+            warn!("editing a card failed: {e}");
+        }
+        let key = card_key(chat, message);
+        let res = match card {
+            Some(c) => self.store.set(&key, &serde_json::to_string(c).unwrap_or_default()),
+            None => self.store.delete(&key),
+        };
+        if let Err(e) = res {
+            error!("cannot store a card: {e:#}");
+        }
+    }
+
+    pub(super) async fn models_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let dir = self.current_dir()?;
+        let models = self.oc.list_models(&dir).await?;
+        if models.is_empty() {
+            self.reply(
+                chat,
+                reply_to,
+                "OpenCode reports no available models. Connect a provider in OpenCode first.",
+            )
+            .await;
+            return Ok(());
+        }
+        let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+        let (text, rows, card) = provider_card(&models, current.as_ref());
+        self.send_card(chat, reply_to, &text, &rows, &card).await;
+        Ok(())
+    }
+
+    pub(super) async fn effort_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let dir = self.current_dir()?;
+        let current = self.session_model(&self.current_session()?, &dir).await?;
+        let models = self.oc.list_models(&dir).await?;
+        let levels = current
+            .as_ref()
+            .and_then(|c| models.iter().find(|m| m.matches(c)))
+            .map(|m| m.effort_levels())
+            .unwrap_or_default();
+        match current {
+            Some(c) if !levels.is_empty() => {
+                let (text, rows, card) = effort_card(&c, &levels);
+                self.send_card(chat, reply_to, &text, &rows, &card).await;
+            }
+            _ => {
+                let text = self.effort_inner("").await?;
+                self.reply(chat, reply_to, &text).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn sessions_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let text = self.sessions_inner("").await?;
+        let dir = self.current_dir()?;
+        let ids: Vec<String> = self
+            .oc
+            .list_sessions(&dir)
+            .await?
+            .into_iter()
+            .take(super::commands::SESSIONS_SHOWN)
+            .map(|s| s.id)
+            .collect();
+        if ids.len() < 2 {
+            self.reply(chat, reply_to, &text).await;
+            return Ok(());
+        }
+        let (rows, card) = session_buttons(&ids, &self.current_session()?);
+        self.send_card(chat, reply_to, &text, &rows, &card).await;
+        Ok(())
+    }
+
+    /// A button tap. Only the owner, in an allowed chat, may use the cards.
+    pub(super) async fn handle_callback(&self, cq: CallbackQuery) {
+        let answer = |text: Option<&'static str>| {
+            let id = cq.id.clone();
+            async move {
+                if let Err(e) = self.tg.answer_callback(&id, text).await {
+                    warn!("answering a button tap failed: {e}");
+                }
+            }
+        };
+        let t = &self.cfg.telegram;
+        let Some(msg) = &cq.message else {
+            return answer(Some("This card is too old. Send the command again.")).await;
+        };
+        let chat = msg.chat.id;
+        let chat_ok = (msg.chat.kind == "private" && chat == t.allowed_user_id) || t.allowed_chat_ids.contains(&chat);
+        if cq.from.id != t.allowed_user_id || !chat_ok {
+            return answer(Some("Only the bot's owner can use these buttons.")).await;
+        }
+        let card: Option<Card> = self
+            .store
+            .get(&card_key(chat, msg.message_id))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let (Some(card), Some((action, n))) = (card, cq.data.as_deref().and_then(parse_data)) else {
+            return answer(Some("This card is no longer valid. Send the command again.")).await;
+        };
+        // Stop the client's spinner first; the work below may take a moment.
+        answer(None).await;
+        if let Err(e) = self.tap(chat, msg.message_id, card, action, n).await {
+            self.edit(chat, msg.message_id, &format!("That didn't work: {e:#}"), &[], None)
+                .await;
+        }
+    }
+
+    async fn tap(&self, chat: i64, message: i64, card: Card, action: char, n: usize) -> Result<()> {
+        let stale = "This card is out of date. Send the command again.";
+        match (card, action) {
+            (Card::Providers { items }, 'p') => {
+                let Some(provider) = items.get(n) else {
+                    return self.stale(chat, message, stale).await;
+                };
+                self.show_models(chat, message, provider, 0).await
+            }
+            (Card::Models { provider, .. }, 'g') => self.show_models(chat, message, &provider, n).await,
+            (Card::Models { .. }, 'b') => {
+                let dir = self.current_dir()?;
+                let models = self.oc.list_models(&dir).await?;
+                let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+                let (text, rows, card) = provider_card(&models, current.as_ref());
+                self.edit(chat, message, &text, &rows, Some(&card)).await;
+                Ok(())
+            }
+            (Card::Models { items, .. }, 'm') => {
+                let Some(label) = items.get(n) else {
+                    return self.stale(chat, message, stale).await;
+                };
+                let text = self.model_inner(label).await?;
+                self.edit(chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Effort { items }, 'e') => {
+                let Some(level) = items.get(n) else {
+                    return self.stale(chat, message, stale).await;
+                };
+                let text = self.effort_inner(level).await?;
+                self.edit(chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Sessions { items }, 's') => {
+                let Some(id) = items.get(n) else {
+                    return self.stale(chat, message, stale).await;
+                };
+                // Switch by position in today's list, so a session that disappeared isn't picked by mistake.
+                let dir = self.current_dir()?;
+                let list = self.oc.list_sessions(&dir).await?;
+                let text = match list.iter().position(|s| s.id == *id) {
+                    Some(i) => self.sessions_inner(&(i + 1).to_string()).await?,
+                    None => "That session no longer exists. Send /sessions again.".into(),
+                };
+                self.edit(chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            _ => self.stale(chat, message, stale).await,
+        }
+    }
+
+    async fn stale(&self, chat: i64, message: i64, text: &str) -> Result<()> {
+        self.edit(chat, message, text, &[], None).await;
+        Ok(())
+    }
+
+    async fn show_models(&self, chat: i64, message: i64, provider: &str, page: usize) -> Result<()> {
+        let dir = self.current_dir()?;
+        let models = self.oc.list_models(&dir).await?;
+        let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+        let (text, rows, card) = model_page(&models, provider, current.as_ref(), page);
+        self.edit(chat, message, &text, &rows, Some(&card)).await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(provider: &str, id: &str, name: &str) -> ModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "modelID": id, "providerID": provider, "name": name, "variants": []
+        }))
+        .unwrap()
+    }
+
+    fn current() -> ModelRef {
+        ModelRef {
+            provider_id: "anthropic".into(),
+            id: "m3".into(),
+            variant: Some("high".into()),
+        }
+    }
+
+    #[test]
+    fn providers_then_paged_models_with_short_callback_data() {
+        let mut models = vec![model("claude-agent", "sonnet", "Sonnet")];
+        models.extend((0..10).map(|i| model("anthropic", &format!("m{i}"), &format!("Model {i}"))));
+        let (text, rows, card) = provider_card(&models, Some(&current()));
+        assert!(text.starts_with("Current: anthropic/m3"));
+        assert_eq!(rows[0][0], ("claude-agent · Claude plan (1)".into(), "c:p:0".into()));
+        assert_eq!(rows[0][1], ("✅ anthropic · API key (10)".into(), "c:p:1".into()));
+        assert_eq!(
+            card,
+            Card::Providers {
+                items: vec!["claude-agent".into(), "anthropic".into()]
+            }
+        );
+
+        let (text, rows, card) = model_page(&models, "anthropic", Some(&current()), 0);
+        assert!(text.contains("(page 1 of 2)"), "{text}");
+        assert_eq!(rows.len(), PAGE + 1);
+        assert_eq!(rows[3][0], ("✅ Model 3".into(), "c:m:3".into()));
+        assert_eq!(
+            rows[PAGE],
+            [
+                ("Providers".to_string(), "c:b:0".to_string()),
+                ("Next »".into(), "c:g:1".into())
+            ]
+        );
+        let Card::Models { items, .. } = card else { panic!() };
+        assert_eq!(items[9], "anthropic/m9");
+
+        let (_, rows, _) = model_page(&models, "anthropic", None, 1);
+        assert_eq!(rows[0][0].1, "c:m:8", "indexes stay global across pages");
+        assert_eq!(rows.last().unwrap()[0], ("« Prev".into(), "c:g:0".into()));
+
+        for row in &rows {
+            for (_, data) in row {
+                assert!(data.len() <= 64);
+            }
+        }
+    }
+
+    #[test]
+    fn effort_and_sessions_cards() {
+        let (text, rows, card) = effort_card(&current(), &["low", "high"]);
+        assert_eq!(text, "Effort for anthropic/m3: high\n\nTap a level:");
+        assert_eq!(rows[0][2], ("✅ high".into(), "c:e:2".into()));
+        assert_eq!(
+            card,
+            Card::Effort {
+                items: vec!["default".into(), "low".into(), "high".into()]
+            }
+        );
+        let ids: Vec<String> = (0..7).map(|i| format!("ses_{i}")).collect();
+        let (rows, _) = session_buttons(&ids, "ses_5");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1][0], ("✅ 6".into(), "c:s:5".into()));
+    }
+
+    #[test]
+    fn callback_data_parsing() {
+        assert_eq!(parse_data("c:m:12"), Some(('m', 12)));
+        assert_eq!(parse_data("c:mm:1"), None);
+        assert_eq!(parse_data("x:m:1"), None);
+        assert_eq!(parse_data("c:m:-1"), None);
+    }
+}

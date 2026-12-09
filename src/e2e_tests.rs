@@ -128,6 +128,14 @@ async fn setup_full(
         .respond_with(ok(json!(true)))
         .mount(&tg)
         .await;
+    Mock::given(path("/bot123:test-token/editMessageText"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/answerCallbackQuery"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
     Mock::given(path("/bot123:test-token/sendChatAction"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
@@ -489,7 +497,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect()
     };
-    let listed = send(118, "/models").await;
+    let listed = send(118, "/models claude").await;
     assert!(
         listed.starts_with("anthropic (API key, billed per token):\n")
             && listed.contains("claude-sonnet-5-5 (Claude Sonnet 5.5)")
@@ -525,7 +533,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
     assert!(
         send(122, "/effort")
             .await
-            .starts_with("Effort: default (anthropic/claude-haiku-5-5)\nLevels: low, high")
+            .starts_with("Effort for anthropic/claude-haiku-5-5: default\n\nTap a level:")
     );
     assert!(send(123, "/effort medium").await.contains("isn't a level"));
     assert_eq!(
@@ -807,4 +815,107 @@ async fn at_most_max_parallel_sessions_run_at_once() {
     fake.held.lock().unwrap().clear();
     until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
     worker.abort();
+}
+
+fn tap(update_id: i64, from: i64, chat: i64, message_id: i64, data: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "callback_query": {"id": format!("cq{update_id}"), "from": {"id": from, "is_bot": false},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}}, "data": data}
+    }))
+    .unwrap()
+}
+
+/// Bodies of the requests Telegram got for `method`.
+async fn bodies(tg: &MockServer, method: &str) -> Vec<Value> {
+    tg.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with(method))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn models_card_picks_a_provider_then_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("c.sqlite3")).await;
+    let models = json!({"data": [
+        {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []},
+        {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Claude Haiku 5.5",
+         "variants": [{"id": "low"}, {"id": "high"}]}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/model"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(600, USER, USER, "private", "/models"))
+        .await
+        .unwrap();
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "claude-agent · Claude plan (1)"
+    );
+    assert_eq!(card["reply_markup"]["inline_keyboard"][0][1]["callback_data"], "c:p:1");
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+
+    // Someone else's tap is refused and changes nothing.
+    bridge
+        .handle_update(tap(601, 99, USER, card_id, "c:p:1"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[0]["text"],
+        "Only the bot's owner can use these buttons."
+    );
+    assert!(bodies(&tg, "/editMessageText").await.is_empty());
+
+    // Provider, then model: the card is edited in place, and the choice switches the model.
+    bridge
+        .handle_update(tap(602, USER, USER, card_id, "c:p:1"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 1).await;
+    let page = &bodies(&tg, "/editMessageText").await[0];
+    assert_eq!(page["message_id"], card_id);
+    assert_eq!(
+        page["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "Claude Haiku 5.5"
+    );
+    bridge
+        .handle_update(tap(603, USER, USER, card_id, "c:m:0"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 2).await;
+    let done = &bodies(&tg, "/editMessageText").await[1];
+    assert!(
+        done["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Switched to anthropic/claude-haiku-5-5."),
+        "{done}"
+    );
+    assert_eq!(done["reply_markup"]["inline_keyboard"], json!([]));
+
+    // The finished card is no longer valid.
+    bridge
+        .handle_update(tap(604, USER, USER, card_id, "c:m:0"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/answerCallbackQuery").await.len() == 4).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[3]["text"],
+        "This card is no longer valid. Send the command again."
+    );
 }

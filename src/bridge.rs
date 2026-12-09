@@ -51,6 +51,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
+mod cards;
 mod commands;
 
 pub struct Bridge {
@@ -512,6 +513,12 @@ impl Bridge {
     }
 
     pub async fn handle_update(self: &Arc<Self>, update: Update) -> Result<()> {
+        if let Some(cq) = update.callback_query {
+            // Off the poll loop, so a slow tap never holds up other messages.
+            let this = Arc::clone(self);
+            tokio::spawn(async move { this.handle_callback(cq).await });
+            return Ok(());
+        }
         let Some(msg) = update.message else { return Ok(()) };
         let text = match intake(&msg, &self.cfg.telegram, self.bot.get()) {
             Intake::Accept(t) => t,
@@ -632,14 +639,17 @@ impl Bridge {
                 let text = self.model_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
+            Command::Sessions("") => self.sessions_card(chat, mid).await?,
             Command::Sessions(arg) => {
                 let text = self.sessions_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
+            Command::Models("") => self.models_card(chat, mid).await?,
             Command::Models(arg) => {
                 let text = self.models_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
+            Command::Effort("") => self.effort_card(chat, mid).await?,
             Command::Effort(arg) => {
                 let text = self.effort_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
@@ -887,8 +897,19 @@ impl Bridge {
             return Ok(());
         }
 
-        self.tg.send_typing(p.chat_id).await;
+        // Telegram clears "typing…" after about 5 seconds, so keep renewing it while the turn runs.
+        let typing = {
+            let tg = self.tg.clone();
+            let chat = p.chat_id;
+            tokio::spawn(async move {
+                loop {
+                    tg.send_typing(chat).await;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            })
+        };
         let result = self.wait_for_turn(&p, &session).await;
+        typing.abort();
         let mut text = format_reply(&result);
         // Name the session when its answer could be mistaken for another session's.
         let others_busy = self

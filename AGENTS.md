@@ -29,6 +29,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
@@ -55,6 +56,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   bot, @mention, or reply to the bot). See `intake` in `src/bridge.rs`. Groups share the queue and the current session.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
+- **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
+  allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
+  the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
 - **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
   OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.

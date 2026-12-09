@@ -51,7 +51,27 @@ pub struct Client {
 pub struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
+    pub callback_query: Option<CallbackQuery>,
 }
+
+/// A tap on an inline keyboard button.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub from: User,
+    /// The message with the keyboard (absent when it is too old for Telegram to include).
+    pub message: Option<CardMessage>,
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CardMessage {
+    pub message_id: i64,
+    pub chat: Chat,
+}
+
+/// One inline keyboard button: its label and its `callback_data` (at most 64 bytes).
+pub type Button = (String, String);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Message {
@@ -82,6 +102,18 @@ pub struct Chat {
     pub id: i64,
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+fn keyboard(rows: &[Vec<Button>]) -> Value {
+    let rows: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|(text, data)| json!({ "text": text, "callback_data": data }))
+                .collect()
+        })
+        .collect();
+    json!({ "inline_keyboard": rows })
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +208,7 @@ impl Client {
         let body = json!({
             "offset": offset,
             "timeout": self.poll_timeout,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         });
         self.call("getUpdates", body, Duration::from_secs(self.poll_timeout + 15))
             .await
@@ -184,7 +216,7 @@ impl Client {
 
     /// Fetch pending updates without waiting (used to skip the backlog on first start).
     pub async fn get_updates_now(&self, offset: i64) -> Result<Vec<Update>, Error> {
-        let body = json!({ "offset": offset, "timeout": 0, "allowed_updates": ["message"] });
+        let body = json!({ "offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"] });
         self.call("getUpdates", body, Duration::from_secs(20)).await
     }
 
@@ -234,6 +266,56 @@ impl Client {
             }
         }
         Ok(sent)
+    }
+
+    /// Send one plain-text message with an inline keyboard (rows of buttons); returns its ID.
+    pub async fn send_card(
+        &self,
+        chat_id: i64,
+        text: &str,
+        rows: &[Vec<Button>],
+        reply_to: Option<i64>,
+    ) -> Result<i64, Error> {
+        let mut body = self.message_body(chat_id, text, reply_to);
+        body["reply_markup"] = keyboard(rows);
+        self.send_with_retry(body).await
+    }
+
+    /// Replace a card's text and keyboard. An empty `rows` removes the buttons.
+    pub async fn edit_card(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        rows: &[Vec<Button>],
+    ) -> Result<(), Error> {
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": keyboard(rows),
+        });
+        match self
+            .call::<Value>("editMessageText", body, Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => Ok(()),
+            // A tap that changes nothing (say, the current page again) is not an error.
+            Err(Error::Api { description, .. }) if description.contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Acknowledge a button tap so the client stops its spinner; `text` shows as a brief toast.
+    pub async fn answer_callback(&self, id: &str, text: Option<&str>) -> Result<(), Error> {
+        let mut body = json!({ "callback_query_id": id });
+        if let Some(t) = text {
+            body["text"] = json!(t);
+        }
+        self.call::<Value>("answerCallbackQuery", body, Duration::from_secs(10))
+            .await
+            .map(|_| ())
     }
 
     fn message_body(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Value {

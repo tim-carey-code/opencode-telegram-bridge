@@ -18,7 +18,7 @@ pub(super) fn preview(text: &str) -> String {
     out
 }
 
-fn label_of(m: &ModelRef) -> String {
+pub(super) fn label_of(m: &ModelRef) -> String {
     format!("{}/{}", m.provider_id, m.id)
 }
 
@@ -46,7 +46,7 @@ pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a
 
 /// A provider name, with how it is billed where that is not obvious: Anthropic models are reachable both
 /// with an API key and through a Claude Code login (OpenCode's Claude Agent provider).
-fn provider_heading(provider: &str) -> String {
+pub(super) fn provider_heading(provider: &str) -> String {
     match provider {
         "anthropic" => "anthropic (API key, billed per token)".into(),
         "claude-agent" => "claude-agent (Claude Code login, uses your Claude plan)".into(),
@@ -133,7 +133,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
 }
 
 /// How many sessions `/sessions` lists.
-const SESSIONS_SHOWN: usize = 10;
+pub(super) const SESSIONS_SHOWN: usize = 10;
 
 /// "5m ago" style age of a millisecond timestamp.
 fn ago(now_ms: f64, then_ms: f64) -> String {
@@ -277,7 +277,7 @@ impl Bridge {
         }
     }
 
-    async fn sessions_inner(&self, arg: &str) -> Result<String> {
+    pub(super) async fn sessions_inner(&self, arg: &str) -> Result<String> {
         let dir = self.current_dir()?;
         let current = self.current_session()?;
         let list = self.oc.list_sessions(&dir).await?;
@@ -344,7 +344,7 @@ impl Bridge {
         }
     }
 
-    async fn model_inner(&self, arg: &str) -> Result<String> {
+    pub(super) async fn model_inner(&self, arg: &str) -> Result<String> {
         let dir = self.current_dir()?;
         let session = self.current_session()?;
         if arg.is_empty() {
@@ -417,7 +417,7 @@ impl Bridge {
         }
     }
 
-    async fn effort_inner(&self, arg: &str) -> Result<String> {
+    pub(super) async fn effort_inner(&self, arg: &str) -> Result<String> {
         let dir = self.current_dir()?;
         let session = self.current_session()?;
         let Some(current) = self.session_model(&session, &dir).await? else {
