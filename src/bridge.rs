@@ -135,17 +135,18 @@ impl Bridge {
             );
         }
 
-        let agents = self.oc.list_agents().await.map_err(|e| {
-            if e.is_unauthorized() {
-                anyhow::anyhow!(
-                    "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
-                     has one: show it with `opencode service get password` and store it as the opencode-password \
-                     credential (see README)"
-                )
-            } else {
-                anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
+        // A directory OpenCode has not loaded yet can answer with an empty agent list
+        // while it starts up; give it a few seconds before calling the agent missing.
+        let mut agents = Vec::new();
+        for attempt in 0..10 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-        })?;
+            agents = self.list_agents_checked().await?;
+            if !agents.is_empty() {
+                break;
+            }
+        }
         if !agents.iter().any(|a| a.id == self.cfg.opencode.agent) {
             let names: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
             bail!(
@@ -158,6 +159,20 @@ impl Bridge {
 
         self.ensure_session().await?;
         Ok(())
+    }
+
+    async fn list_agents_checked(&self) -> Result<Vec<opencode::AgentInfo>> {
+        self.oc.list_agents().await.map_err(|e| {
+            if e.is_unauthorized() {
+                anyhow::anyhow!(
+                    "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
+                     has one: show it with `opencode service get password` and store it as the opencode-password \
+                     credential (see README)"
+                )
+            } else {
+                anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
+            }
+        })
     }
 
     async fn create_session(&self) -> Result<String> {
