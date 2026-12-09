@@ -92,7 +92,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   session rules come after the agent's), and is serialised with the queue worker by a per-session lock
   (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
   mismatch to plan: a session stays in build only if its agent is build and its rules are exactly the build rules
-  for that person. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
+  for that person. The one exception: for someone configured to start in build, a build-agent session with other rules (their
+  folders or level changed), but not the plan rules, gets exactly their current build rules, since they may never use `/mode`. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
   `subagent`, `external_directory` and `question` stay denied in every mode (a subagent copies its parent's rules
   once and never updates them). The owner gets edit + shell; an admin gets only their `build` level (`none`
   default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't
@@ -156,7 +157,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   in `src/bridge.rs`.
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
-  project, they see only their own prompts, sessions and cards, their models come only from their `providers`
+  project (a stored session that OpenCode no longer has is replaced on their next message, since they can't `/new`), they see only their own prompts, sessions and cards, their models come only from their `providers`
   (never an API-key provider unless the owner lists it), and `/project`, `/projects`, `/new` and `/spawn` are owner-only (a `/projects` tap re-checks it).
   Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly
   what is blocked and that `telegram.owner_name` can allow it), and their `/help`, unknown-command and stall texts
