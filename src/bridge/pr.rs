@@ -319,6 +319,7 @@ impl Bridge {
             &Card::OpenPr {
                 session: session.to_string(),
                 base: base.branch,
+                head: base.head,
                 title,
                 body,
                 since_ms,
@@ -396,6 +397,7 @@ impl Bridge {
         chat: i64,
         session: &str,
         base: &str,
+        head: &str,
         title: &str,
         body: &str,
         since_ms: i64,
@@ -433,10 +435,17 @@ impl Bridge {
             Err(e) => return Ok(format!("Could not check the folder: {e}")),
         }
         let branch = format!("telegram/{}", crate::store::now_ms());
-        // Cards from before the base was stored target the configured or default branch, never the checked-out one.
-        let base = if base.is_empty() {
+        // Cards from before the base and commit were stored target the configured or default branch, never the
+        // checked-out one, and only when no commits would ride along unannounced.
+        let (base, head) = if base.is_empty() || head.is_empty() {
             match github::pr_base(&dir, self.pr_base_of(&dir)).await {
-                Ok(b) => b.branch,
+                Ok(b) if b.ahead == 0 => (b.branch, b.head),
+                Ok(b) => {
+                    return Ok(format!(
+                        "The folder's branch has {} commit(s) that are not on {}, and this older card didn't say so. Nothing was pushed; the next build turn offers a fresh card.",
+                        b.ahead, b.branch
+                    ));
+                }
                 Err(e) => {
                     return Ok(format!(
                         "Could not open the pull request: {e}\nYour files are untouched."
@@ -444,9 +453,9 @@ impl Bridge {
                 }
             }
         } else {
-            base.to_string()
+            (base.to_string(), head.to_string())
         };
-        let url = match github::open_pr(&dir, files, &branch, &base, title, body).await {
+        let url = match github::open_pr(&dir, files, &branch, &base, &head, title, body).await {
             Ok(u) => u,
             Err(e) => {
                 warn!("opening a PR failed: {e:#}");

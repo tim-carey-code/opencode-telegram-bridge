@@ -425,20 +425,21 @@ pub fn valid_branch(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
 }
 
-/// The repository's default branch: what `origin/HEAD` points to, else what GitHub says.
+/// The repository's default branch, asked of the remote itself (`ls-remote --symref`), else of GitHub. The local
+/// `origin/HEAD` is never used: git sets it at clone time and never refreshes it, so it can name an old default.
 pub async fn default_branch(dir: &Path) -> Result<String> {
     let top = top_of(dir).await?;
-    let local = run(
-        "git",
-        &top,
-        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-        &[],
-        false,
-    )
-    .await
-    .ok()
-    .and_then(|s| s.trim().strip_prefix("origin/").map(str::to_string));
-    let name = match local {
+    let remote = run("git", &top, &["ls-remote", "--symref", "origin", "HEAD"], &[], false)
+        .await
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("ref: refs/heads/")
+                    .and_then(|r| r.strip_suffix("\tHEAD"))
+                    .map(str::to_string)
+            })
+        });
+    let name = match remote {
         Some(n) => n,
         None => gh(
             "gh",
@@ -473,6 +474,8 @@ pub struct Base {
     pub ahead: usize,
     /// Commits on `branch` on GitHub that HEAD doesn't have (the PR starts from an older point).
     pub behind: usize,
+    /// The commit checked out when this was worked out; the tap refuses if the folder has moved off it.
+    pub head: String,
 }
 
 /// Fetch `branch` (or the default branch) from origin and compare HEAD with it. The fetch only updates
@@ -492,7 +495,14 @@ pub async fn pr_base(dir: &Path, branch: Option<&str>) -> Result<Base> {
     run(
         "git",
         &top,
-        &["fetch", "--quiet", "--no-tags", "origin", &refspec],
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &refspec,
+        ],
         &[],
         false,
     )
@@ -505,7 +515,12 @@ pub async fn pr_base(dir: &Path, branch: Option<&str>) -> Result<Base> {
             anyhow::Ok(n.trim().parse::<usize>().unwrap_or(0))
         }
     };
+    let head = run("git", &top, &["rev-parse", "HEAD"], &[], false)
+        .await?
+        .trim()
+        .to_string();
     Ok(Base {
+        head,
         ahead: count(format!("refs/remotes/origin/{branch}..HEAD")).await?,
         behind: count(format!("HEAD..refs/remotes/origin/{branch}")).await?,
         branch,
@@ -516,7 +531,15 @@ pub async fn pr_base(dir: &Path, branch: Option<&str>) -> Result<Base> {
 /// Commit exactly `files` (from [`changes`]) as a new commit on top of HEAD, push it as branch `branch`, and open a
 /// pull request against `base` (from [`pr_base`]). The working tree, the index and the checked-out branch are
 /// never touched: the commit is built in a temporary index, so a failed push loses nothing. Returns the PR's URL.
-pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, base: &str, title: &str, body: &str) -> Result<String> {
+pub async fn open_pr(
+    dir: &Path,
+    files: &[Entry],
+    branch: &str,
+    base: &str,
+    head: &str,
+    title: &str,
+    body: &str,
+) -> Result<String> {
     use std::ffi::OsStr;
     if files.is_empty() {
         bail!("nothing to commit");
@@ -531,6 +554,12 @@ pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, base: &str, titl
         .to_string();
     if current.is_empty() || current == "HEAD" {
         bail!("the project is not on a branch (detached HEAD)");
+    }
+    // The card counted the commits that ride along from this commit; another one (a branch switch since) could bring
+    // in commits nobody was warned about.
+    let now = run("git", &top, &["rev-parse", "HEAD"], &[], false).await?;
+    if now.trim() != head {
+        bail!("the folder's branch or commit changed since that card, so nothing was pushed");
     }
     let ahead = unpushed_commits(dir).await?;
     if ahead > 0 {
@@ -873,9 +902,7 @@ mod tests {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-q", "-m", "first"]);
         git(&work, &["push", "-q", "origin", "main"]);
-        // The clone was made before main existed, so it has no origin/HEAD; set it as a fresh clone would.
-        git(&work, &["remote", "set-head", "origin", "main"]);
-        assert_eq!(default_branch(&work).await.unwrap(), "main");
+        assert_eq!(default_branch(&work).await.unwrap(), "main", "asked of the remote");
 
         // A feature branch with one pushed commit of its own is checked out.
         git(&work, &["checkout", "-q", "-b", "feature"]);
@@ -900,7 +927,8 @@ mod tests {
                 branch: "main".into(),
                 checked_out: "feature".into(),
                 ahead: 1,
-                behind: 2
+                behind: 2,
+                head: git(&work, &["rev-parse", "HEAD"]).trim().to_string(),
             }
         );
         assert_eq!(
@@ -916,6 +944,13 @@ mod tests {
             pr_base(&work, Some("nope")).await.is_err(),
             "a branch origin doesn't have"
         );
+
+        // The default moves on GitHub to a new branch; the clone's own origin/HEAD still says main and is ignored.
+        git(&work, &["remote", "set-head", "origin", "main"]);
+        git(&other, &["push", "-q", "origin", "main:trunk"]);
+        git(&remote, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+        assert_eq!(default_branch(&work).await.unwrap(), "trunk");
+        assert_eq!(pr_base(&work, None).await.unwrap().branch, "trunk");
     }
 
     #[tokio::test]
@@ -1056,7 +1091,16 @@ mod tests {
         let c = changes(&proj).await.unwrap();
 
         let before = git(&outer, &["status", "--porcelain", "-uall"]);
-        let r = open_pr(&proj, &c.files, "tg/test", "main", "Add things", "body").await;
+        let head = git(&outer, &["rev-parse", "HEAD"]).trim().to_string();
+        assert!(
+            open_pr(&proj, &c.files, "tg/moved", "main", "0000000", "t", "b")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("changed since that card"),
+            "a card made at another commit is refused"
+        );
+        let r = open_pr(&proj, &c.files, "tg/test", "main", &head, "Add things", "body").await;
         // gh isn't available or logged in here, so the last step fails, naming the pushed branch.
         let err = r.unwrap_err().to_string();
         assert!(err.contains("tg/test was pushed"), "{err}");
@@ -1080,7 +1124,11 @@ mod tests {
         let shown = git(&remote, &["show", "tg/test:elsewhere.txt"]);
         assert_eq!(shown, "x", "a change outside the project is not in the commit");
         assert_eq!(git(&remote, &["show", "tg/test:proj/a.txt"]), "changed again");
-        assert!(open_pr(&proj, &c.files, "--evil", "main", "t", "b").await.is_err());
+        assert!(
+            open_pr(&proj, &c.files, "--evil", "main", &head, "t", "b")
+                .await
+                .is_err()
+        );
 
         // An unpushed local commit (say, an agent ran `git commit`) makes the offer refuse.
         std::fs::write(proj.join("c.txt"), "3").unwrap();
@@ -1088,7 +1136,8 @@ mod tests {
         git(&outer, &["commit", "-m", "local only"]);
         assert_eq!(unpushed_commits(&proj).await.unwrap(), 1);
         let c = changes(&proj).await.unwrap();
-        let err = open_pr(&proj, &c.files, "tg/second", "main", "x", "y")
+        let head2 = git(&outer, &["rev-parse", "HEAD"]).trim().to_string();
+        let err = open_pr(&proj, &c.files, "tg/second", "main", &head2, "x", "y")
             .await
             .unwrap_err()
             .to_string();

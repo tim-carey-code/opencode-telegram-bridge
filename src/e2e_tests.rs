@@ -2835,8 +2835,6 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
     git(&proj, &["add", "-A"]);
     git(&proj, &["commit", "-m", "first"]);
     git(&proj, &["push", "origin", "main"]);
-    // As in a clone: origin/HEAD names the default branch the PR goes to.
-    git(&proj, &["remote", "set-head", "origin", "main"]);
     // What the agent leaves behind: a new folder with a normal file and a secret, and an edit.
     std::fs::create_dir(proj.join("newdir")).unwrap();
     std::fs::write(proj.join("newdir/b.txt"), "2").unwrap();
