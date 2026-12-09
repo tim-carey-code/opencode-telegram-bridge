@@ -143,6 +143,9 @@ impl Bridge {
     /// Switch `session` to build or plan. Refused while it runs a turn, so a turn never changes mode midway.
     pub(super) async fn switch_mode(&self, who: &Who, session: &str, build: bool) -> Result<String> {
         let level = who.build_level();
+        if build && session.starts_with(super::schedule::SCHEDULE_SESSION_PREFIX) {
+            return Ok("This is a schedule's session, which always stays read-only.".into());
+        }
         if build && level == BuildLevel::None {
             return Ok(NOT_ALLOWED.into());
         }
@@ -202,7 +205,12 @@ impl Bridge {
     /// rules are exactly the build rules for this person's level. Returns whether it is in build mode.
     pub(super) async fn reconcile_mode(&self, who: &Who, session: &str) -> Result<bool> {
         let info = self.oc.get_session(session).await?;
-        let level = who.build_level();
+        // A schedule's session never builds, whatever its person may do.
+        let level = if session.starts_with(super::schedule::SCHEDULE_SESSION_PREFIX) {
+            BuildLevel::None
+        } else {
+            who.build_level()
+        };
         let build_rules = build_permissions(level);
         let plan_rules = &self.cfg.opencode.permissions;
         let agent_is_build = info.agent.as_deref() == Some(BUILD_AGENT);

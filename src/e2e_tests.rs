@@ -79,6 +79,9 @@ impl Respond for MessagesResponder {
                 continue;
             }
             if held.contains(text) {
+                // Still running: the assistant has started a tool and not finished it.
+                data.push(json!({"id": format!("msg_run{i}"), "type": "assistant", "agent": "plan", "model": {"id":"m","providerID":"p"}, "time": {"created": 1},
+                    "content": [{"type": "tool", "id": "t1", "name": "read", "state": {"status": "running", "input": {"path": "/srv/p/src/lib.rs"}, "metadata": {}}}]}));
                 data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
                 continue;
             }
@@ -108,7 +111,8 @@ struct SessionCreator;
 impl Respond for SessionCreator {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
-        let id = if body["metadata"]["telegramUser"] == USER {
+        let requested = body["id"].as_str().unwrap_or_default();
+        let id = if body["metadata"]["telegramUser"] == USER && !requested.starts_with("ses_telegram_sched_") {
             "ses_test".to_string()
         } else {
             body["id"].as_str().unwrap().to_string()
@@ -163,6 +167,10 @@ async fn setup_full(
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/editMessageText"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/deleteMessage"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
         .await;
@@ -1648,3 +1656,454 @@ async fn an_admin_cannot_close_someone_elses_session() {
 
 /// Photos and files.
 mod media;
+
+#[tokio::test]
+async fn a_long_turn_shows_a_progress_message_that_is_removed_when_the_answer_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("prog.sqlite3"), "progress_after_secs = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "slow"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("⏳ Working"))).await;
+    let progress = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.starts_with("⏳ Working"))
+        .unwrap();
+    assert!(progress.contains("🔧 read lib.rs"), "file name only: {progress}");
+    assert!(!progress.contains("/srv"), "{progress}");
+    assert!(bodies(&tg, "/deleteMessage").await.is_empty(), "still running");
+    // The turn ends: the progress message is deleted and the answer is sent.
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to slow"))).await;
+    until(async || !bodies(&tg, "/deleteMessage").await.is_empty()).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn quick_turns_get_no_progress_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("quick.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "fast"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to fast"))).await;
+    worker.abort();
+    assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⏳")));
+}
+
+fn long_text(paragraphs: usize) -> String {
+    (0..paragraphs)
+        .map(|i| format!("paragraph {i}: {}", "word ".repeat(700)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[tokio::test]
+async fn a_restart_mid_delivery_resumes_at_the_first_unsent_piece_without_rerunning_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("resume.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    let text = long_text(4);
+    let chunks = crate::telegram::Client::markdown_chunks(&text);
+    assert!(chunks.len() >= 3, "{}", chunks.len());
+
+    // A previous run finished the turn, sent the first piece, and died.
+    let s = Store::open(&db).unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha", "ses_test", USER).unwrap().prompt;
+    s.mark_active(a.id, "ses_test").unwrap();
+    s.mark_submitted(a.id).unwrap();
+    s.set(
+        &format!("answer:{}", a.id),
+        &json!({"text": text, "failed": false, "error": null, "session": "ses_test", "user": USER}).to_string(),
+    )
+    .unwrap();
+    s.set(&format!("answer_sent:{}", a.id), "1").unwrap();
+
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || sent_texts(&tg).await.len() == chunks.len() - 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = sent_texts(&tg).await;
+    assert_eq!(sent.len(), chunks.len() - 1, "pieces 2.. only");
+    assert!(
+        !sent.iter().any(|t| t.contains("paragraph 0:")),
+        "the first piece is not sent again"
+    );
+    assert_eq!(*fake.prompt_posts.lock().unwrap(), 0, "the prompt did not run again");
+    until(async || s.pending().unwrap().is_empty()).await;
+    assert!(
+        s.get(&format!("answer:{}", a.id)).unwrap().is_none(),
+        "saved answer cleaned up"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_delivered_fails_the_prompt_instead_of_stalling_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("dead.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // Telegram refuses every send from now on (the chat was deleted, say).
+    Mock::given(path("/bot123:test-token/sendMessage"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            json!({"ok": false, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}),
+        ))
+        .with_priority(1)
+        .mount(&tg)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("dead.sqlite3")).unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.pending().unwrap().is_empty()).await;
+    worker.abort();
+    assert!(s.get("answer:1").unwrap().is_none());
+}
+
+/// Sessions of two people in the same project, and failed prompts of both.
+async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Store) {
+    let (bridge, tg, oc, _fake) = admin_setup(db, "").await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_owner", "title": "Owner secret plan", "time": {"created": 1, "updated": 3},
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}},
+        {"id": "ses_buddy", "title": "Buddy work", "time": {"created": 1, "updated": 2}, "agent": "build",
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": 777}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    let s = Store::open(db).unwrap();
+    let a = s.enqueue(90, USER, 900, "mine", "ses_owner", USER).unwrap().prompt;
+    s.finish(
+        a.id,
+        store::State::Failed,
+        Some("cannot read /home/tim/.secret/key and /srv/other/file"),
+    )
+    .unwrap();
+    let b = s.enqueue(91, 777, 910, "theirs", "ses_buddy", 777).unwrap().prompt;
+    s.finish(b.id, store::State::Failed, Some("buddy failure")).unwrap();
+    s.enqueue(92, 777, 920, "waiting", "ses_buddy", 777).unwrap();
+    (bridge, tg, oc, s)
+}
+
+#[tokio::test]
+async fn the_owner_dashboard_shows_everyone_and_scrubs_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d1.sqlite3")).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.starts_with("📊 Dashboard ·"), "{text}");
+    assert!(text.contains("Owner secret plan"), "{text}");
+    assert!(
+        text.contains("• you: 0 running, 0 waiting") && text.contains("• buddy: 0 running, 1 waiting"),
+        "{text}"
+    );
+    assert!(text.contains("buddy failure"), "owner sees admin errors: {text}");
+    assert!(text.contains("cannot read <path> and <path>"), "{text}");
+    assert!(!text.contains("/home/tim") && !text.contains("/srv/other"), "{text}");
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+}
+
+#[tokio::test]
+async fn an_admin_dashboard_shows_only_their_own_sessions_queue_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d2.sqlite3")).await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("Buddy work") && text.contains("🔨 build"), "{text}");
+    assert!(text.contains("waiting 1"), "{text}");
+    assert!(text.contains("buddy failure"), "{text}");
+    for hidden in ["Owner secret plan", "cannot read", "Queues:", "you:"] {
+        assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_edits_the_dashboard_in_place_and_only_for_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d3.sqlite3")).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    // Someone else's tap changes nothing.
+    bridge.handle_update(tap(2, 777, USER, card_id, "c:d:0")).await.unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert!(bodies(&tg, "/editMessageText").await.is_empty());
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:d:0"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let edit = bodies(&tg, "/editMessageText").await[0].clone();
+    assert!(edit["text"].as_str().unwrap().starts_with("📊 Dashboard"));
+    assert_eq!(edit["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+}
+
+#[tokio::test]
+async fn a_turn_with_no_progress_gets_one_alert_that_is_removed_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("quiet.sqlite3"), "silence_alert_secs = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("stuck".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "stuck"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("⚠️ No progress"))).await;
+    // Still quiet: it does not repeat.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let alerts = sent_texts(&tg)
+        .await
+        .iter()
+        .filter(|t| t.starts_with("⚠️ No progress"))
+        .count();
+    assert_eq!(alerts, 1, "one alert per stall");
+    assert!(bodies(&tg, "/deleteMessage").await.is_empty());
+    assert!(sent_texts(&tg).await.iter().any(|t| t.contains("/stop")));
+    // The turn ends: the answer arrives and the warning is cleaned up.
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to stuck"))).await;
+    until(async || !bodies(&tg, "/deleteMessage").await.is_empty()).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn quick_turns_and_a_disabled_alert_send_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("quiet2.sqlite3"), "silence_alert_secs = 0").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "slow"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    worker.abort();
+    assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⚠️")));
+}
+
+fn now_plus(mins: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + mins * 60_000
+}
+
+#[tokio::test]
+async fn only_the_owner_manages_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("sc1.sqlite3"), "").await;
+    let say = async |id: i64, from: i64, text: &str| {
+        bridge
+            .handle_update(update(id, from, from, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    let added = say(1, USER, "/schedule daily 09:00 what changed overnight?").await;
+    assert!(added.starts_with("Scheduled #1: daily, next "), "{added}");
+    assert!(
+        say(2, USER, "/schedule every 1m too often")
+            .await
+            .contains("shortest repeat")
+    );
+    assert!(say(3, USER, "/schedules").await.contains("#1 · daily"));
+    // The admin can't create, list or remove them.
+    for (i, text) in ["/schedule in 10m hello", "/schedules", "/unschedule 1"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            say(10 + i as i64, 777, text).await,
+            "Only the bot's owner can use that command."
+        );
+    }
+    assert!(say(20, USER, "/schedules").await.contains("#1 · daily"), "still there");
+    assert!(say(21, USER, "/unschedule 1").await.starts_with("Removed schedule #1"));
+    assert!(say(22, USER, "/schedules").await.starts_with("No schedules"));
+}
+
+#[tokio::test]
+async fn a_due_schedule_runs_in_its_own_plan_session_and_a_one_shot_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc2.sqlite3");
+    let (bridge, tg, oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m summarise the repo"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    // Not due yet.
+    bridge.run_due_schedules(now_plus(1)).await.unwrap();
+    assert_eq!(s.schedules(USER).unwrap().len(), 1);
+    assert!(s.pending().unwrap().is_empty());
+    // Due: queued once, in the schedule's own session, which was created with the plan agent and rules.
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    bridge.run_due_schedules(now_plus(7)).await.unwrap();
+    assert!(
+        s.schedules(USER).unwrap().is_empty(),
+        "a one-shot is removed once it ran"
+    );
+    let pending = s.pending().unwrap();
+    assert_eq!(pending.len(), 1, "queued exactly once");
+    let sid = pending[0].session_id.clone().unwrap();
+    assert!(sid.starts_with("ses_telegram_sched_1_"), "{sid}");
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .filter(|b: &Value| b["id"] == sid.as_str())
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["agent"], "plan");
+    assert_eq!(created[0]["permissions"][0]["effect"], "deny");
+    // The worker runs it and the answer comes back as a reply to the /schedule message.
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to summarise the repo"))
+    })
+    .await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn a_repeating_schedule_runs_once_after_downtime_and_skips_while_its_last_run_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc3.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule every 1h check builds"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    // Five hours later: one run, and the next is an hour after that, not five catch-up runs.
+    let late = now_plus(5 * 60);
+    bridge.run_due_schedules(late).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 1);
+    let sched = &s.schedules(USER).unwrap()[0];
+    assert_eq!((sched.runs, sched.next_run), (1, late + 3_600_000));
+    // Due again while the first run is still waiting (no worker): skipped, nothing piles up.
+    bridge.run_due_schedules(late + 3_700_000).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_schedule_session_is_returned_to_plan_even_if_it_was_switched_to_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc4.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m look around"))
+        .await
+        .unwrap();
+    let sid = format!(
+        "ses_telegram_sched_1_{}",
+        Store::open(&db).unwrap().schedules(USER).unwrap()[0].created_at
+    );
+    // Someone made the schedule's session a build session (agent and exact build rules).
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), ("build".into(), build));
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to look around"))
+    })
+    .await;
+    worker.abort();
+    let (agent, rules) = agent_and_rules(&fake, &sid).await;
+    assert_eq!(agent, "plan");
+    assert!(
+        !rules
+            .iter()
+            .any(|(a, _, e)| (a == "edit" || a == "shell") && e == "allow"),
+        "{rules:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_schedule_for_a_chat_that_is_no_longer_allowed_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc5.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m hello"))
+        .await
+        .unwrap();
+    // Point the schedule at a group that isn't in allowed_chat_ids.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE schedules SET chat_id = -999", []).unwrap();
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    let s = Store::open(&db).unwrap();
+    assert!(s.schedules(USER).unwrap().is_empty());
+    assert!(s.pending().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc6.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule every 10m hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    let sched = s.schedules(USER).unwrap().remove(0);
+    let sid = format!("ses_telegram_sched_{}_{}", sched.id, sched.created_at);
+    // A person's own prompt waiting in that session (positive update ID) doesn't make a run skip.
+    s.enqueue(5, USER, 5, "a reply", &sid, USER).unwrap();
+    bridge.run_due_schedules(now_plus(11)).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 2, "the scheduled run was queued as well");
+    assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
+}
