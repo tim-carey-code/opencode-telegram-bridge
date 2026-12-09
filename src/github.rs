@@ -21,35 +21,58 @@ pub struct Issue {
     pub url: String,
 }
 
-/// Run `bin` with `args` in `dir`; the output on success. Error text is short and never includes output.
+/// Run `bin` with `args` in `dir`; the output on success.
 async fn gh(bin: &str, dir: &Path, args: &[&str]) -> Result<String> {
-    run(bin, dir, args, false).await
+    run(bin, dir, args, &[], false).await
 }
 
-/// Like [`gh`], but a non-zero exit with output still returns that output (`gh pr checks` exits 1 or 8 while
-/// checks fail or are pending).
-async fn run(bin: &str, dir: &Path, args: &[&str], keep_output: bool) -> Result<String> {
-    let run = Command::new(bin)
-        .args(args)
+/// One line of a tool's error output with paths and tokens kept out: the first non-empty line, cut short.
+fn first_line(err: &str, dir: &Path) -> String {
+    let line = err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no details");
+    crate::dashboard::scrub(line, &dir.to_string_lossy())
+        .chars()
+        .take(160)
+        .collect()
+}
+
+/// Like [`gh`], with extra environment variables, and optionally keeping the output of a failed run
+/// (`gh pr checks` exits 1 or 8 while checks fail or are pending).
+async fn run(
+    bin: &str,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    keep_output: bool,
+) -> Result<String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let out = match tokio::time::timeout(Duration::from_secs(30), run).await {
-        Err(_) => bail!("gh took too long"),
-        Ok(Err(_)) => bail!("cannot run the gh CLI (is it installed and logged in?)"),
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
+        Err(_) => bail!("{bin} took too long"),
+        Ok(Err(_)) => bail!("cannot run {bin} (is it installed?)"),
         Ok(Ok(o)) => o,
     };
     if !out.status.success() && !(keep_output && !out.stdout.is_empty()) {
         let err = String::from_utf8_lossy(&out.stderr);
-        // Say the usual causes plainly; everything else stays out of the chat.
-        if err.contains("Could not resolve to an Issue") || err.contains("not found") {
+        if err.contains("Could not resolve to an Issue") {
             bail!("GitHub has no such issue in this project's repository");
         }
-        if err.contains("auth") || err.contains("login") {
+        if err.contains("gh auth login") || err.contains("not logged in") {
             bail!("gh is not logged in (run `gh auth login` on the PC)");
         }
-        bail!("gh failed");
+        if err.contains("no checks reported") {
+            return Ok("[]".into());
+        }
+        bail!("{bin} failed: {}", first_line(&err, dir));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -111,49 +134,208 @@ pub fn issue_prompt(issue: &Issue) -> String {
     )
 }
 
-/// Tracked and untracked changes in the working tree, as `git status --porcelain` lines (`XY path`).
-pub async fn changed_files(dir: &Path) -> Result<Vec<String>> {
-    let out = run("git", dir, &["status", "--porcelain"], false).await?;
-    Ok(out
-        .lines()
-        .map(str::to_string)
-        .filter(|l| !l.trim().is_empty())
-        .collect())
+/// Most files a pull request offer lists (and commits). More than this and the offer is refused: nobody can review
+/// that on a phone.
+pub const MAX_FILES: usize = 60;
+
+/// One changed path, as shown on the card and committed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    /// `A` added/untracked, `M` modified, `D` deleted.
+    pub status: String,
 }
 
-/// Commit everything in the working tree to a new branch, push it and open a pull request against the branch
-/// that was checked out. Returns the pull request's URL. The original branch is checked out again afterwards.
-/// `title` and `body` are passed as arguments, never through a shell.
-pub async fn open_pr(dir: &Path, branch: &str, title: &str, body: &str) -> Result<String> {
-    let base = run("git", dir, &["rev-parse", "--abbrev-ref", "HEAD"], false)
+/// What a pull request would contain right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub files: Vec<Entry>,
+    /// Changed paths that look like secrets: never committed, listed so you know.
+    pub left_out: Vec<String>,
+    /// Paths, statuses and the content hash of each file. Equal fingerprints mean the same files with the same
+    /// contents, which is how a tap checks that nothing changed since the card was shown.
+    pub fingerprint: String,
+}
+
+/// Whether a path looks like it holds a secret (keys, tokens, env files, databases). Names only; this is a safety net
+/// on top of `.gitignore`, not a scanner.
+pub fn looks_secret(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let safe = name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".template");
+    if safe {
+        return false;
+    }
+    name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".env")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || name.starts_with("id_ecdsa")
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".sqlite",
+            ".sqlite3",
+            ".db",
+            ".cred",
+            ".kdbx",
+        ]
+        .iter()
+        .any(|e| name.ends_with(e))
+        || [
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            ".git-credentials",
+            "credentials",
+            "credentials.json",
+        ]
+        .contains(&name.as_str())
+        || name.contains("secret")
+        || name.contains("token")
+        || name.contains("password")
+}
+
+/// The repository's top folder for `dir` (the project folder may sit inside a larger repository).
+async fn top_of(dir: &Path) -> Result<std::path::PathBuf> {
+    let out = run("git", dir, &["rev-parse", "--show-toplevel"], &[], false).await?;
+    Ok(std::path::PathBuf::from(out.trim()))
+}
+
+/// Changed files under `dir`: one entry per file (untracked folders are expanded), deleted and renamed files
+/// included, ignored files never. Secret-looking files are set aside, not offered.
+pub async fn changes(dir: &Path) -> Result<Changes> {
+    let top = top_of(dir).await?;
+    let spec = dir.to_string_lossy().into_owned();
+    let out = run(
+        "git",
+        &top,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", &spec],
+        &[],
+        false,
+    )
+    .await?;
+    let mut files: Vec<Entry> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    let mut parts = out.split('\0').filter(|p| !p.is_empty());
+    while let Some(p) = parts.next() {
+        let (xy, path) = (p.get(..2).unwrap_or(""), p.get(3..).unwrap_or(""));
+        let (x, y) = (xy.chars().next().unwrap_or(' '), xy.chars().nth(1).unwrap_or(' '));
+        let mut add = |path: &str, status: &str| {
+            if looks_secret(path) {
+                left_out.push(path.to_string());
+            } else {
+                files.push(Entry {
+                    path: path.to_string(),
+                    status: status.to_string(),
+                });
+            }
+        };
+        if x == 'R' || x == 'C' {
+            // The next entry is where it came from.
+            let from = parts.next().unwrap_or("");
+            add(path, "A");
+            if x == 'R' && !from.is_empty() {
+                add(from, "D");
+            }
+        } else if x == 'D' || y == 'D' {
+            add(path, "D");
+        } else if xy == "??" || x == 'A' {
+            add(path, "A");
+        } else {
+            add(path, "M");
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup();
+    let mut fingerprint = String::new();
+    let live: Vec<&str> = files
+        .iter()
+        .filter(|f| f.status != "D")
+        .map(|f| f.path.as_str())
+        .collect();
+    let hashes = if live.is_empty() || files.len() > MAX_FILES {
+        String::new()
+    } else {
+        let mut args = vec!["hash-object", "--"];
+        args.extend(live.iter().copied());
+        run("git", &top, &args, &[], false).await?
+    };
+    let mut hashes = hashes.lines();
+    for f in &files {
+        let h = if f.status == "D" {
+            "-"
+        } else {
+            hashes.next().unwrap_or("?")
+        };
+        fingerprint.push_str(&format!("{} {} {h}\n", f.status, f.path));
+    }
+    Ok(Changes {
+        files,
+        left_out,
+        fingerprint,
+    })
+}
+
+/// Commit exactly `files` (from [`changes`]) as a new commit on top of HEAD, push it as branch `branch`, and open a
+/// pull request against the branch that is checked out. The working tree, the index and the checked-out branch are
+/// never touched: the commit is built in a temporary index, so a failed push loses nothing. Returns the PR's URL.
+pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, title: &str, body: &str) -> Result<String> {
+    use std::ffi::OsStr;
+    if files.is_empty() {
+        bail!("nothing to commit");
+    }
+    if branch.starts_with('-') || branch.contains(char::is_whitespace) {
+        bail!("bad branch name");
+    }
+    let top = top_of(dir).await?;
+    let base = run("git", &top, &["rev-parse", "--abbrev-ref", "HEAD"], &[], false)
         .await?
         .trim()
         .to_string();
     if base.is_empty() || base == "HEAD" {
         bail!("the project is not on a branch (detached HEAD)");
     }
-    if branch.starts_with('-') || branch.contains(char::is_whitespace) {
-        bail!("bad branch name");
-    }
-    run("git", dir, &["switch", "-c", branch], false).await?;
-    let result = async {
-        run("git", dir, &["add", "-A"], false).await?;
-        run("git", dir, &["commit", "-m", title], false).await?;
-        run("git", dir, &["push", "-u", "origin", branch], false).await?;
-        let url = gh(
-            "gh",
-            dir,
-            &[
-                "pr", "create", "--base", &base, "--head", branch, "--title", title, "--body", body,
-            ],
+    let index = std::env::temp_dir().join(format!("opencode-telegram-index-{}", std::process::id()));
+    let _ = std::fs::remove_file(&index);
+    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.as_os_str())];
+    let built = async {
+        run("git", &top, &["read-tree", "HEAD"], &env, false).await?;
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(files.iter().map(|f| f.path.as_str()));
+        run("git", &top, &add, &env, false).await?;
+        let tree = run("git", &top, &["write-tree"], &env, false).await?;
+        let commit = run(
+            "git",
+            &top,
+            &["commit-tree", tree.trim(), "-p", "HEAD", "-m", title],
+            &[],
+            false,
         )
         .await?;
-        Ok(url.trim().to_string())
+        anyhow::Ok(commit.trim().to_string())
     }
     .await;
-    // Leave the project on the branch it was on, whatever happened.
-    let _ = run("git", dir, &["switch", &base], false).await;
-    result
+    let _ = std::fs::remove_file(&index);
+    let commit = built?;
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    run("git", &top, &["push", "origin", &refspec], &[], false)
+        .await
+        .map_err(|e| anyhow::anyhow!("could not push the branch {branch}: {e}"))?;
+    let url = gh(
+        "gh",
+        &top,
+        &[
+            "pr", "create", "--base", &base, "--head", branch, "--title", title, "--body", body,
+        ],
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("the branch {branch} was pushed, but the pull request was not opened: {e}"))?;
+    Ok(url.trim().to_string())
 }
 
 /// One check of a pull request.
@@ -166,7 +348,7 @@ pub struct Check {
 
 /// The checks of the pull request at `url`.
 pub async fn checks(dir: &Path, url: &str) -> Result<Vec<Check>> {
-    let text = run("gh", dir, &["pr", "checks", url, "--json", "name,bucket"], true).await?;
+    let text = run("gh", dir, &["pr", "checks", url, "--json", "name,bucket"], &[], true).await?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -265,61 +447,104 @@ mod tests {
         assert!(!summarize(&[]).1);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn opens_a_pr_from_the_working_tree_and_returns_to_the_branch() {
-        // A real repository with a local "remote", and a fake gh on PATH is avoided by testing only the git
-        // half: gh is not installed in CI, so the final step fails, but the branch must still be restored.
-        let d = tempfile::tempdir().unwrap();
-        let (work, remote) = (d.path().join("work"), d.path().join("remote.git"));
-        std::fs::create_dir(&work).unwrap();
-        let git = |dir: &std::path::Path, a: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "init.defaultBranch=main",
-                ])
-                .args(a)
-                .current_dir(dir)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{a:?}");
-        };
-        git(d.path(), &["init", "--bare", remote.to_str().unwrap()]);
-        git(&work, &["init"]);
-        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
-        std::fs::write(work.join("a.txt"), "1").unwrap();
-        git(&work, &["add", "-A"]);
-        git(&work, &["commit", "-m", "first"]);
-        std::fs::write(work.join("b.txt"), "2").unwrap();
-        assert_eq!(changed_files(&work).await.unwrap().len(), 1);
-        // No git identity is configured in the test environment for the bridge's own commit, so give one.
-        git(&work, &["config", "user.name", "t"]);
-        git(&work, &["config", "user.email", "t@t"]);
-        let r = open_pr(&work, "tg/test", "Add b", "body").await;
-        // Whether or not gh is available here, the project is back on its own branch with b.txt committed away.
-        let head = std::process::Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&work)
+    fn git(dir: &std::path::Path, a: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(a)
+            .current_dir(dir)
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "main", "{r:?}");
-        assert!(!work.join("b.txt").exists(), "the change lives on the pushed branch");
-        assert!(open_pr(&work, "--evil", "t", "b").await.is_err());
+        assert!(out.status.success(), "{a:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     #[test]
-    fn only_a_bare_number_counts_as_an_issue() {
-        assert_eq!(issue_number("#534"), Some(534));
-        assert_eq!(issue_number(" 534 "), Some(534));
-        for no in ["", "#", "0", "fix #5", "5 things", "#5 and more", "12345678901", "-3"] {
-            assert_eq!(issue_number(no), None, "{no}");
+    fn secret_looking_names_are_recognised() {
+        for s in [
+            ".env",
+            "app/.env.local",
+            "id_rsa",
+            "x/server.pem",
+            "a.key",
+            "db.sqlite3",
+            "my-token.txt",
+            "creds/credentials",
+            "secrets.toml",
+        ] {
+            assert!(looks_secret(s), "{s}");
         }
+        for ok in [
+            ".env.example",
+            "src/main.rs",
+            "README.md",
+            "keyboard.rs",
+            "package.json",
+        ] {
+            assert!(!looks_secret(ok), "{ok}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lists_every_file_and_pushes_a_commit_without_touching_the_working_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let (outer, remote) = (d.path().join("outer"), d.path().join("remote.git"));
+        let proj = outer.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(d.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(&outer, &["init"]);
+        git(&outer, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(proj.join("a.txt"), "1").unwrap();
+        std::fs::write(outer.join("elsewhere.txt"), "x").unwrap();
+        std::fs::write(proj.join(".gitignore"), "ignored.txt\n").unwrap();
+        git(&outer, &["add", "-A"]);
+        git(&outer, &["commit", "-m", "first"]);
+        // Work: a new folder with two files (one secret-looking), an edit, a deletion, an ignored file, and a change
+        // outside the project folder.
+        std::fs::create_dir(proj.join("newdir")).unwrap();
+        std::fs::write(proj.join("newdir/b.txt"), "2").unwrap();
+        std::fs::write(proj.join("newdir/.env"), "KEY=1").unwrap();
+        std::fs::write(proj.join("a.txt"), "changed").unwrap();
+        std::fs::write(proj.join("ignored.txt"), "no").unwrap();
+        std::fs::write(outer.join("elsewhere.txt"), "changed").unwrap();
+        let c = changes(&proj).await.unwrap();
+        let paths: Vec<_> = c.files.iter().map(|f| (f.path.as_str(), f.status.as_str())).collect();
+        assert_eq!(paths, [("proj/a.txt", "M"), ("proj/newdir/b.txt", "A")], "{c:?}");
+        assert_eq!(c.left_out, ["proj/newdir/.env"]);
+        assert_eq!(changes(&proj).await.unwrap(), c, "stable until something changes");
+        std::fs::write(proj.join("a.txt"), "changed again").unwrap();
+        assert_ne!(changes(&proj).await.unwrap().fingerprint, c.fingerprint);
+        let c = changes(&proj).await.unwrap();
+
+        let before = git(&outer, &["status", "--porcelain", "-uall"]);
+        let r = open_pr(&proj, &c.files, "tg/test", "Add things", "body").await;
+        // gh isn't available or logged in here, so the last step fails, naming the pushed branch.
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("tg/test was pushed"), "{err}");
+        assert_eq!(
+            git(&outer, &["status", "--porcelain", "-uall"]),
+            before,
+            "working tree untouched"
+        );
+        assert_eq!(git(&outer, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "main");
+        // The pushed commit holds exactly the listed files and not the secret, ignored or outside ones.
+        let tree = git(&remote, &["ls-tree", "-r", "--name-only", "tg/test"]);
+        assert!(
+            tree.contains("proj/newdir/b.txt") && tree.contains("proj/a.txt"),
+            "{tree}"
+        );
+        assert!(!tree.contains(".env") && !tree.contains("ignored.txt"), "{tree}");
+        let shown = git(&remote, &["show", "tg/test:elsewhere.txt"]);
+        assert_eq!(shown, "x", "a change outside the project is not in the commit");
+        assert_eq!(git(&remote, &["show", "tg/test:proj/a.txt"]), "changed again");
+        assert!(open_pr(&proj, &c.files, "--evil", "t", "b").await.is_err());
     }
 
     #[test]

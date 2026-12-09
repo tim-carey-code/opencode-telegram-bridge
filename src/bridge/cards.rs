@@ -39,7 +39,14 @@ pub(super) enum Card {
     /// "Switch to build?" for one session.
     ModeConfirm { session: String },
     /// "Push and open a PR?" after a build turn.
-    OpenPr { session: String, title: String },
+    OpenPr {
+        session: String,
+        title: String,
+        /// The files and contents the card showed, as `github::Changes::fingerprint`.
+        fingerprint: String,
+        /// The listed files, committed exactly as shown.
+        files: Vec<crate::github::Entry>,
+    },
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -501,10 +508,27 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
-            (Card::OpenPr { session, title }, 'p') => {
-                // Edit first, so a double tap can't run it twice: the card's buttons are gone after this.
-                self.edit(who, chat, message, "Working on it…", &[], None).await;
-                let text = self.open_pr_tap(who, chat, &session, &title, n == 0).await?;
+            (
+                Card::OpenPr {
+                    session,
+                    title,
+                    fingerprint,
+                    files,
+                },
+                'p',
+            ) => {
+                let key = format!("prtap:{chat}:{message}");
+                // One tap per card, recorded before anything runs, so a double tap (or a replayed one) is harmless.
+                if self.store.get(&key)?.is_some() {
+                    return Ok(());
+                }
+                self.store.set(&key, "1")?;
+                if n == 0 {
+                    self.edit(who, chat, message, "Working on it…", &[], None).await;
+                }
+                let text = self
+                    .open_pr_tap(who, chat, &session, &title, &fingerprint, &files, n == 0)
+                    .await?;
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
