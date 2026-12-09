@@ -536,24 +536,36 @@ pub async fn open_pr_of_current_branch(dir: &Path) -> Result<Option<String>> {
 /// The repository's pull request template (up to 4000 bytes), if it has one.
 pub async fn pr_template(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;
-    let bytes = std::fs::read(top.join(".github/pull_request_template.md")).ok()?;
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).into_owned();
+    // From the last commit, not the working tree: a symlink there could point at a file outside the repository, and
+    // the model's draft ends up in a public pull request.
+    let text = run(
+        "git",
+        &top,
+        &["show", "HEAD:.github/pull_request_template.md"],
+        &[],
+        false,
+    )
+    .await
+    .ok()?;
+    let text: String = text.chars().take(4000).collect();
     (!text.trim().is_empty()).then_some(text)
 }
 
 /// Splits `files` into those from this turn and new files that were already lying there before it started
-/// (modified before `since_ms`): leftovers of earlier work, never swept into a pull request. Edited and deleted
+/// (changed before `since_ms`): leftovers of earlier work, never swept into a pull request. Edited and deleted
 /// files always count as this turn's.
 pub async fn split_older(dir: &Path, files: &[Entry], since_ms: i64) -> Result<(Vec<Entry>, Vec<Entry>)> {
     let top = top_of(dir).await?;
     let (mut fresh, mut older) = (Vec::new(), Vec::new());
     for f in files {
         let old = f.status == "A"
-            && std::fs::metadata(top.join(&f.path))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .is_some_and(|d| (d.as_millis() as i64) < since_ms);
+            && std::fs::symlink_metadata(top.join(&f.path)).ok().is_some_and(|m| {
+                // The change time too: renaming a file leaves its modification time alone but moves its change time.
+                use std::os::unix::fs::MetadataExt;
+                let changed = m.ctime() * 1000 + m.ctime_nsec() / 1_000_000;
+                let modified = m.mtime() * 1000 + m.mtime_nsec() / 1_000_000;
+                changed.max(modified) < since_ms
+            });
         if old {
             older.push(f.clone())
         } else {
@@ -735,6 +747,47 @@ mod tests {
             "an edit always counts"
         );
         assert_eq!(older.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_file_renamed_during_the_session_is_not_a_leftover() {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init"]);
+        std::fs::write(d.path().join("a.txt"), "1").unwrap();
+        git(d.path(), &["add", "-A"]);
+        git(d.path(), &["commit", "-m", "first"]);
+        std::fs::write(d.path().join("old.txt"), "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::rename(d.path().join("old.txt"), d.path().join("new.txt")).unwrap();
+        let files = changes(d.path()).await.unwrap().files;
+        let (fresh, older) = split_older(d.path(), &files, since).await.unwrap();
+        assert_eq!((fresh.len(), older.len()), (1, 0), "{fresh:?}");
+    }
+
+    #[tokio::test]
+    async fn the_pr_template_comes_from_the_commit_not_the_working_tree() {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init"]);
+        std::fs::write(d.path().join("a.txt"), "1").unwrap();
+        git(d.path(), &["add", "-A"]);
+        git(d.path(), &["commit", "-m", "first"]);
+        assert!(pr_template(d.path()).await.is_none());
+        // A template that exists only in the working tree, here a link to a file elsewhere, is never read.
+        let outside = d.path().join("outside.txt");
+        std::fs::write(&outside, "private").unwrap();
+        std::fs::create_dir(d.path().join(".github")).unwrap();
+        std::os::unix::fs::symlink(&outside, d.path().join(".github/pull_request_template.md")).unwrap();
+        assert!(pr_template(d.path()).await.is_none());
+        git(d.path(), &["add", "-f", ".github"]);
+        git(d.path(), &["commit", "-m", "template"]);
+        std::fs::remove_file(d.path().join(".github/pull_request_template.md")).unwrap();
+        std::fs::write(d.path().join(".github/pull_request_template.md"), "## What changed\n").unwrap();
+        assert_eq!(pr_template(d.path()).await.unwrap().trim(), outside.to_string_lossy());
     }
 
     #[test]

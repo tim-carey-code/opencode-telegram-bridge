@@ -50,6 +50,25 @@ fn issue_in_text(text: &str) -> Option<i64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
+/// Whether a line uses a closing keyword (close, fix or resolve in any form) next to an issue reference
+/// (`#12`, `owner/repo#12` or an issue or pull request URL). GitHub would act on such a line when merged, so any line
+/// that could is dropped, in whatever wording, list item or checkbox it comes.
+fn closes_an_issue(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let reference = lower.contains("/issues/")
+        || lower.contains("/pull/")
+        || lower
+            .match_indices('#')
+            .any(|(i, _)| lower[i + 1..].chars().next().is_some_and(|c| c.is_ascii_digit()));
+    reference
+        && lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
+            [
+                "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+            ]
+            .contains(&w)
+        })
+}
+
 /// Split the model's reply into a title and a body. `None` when there is no usable title or no body.
 fn parse_draft(text: &str) -> Option<(String, String)> {
     let mut lines = text.trim().lines().skip_while(|l| l.trim().is_empty());
@@ -60,17 +79,12 @@ fn parse_draft(text: &str) -> Option<(String, String)> {
         .trim()
         .trim_matches(['"', '`', '*'])
         .trim();
-    if title.is_empty() || title.chars().count() > TITLE_MAX {
+    if title.is_empty() || title.chars().count() > TITLE_MAX || closes_an_issue(title) {
         return None;
     }
     let body: Vec<&str> = lines
         // The model may not link or close issues on its own: only the bridge adds "Closes #N", from a known issue.
-        .filter(|l| {
-            let t = l.trim_start().trim_start_matches(['-', '*', ' ']).to_lowercase();
-            !["closes", "fixes", "resolves", "close ", "fix ", "resolve "]
-                .iter()
-                .any(|k| t.starts_with(k) && t.contains('#'))
-        })
+        .filter(|l| !closes_an_issue(l))
         .collect();
     let body = body.join("\n").trim().to_string();
     if body.is_empty() {
@@ -280,7 +294,7 @@ impl Bridge {
     fn issue_for(&self, session: &str, prompt_text: &str) -> Option<i64> {
         let stored = self
             .store
-            .get(&super::issue::issue_key(session))
+            .get(&super::issue::issue_number_key(session))
             .ok()
             .flatten()
             .and_then(|v| v.parse::<i64>().ok())
@@ -453,10 +467,17 @@ mod tests {
 
     #[test]
     fn the_model_cannot_close_issues_on_its_own() {
-        let (_, b) =
-            parse_draft("TITLE: T\n## What changed\n- real\nCloses #999\n- Fixes #5\n- fixed the fix button").unwrap();
-        assert!(!b.contains("999") && !b.contains("#5"), "{b}");
+        let (_, b) = parse_draft(
+            "TITLE: T\n## What changed\n- real\nCloses #999\n- Fixes #5\n- fixed the fix button\nFixed #5\nThis closes #5\n- [x] Closes #5\nFixes https://github.com/o/r/issues/5\nresolves o/r#7",
+        )
+        .unwrap();
+        assert!(
+            !b.contains("999") && !b.contains("#5") && !b.contains("issues/5") && !b.contains("#7"),
+            "{b}"
+        );
         assert!(b.contains("real") && b.contains("fixed the fix button"));
+        // The title is also the commit message, so it gets the same treatment.
+        assert!(parse_draft("TITLE: Fixes #5 for good\n- x").is_none());
     }
 
     #[test]
