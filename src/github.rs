@@ -21,8 +21,14 @@ pub struct Issue {
     pub url: String,
 }
 
-/// Run `gh` with `args` in `dir`; the output on success. Error text is short and never includes output.
+/// Run `bin` with `args` in `dir`; the output on success. Error text is short and never includes output.
 async fn gh(bin: &str, dir: &Path, args: &[&str]) -> Result<String> {
+    run(bin, dir, args, false).await
+}
+
+/// Like [`gh`], but a non-zero exit with output still returns that output (`gh pr checks` exits 1 or 8 while
+/// checks fail or are pending).
+async fn run(bin: &str, dir: &Path, args: &[&str], keep_output: bool) -> Result<String> {
     let run = Command::new(bin)
         .args(args)
         .current_dir(dir)
@@ -34,7 +40,7 @@ async fn gh(bin: &str, dir: &Path, args: &[&str]) -> Result<String> {
         Ok(Err(_)) => bail!("cannot run the gh CLI (is it installed and logged in?)"),
         Ok(Ok(o)) => o,
     };
-    if !out.status.success() {
+    if !out.status.success() && !(keep_output && !out.stdout.is_empty()) {
         let err = String::from_utf8_lossy(&out.stderr);
         // Say the usual causes plainly; everything else stays out of the chat.
         if err.contains("Could not resolve to an Issue") || err.contains("not found") {
@@ -76,6 +82,86 @@ pub fn issue_prompt(issue: &Issue) -> String {
     )
 }
 
+/// Tracked and untracked changes in the working tree, as `git status --porcelain` lines (`XY path`).
+pub async fn changed_files(dir: &Path) -> Result<Vec<String>> {
+    let out = run("git", dir, &["status", "--porcelain"], false).await?;
+    Ok(out
+        .lines()
+        .map(str::to_string)
+        .filter(|l| !l.trim().is_empty())
+        .collect())
+}
+
+/// Commit everything in the working tree to a new branch, push it and open a pull request against the branch
+/// that was checked out. Returns the pull request's URL. The original branch is checked out again afterwards.
+/// `title` and `body` are passed as arguments, never through a shell.
+pub async fn open_pr(dir: &Path, branch: &str, title: &str, body: &str) -> Result<String> {
+    let base = run("git", dir, &["rev-parse", "--abbrev-ref", "HEAD"], false)
+        .await?
+        .trim()
+        .to_string();
+    if base.is_empty() || base == "HEAD" {
+        bail!("the project is not on a branch (detached HEAD)");
+    }
+    if branch.starts_with('-') || branch.contains(char::is_whitespace) {
+        bail!("bad branch name");
+    }
+    run("git", dir, &["switch", "-c", branch], false).await?;
+    let result = async {
+        run("git", dir, &["add", "-A"], false).await?;
+        run("git", dir, &["commit", "-m", title], false).await?;
+        run("git", dir, &["push", "-u", "origin", branch], false).await?;
+        let url = gh(
+            "gh",
+            dir,
+            &[
+                "pr", "create", "--base", &base, "--head", branch, "--title", title, "--body", body,
+            ],
+        )
+        .await?;
+        Ok(url.trim().to_string())
+    }
+    .await;
+    // Leave the project on the branch it was on, whatever happened.
+    let _ = run("git", dir, &["switch", &base], false).await;
+    result
+}
+
+/// One check of a pull request.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    /// `pass`, `fail`, `pending`, `skipping` or `cancel`.
+    pub bucket: String,
+}
+
+/// The checks of the pull request at `url`.
+pub async fn checks(dir: &Path, url: &str) -> Result<Vec<Check>> {
+    let text = run("gh", dir, &["pr", "checks", url, "--json", "name,bucket"], true).await?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// A one-line summary, and whether anything is still pending.
+pub fn summarize(checks: &[Check]) -> (String, bool) {
+    let pending = checks.iter().any(|c| c.bucket == "pending");
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.bucket == "fail" || c.bucket == "cancel")
+        .map(|c| c.name.as_str())
+        .collect();
+    let passed = checks.iter().filter(|c| c.bucket == "pass").count();
+    let text = if !failed.is_empty() {
+        format!("❌ CI failed: {} ({passed} passed)", failed.join(", "))
+    } else if pending {
+        "⏳ CI is still running".to_string()
+    } else if checks.is_empty() {
+        "No CI checks reported".to_string()
+    } else {
+        format!("✅ CI passed ({passed} checks)")
+    };
+    (text, pending)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +196,72 @@ mod tests {
         let e = issue_with(bin.to_str().unwrap(), d.path(), 10).await.unwrap_err();
         assert!(e.to_string().contains("no such issue"), "{e}");
         assert!(issue_with("/nonexistent/gh", d.path(), 9).await.is_err());
+    }
+
+    #[test]
+    fn summarizes_checks() {
+        let c = |n: &str, b: &str| Check {
+            name: n.into(),
+            bucket: b.into(),
+        };
+        assert_eq!(
+            summarize(&[c("a", "pass"), c("b", "pending")]),
+            ("⏳ CI is still running".into(), true)
+        );
+        assert_eq!(
+            summarize(&[c("a", "pass"), c("b", "fail")]).0,
+            "❌ CI failed: b (1 passed)"
+        );
+        assert_eq!(summarize(&[c("a", "pass")]), ("✅ CI passed (1 checks)".into(), false));
+        assert!(!summarize(&[]).1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opens_a_pr_from_the_working_tree_and_returns_to_the_branch() {
+        // A real repository with a local "remote", and a fake gh on PATH is avoided by testing only the git
+        // half: gh is not installed in CI, so the final step fails, but the branch must still be restored.
+        let d = tempfile::tempdir().unwrap();
+        let (work, remote) = (d.path().join("work"), d.path().join("remote.git"));
+        std::fs::create_dir(&work).unwrap();
+        let git = |dir: &std::path::Path, a: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(a)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{a:?}");
+        };
+        git(d.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(&work, &["init"]);
+        git(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(work.join("a.txt"), "1").unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-m", "first"]);
+        std::fs::write(work.join("b.txt"), "2").unwrap();
+        assert_eq!(changed_files(&work).await.unwrap().len(), 1);
+        // No git identity is configured in the test environment for the bridge's own commit, so give one.
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["config", "user.email", "t@t"]);
+        let r = open_pr(&work, "tg/test", "Add b", "body").await;
+        // Whether or not gh is available here, the project is back on its own branch with b.txt committed away.
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "main", "{r:?}");
+        assert!(!work.join("b.txt").exists(), "the change lives on the pushed branch");
+        assert!(open_pr(&work, "--evil", "t", "b").await.is_err());
     }
 
     #[test]

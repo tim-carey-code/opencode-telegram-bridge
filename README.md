@@ -36,6 +36,7 @@ dedicated, persistent session pinned to a configured project directory.
 | `/schedules`, `/unschedule <n>` | List the schedules, or remove one (its session and history are kept). |
 | `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. **🔄 Refresh** updates it in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
 | `/issue <number>` | Owner only. Starts a new read-only session seeded with that GitHub issue (title and body) of the current project, read through the `gh` CLI that is already logged in on your PC; no GitHub token is stored by the bot. The issue text is passed as untrusted data. Needs `gh` installed and logged in. |
+| Open a pull request (button) | Owner only. After a build turn that left uncommitted changes, the bot lists the changed files and offers **Push and open a PR**. Only your tap does anything: everything listed is committed to a new `telegram/<time>` branch, pushed, and opened as a pull request with the logged-in `gh`; the project folder goes back to its own branch. The bot then reports the CI result in the chat (it watches for up to 30 minutes, and forgets if the bot restarts). Uncommitted files that you do not want committed should be in `.gitignore`. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 

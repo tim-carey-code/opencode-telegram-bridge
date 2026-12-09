@@ -75,6 +75,7 @@ mod dash;
 mod deliver;
 mod issue;
 mod mode;
+mod pr;
 mod progress;
 mod schedule;
 mod silence;
@@ -1326,7 +1327,11 @@ impl Bridge {
         // Save before sending, so a restart resumes delivery instead of running or sending it again.
         self.save_answer(&p, &saved)?;
         info!(prompt = p.id, outcome = %result.outcome, "turn finished");
-        self.deliver(&p, &saved).await
+        let delivered = self.deliver(&p, &saved).await;
+        if build && result.outcome == "succeeded" && delivered.is_ok() {
+            self.offer_pr(&who, p.chat_id, &session, &p.text).await;
+        }
+        delivered
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
