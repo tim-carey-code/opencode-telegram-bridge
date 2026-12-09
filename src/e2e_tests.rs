@@ -2168,6 +2168,11 @@ async fn undo_scene(
             .mount(&oc)
             .await;
     }
+    Mock::given(method("GET"))
+        .and(path("/api/experimental/job"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": []})))
+        .mount(&oc)
+        .await;
     Mock::given(method("POST"))
         .and(path_regex(r"^/api/session/[^/]+/revert/(stage|commit)$"))
         .respond_with(ResponseTemplate::new(204))
@@ -2286,6 +2291,27 @@ async fn undo_refuses_while_another_session_is_still_running_in_opencode() {
         .unwrap();
     let text = sent_texts(&tg).await.last().unwrap().clone();
     assert!(text.contains("Another prompt or session is running"), "{text}");
+    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
+}
+
+#[tokio::test]
+async fn undo_refuses_while_a_background_job_is_running() {
+    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un8").await;
+    Mock::given(method("GET"))
+        .and(path("/api/experimental/job"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"cursor": {}, "data": [{"id": "job_1", "status": "running"}]})),
+        )
+        .with_priority(1)
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("background job"), "{text}");
     assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
 }
 

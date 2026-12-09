@@ -226,6 +226,10 @@ impl Bridge {
         if others_pending || others_running {
             return Err("Another prompt or session is running, and its changes could be mixed in. Try again when everything is idle.".into());
         }
+        // A long shell command that OpenCode moved to the background is not an active session.
+        if self.oc.running_jobs().await.map_err(|e| internal(&e))? > 0 {
+            return Err("A background job is still running in OpenCode (for example a long build), and its changes could be mixed in. Not undoing.".into());
+        }
         let sessions = self.oc.all_sessions(&record.dir).await.map_err(|e| internal(&e))?;
         if sessions
             .iter()

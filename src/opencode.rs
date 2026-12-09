@@ -638,6 +638,21 @@ impl Client {
         Ok(self.json::<R>(req, Self::SHORT).await?.data.keys().cloned().collect())
     }
 
+    /// `GET /api/experimental/job?status=running`: how many background jobs (long shell commands moved to the
+    /// background, subagents, ...) are running anywhere. Such a job is not in `active_sessions`.
+    pub async fn running_jobs(&self) -> Result<usize, Error> {
+        let req = self
+            .request(reqwest::Method::GET, "/api/experimental/job")
+            .query(&[("status", "running")]);
+        let v = self.json::<Value>(req, Self::SHORT).await?;
+        Ok(match v.get("data") {
+            Some(Value::Array(a)) => a.len(),
+            Some(Value::Object(o)) => o.len(),
+            // An answer of an unknown shape can't be read as "nothing running".
+            _ => 1,
+        })
+    }
+
     /// `POST /api/experimental/session/{id}/wait`: returns once the agent is idle,
     /// or with a timeout error after `timeout`.
     pub async fn wait_idle(&self, session: &str, timeout: Duration) -> Result<(), Error> {
