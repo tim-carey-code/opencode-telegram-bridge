@@ -2,11 +2,14 @@
 
 mod bridge;
 mod config;
+mod dashboard;
 mod markdown;
 mod opencode;
 mod schedule;
+mod snapshot;
 mod store;
 mod telegram;
+mod watch;
 
 #[cfg(test)]
 mod e2e_tests;
@@ -17,10 +20,11 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use tracing::{error, info};
 
-const USAGE: &str = "usage: opencode-telegram <run|check> [--config PATH]
+const USAGE: &str = "usage: opencode-telegram <run|check|watch> [--config PATH]
 
   run     start the bridge in the foreground
   check   verify the config, the bot token and the OpenCode connection, then exit
+  watch   live read-only terminal dashboard (add --once to print one snapshot and exit)
 
 The config defaults to $XDG_CONFIG_HOME/opencode-telegram/config.toml.
 Credentials come from systemd credentials (telegram-bot-token, opencode-password),
@@ -30,14 +34,17 @@ or token_file / password_file in the config.";
 struct Args {
     command: String,
     config: Option<PathBuf>,
+    once: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut command = None;
     let mut config = None;
+    let mut once = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "--config" => config = Some(PathBuf::from(args.next().context("--config needs a path")?)),
+            "--once" => once = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -54,6 +61,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     Ok(Args {
         command: command.unwrap_or_default(),
         config,
+        once,
     })
 }
 
@@ -75,10 +83,31 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Process environment, plus a placeholder bot token so `watch` runs without one (it never reads the token).
+struct WatchEnv;
+
+impl config::CredentialSource for WatchEnv {
+    fn env(&self, key: &str) -> Option<String> {
+        config::ProcessEnv
+            .env(key)
+            .or_else(|| (key == config::BOT_TOKEN_ENV).then(|| "unused-by-watch".to_string()))
+    }
+}
+
 async fn real_main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
-    if args.command != "run" && args.command != "check" {
+    if !["run", "check", "watch"].contains(&args.command.as_str()) {
         bail!("{USAGE}");
+    }
+    if args.once && args.command != "watch" {
+        bail!("--once only applies to watch\n\n{USAGE}");
+    }
+    if args.command == "watch" {
+        // Read-only: it never talks to Telegram, so it must not need the bot token.
+        let env = WatchEnv;
+        let path = args.config.unwrap_or_else(|| config::default_config_path(&env));
+        let cfg = config::Config::load(&path, &env)?;
+        return watch::run(&cfg, args.once).await;
     }
     let env = config::ProcessEnv;
     let path = args.config.unwrap_or_else(|| config::default_config_path(&env));
