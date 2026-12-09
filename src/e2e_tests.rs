@@ -380,9 +380,22 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
         .handle_update(update(21, USER, USER, "private", "/status"))
         .await
         .unwrap();
-    assert_eq!(
-        sent_texts(&tg).await[7],
-        "No turn is running. No prompts waiting.\nMode: 📝 plan (read-only)."
+    let status = sent_texts(&tg).await[7].clone();
+    assert!(
+        status.starts_with("No turn is running. No prompts waiting.\nMode: 📝 plan (read-only).\n\n"),
+        "{status}"
+    );
+    for part in [
+        "👤 You: owner",
+        "📁 Project: p (/srv/p)",
+        "💬 Session: (untitled) [ses_test]",
+        "OpenCode connected",
+    ] {
+        assert!(status.contains(part), "{part}: {status}");
+    }
+    assert!(
+        status.contains(&format!("Bridge v{}", env!("CARGO_PKG_VERSION"))),
+        "{status}"
     );
 
     bridge
@@ -1312,6 +1325,20 @@ async fn admin_setup(db: &std::path::Path, build: &str) -> (Arc<Bridge>, MockSer
         .await;
     bridge.startup_checks().await.unwrap();
     (bridge, tg, oc, fake)
+}
+
+#[tokio::test]
+async fn an_admins_status_shows_only_their_own_project_and_no_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("st.sqlite3"), "build = \"edits\"").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/status"))
+        .await
+        .unwrap();
+    let status = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(status.contains("👤 You: buddy (admin, build: edits)"), "{status}");
+    assert!(status.contains("📁 Project: other\n"), "{status}");
+    assert!(!status.contains("/srv"), "no folder paths for an admin: {status}");
 }
 
 #[tokio::test]
