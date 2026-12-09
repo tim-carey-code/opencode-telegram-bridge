@@ -34,7 +34,15 @@ struct FileRef {
     name: Option<String>,
     /// As Telegram reports it, to refuse an oversized file before downloading it.
     size: Option<u64>,
+    /// Set for an album part that can't be used (a video, or a caption with another command). It is kept, so
+    /// the whole album is refused rather than built without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
 }
+
+/// How long album parts that no part mentioned the bot are kept, in case a part that does arrives late.
+const UNMEANT_WAIT: Duration = Duration::from_secs(60);
+const COMMAND_WITH_FILES: &str = "Files go with a plain caption or /ask; other commands don't take files";
 
 /// Whether a message carries media, supported or not, so it goes through [`Bridge::take_media`].
 pub(super) fn is_media(msg: &telegram::Message) -> bool {
@@ -83,30 +91,40 @@ impl Bridge {
         };
         let chat = msg.chat.id;
         let mid = Some(msg.message_id);
-        if msg.unsupported.kind().is_some() || !msg.has_attachment() {
-            if text.is_some() {
-                self.reply_only(chat, mid, &refusal(msg)).await;
-            }
-            return Ok(());
-        }
+        let album = msg.media_group_id.is_some();
+        // A part that can't be used: answered at once on its own, kept as a refusal inside an album.
+        let mut refused = match msg.unsupported.kind() {
+            Some(kind) => Some(format!("I can't take {kind}")),
+            None if !msg.has_attachment() => Some(format!("I accept text, and {ACCEPTED}")),
+            None => None,
+        };
         let text = match text.as_deref().map(parse_command) {
             None => None,
             Some(Command::Prompt(t) | Command::Ask(t)) => Some(t.to_string()),
             Some(_) => {
-                self.reply_only(
-                    chat,
-                    mid,
-                    "Files go with a plain caption or /ask; other commands don't take files. Nothing was queued.",
-                )
-                .await;
-                return Ok(());
+                refused.get_or_insert_with(|| COMMAND_WITH_FILES.to_string());
+                Some(String::new())
             }
         };
-        let file = if let Some(doc) = &msg.document {
+        if !album && let Some(why) = &refused {
+            if text.is_some() {
+                self.reply_only(chat, mid, &format!("{why}. Nothing was queued.")).await;
+            }
+            return Ok(());
+        }
+        let file = if let Some(why) = refused {
+            FileRef {
+                file_id: String::new(),
+                name: None,
+                size: None,
+                refused: Some(why),
+            }
+        } else if let Some(doc) = &msg.document {
             FileRef {
                 file_id: doc.file_id.clone(),
                 name: doc.file_name.clone(),
                 size: doc.file_size,
+                refused: None,
             }
         } else {
             let Some(p) = msg.photo.as_deref().and_then(pick_photo) else {
@@ -116,6 +134,7 @@ impl Bridge {
                 file_id: p.file_id.clone(),
                 name: None,
                 size: p.file_size,
+                refused: None,
             }
         };
         let (group_key, wait) = match &msg.media_group_id {
@@ -167,13 +186,26 @@ impl Bridge {
 
     async fn build_media(&self, parts: Vec<MediaPart>) -> Result<()> {
         let key = parts[0].group_key.clone();
-        let Some(first) = parts.iter().find(|p| p.text.is_some()) else {
-            debug!("ignored an album not meant for the bot");
-            return self.store.finish_media(&key);
+        // Only these parts are marked done, so a part that arrives while the group is built gets its own turn.
+        let ids: Vec<i64> = parts.iter().map(|p| p.update_id).collect();
+        // A late part of an album already built for the bot belongs to the bot too.
+        let meant_before = parts.iter().all(|p| p.text.is_none()) && self.store.media_group_was_meant(&key)?;
+        let first = match parts.iter().find(|p| p.text.is_some()) {
+            Some(f) => f,
+            None if meant_before => &parts[0],
+            None => {
+                // Not meant for the bot (yet): a part with the mention may still come.
+                let newest = parts.iter().map(|p| p.ready_at).max().unwrap_or(0);
+                if store::now_ms() - newest >= UNMEANT_WAIT.as_millis() as i64 {
+                    debug!("ignored an album not meant for the bot");
+                    self.store.finish_media(&ids)?;
+                }
+                return Ok(());
+            }
         };
         let (chat, mid) = (first.chat_id, Some(first.tg_message_id));
         let Some(who) = self.who(first.user_id) else {
-            return self.store.finish_media(&key);
+            return self.store.finish_media(&ids);
         };
         let caption = parts
             .iter()
@@ -181,13 +213,16 @@ impl Bridge {
             .filter(|t| !t.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let reply_to = parts.iter().filter(|p| p.text.is_some()).find_map(|p| p.reply_to);
+        let reply_to = parts
+            .iter()
+            .filter(|p| p.text.is_some() || meant_before)
+            .find_map(|p| p.reply_to);
 
         let files = match self.fetch_files(&parts).await {
             Ok(f) => f,
             Err(why) => {
                 info!(user = who.id, "refused files: {why}");
-                self.store.finish_media(&key)?;
+                self.store.finish_media(&ids)?;
                 self.reply_only(chat, mid, &format!("Nothing was queued. {why}")).await;
                 return Ok(());
             }
@@ -209,7 +244,7 @@ impl Bridge {
                 &session,
                 who.id,
                 &files,
-                Some(&key),
+                &ids,
             )?;
             let what = match files.len() {
                 1 => " with 1 file".to_string(),
@@ -224,7 +259,7 @@ impl Bridge {
             Err(e) if e.chain().any(|c| c.is::<rusqlite::Error>()) => return Err(e),
             Err(e) => {
                 warn!(user = who.id, "queuing files failed: {e:#}");
-                self.store.finish_media(&key)?;
+                self.store.finish_media(&ids)?;
                 self.reply_only(chat, mid, &short_error(&e)).await;
             }
         }
@@ -232,26 +267,60 @@ impl Bridge {
     }
 
     /// Download and check every file of a group. On any refusal, the reasons for all refused files.
+    /// Nothing is downloaded when a part is refused up front, and downloads stop at the first refusal.
     async fn fetch_files(&self, parts: &[MediaPart]) -> Result<Vec<Attachment>, String> {
+        let limits = format!(
+            "I accept {ACCEPTED}: up to {MAX_FILES} per message, {} per image or PDF, {} per text file, {} together.",
+            attachments::human(MAX_FILE_BYTES),
+            attachments::human(attachments::MAX_TEXT_BYTES),
+            attachments::human(MAX_TOTAL_BYTES),
+        );
         if parts.len() > MAX_FILES {
-            return Err(format!("At most {MAX_FILES} files go with one prompt."));
+            return Err(format!("At most {MAX_FILES} files go with one prompt.\n\n{limits}"));
         }
-        let mut files = Vec::new();
+        let mut refs = Vec::new();
         let mut refused = Vec::new();
-        let mut total = 0u64;
         for (i, part) in parts.iter().enumerate() {
             let Ok(file) = serde_json::from_str::<FileRef>(&part.file) else {
-                refused.push(format!("File {}: unreadable reference.", i + 1));
+                refused.push(format!("Part {}: unreadable reference.", i + 1));
                 continue;
             };
             let label = file.name.clone().map_or_else(
-                || format!("File {}", i + 1),
+                || format!("Part {}", i + 1),
                 |n| attachments::display_name(Some(&n), "", i),
             );
-            match self.download(&file).await {
-                Err(why) => refused.push(format!("{label}: {why}.")),
+            if let Some(why) = &file.refused {
+                refused.push(format!("{label}: {why}."));
+            } else if file.size.is_some_and(|n| n > MAX_FILE_BYTES) {
+                refused.push(format!(
+                    "{label}: it is larger than {}.",
+                    attachments::human(MAX_FILE_BYTES)
+                ));
+            }
+            refs.push((label, file));
+        }
+        if !refused.is_empty() {
+            return Err(format!("{}\n\n{limits}", refused.join("\n")));
+        }
+        if refs.iter().filter_map(|(_, f)| f.size).sum::<u64>() > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "Together the files are larger than {}.\n\n{limits}",
+                attachments::human(MAX_TOTAL_BYTES)
+            ));
+        }
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for (i, (label, file)) in refs.iter().enumerate() {
+            // Never fetch more than what is left of the message's budget.
+            let budget = MAX_FILE_BYTES.min(MAX_TOTAL_BYTES - total);
+            let why = match self.download(file, budget).await {
+                Err(why) if budget < MAX_FILE_BYTES && why.starts_with("it is larger") => format!(
+                    "together with the files before it, it is larger than {}",
+                    attachments::human(MAX_TOTAL_BYTES)
+                ),
+                Err(why) => why,
                 Ok(data) => match attachments::classify(&data) {
-                    Err(why) => refused.push(format!("{label}: {why}.")),
+                    Err(why) => why,
                     Ok(mime) => {
                         total += data.len() as u64;
                         files.push(Attachment {
@@ -259,37 +328,21 @@ impl Bridge {
                             mime,
                             data,
                         });
+                        continue;
                     }
                 },
-            }
+            };
+            return Err(format!("{label}: {why}.\n\n{limits}"));
         }
-        if refused.is_empty() && total > MAX_TOTAL_BYTES {
-            refused.push(format!(
-                "Together the files are larger than {}.",
-                attachments::human(MAX_TOTAL_BYTES)
-            ));
-        }
-        if refused.is_empty() {
-            Ok(files)
-        } else {
-            Err(format!(
-                "{}\n\nI accept {ACCEPTED}: up to {MAX_FILES} per message, {} per image or PDF, {} per text file.",
-                refused.join("\n"),
-                attachments::human(MAX_FILE_BYTES),
-                attachments::human(attachments::MAX_TEXT_BYTES),
-            ))
-        }
+        Ok(files)
     }
 
     /// One file from Telegram, retrying a broken connection a few times.
-    async fn download(&self, file: &FileRef) -> Result<Vec<u8>, String> {
-        if file.size.is_some_and(|n| n > MAX_FILE_BYTES) {
-            return Err(format!("it is larger than {}", attachments::human(MAX_FILE_BYTES)));
-        }
+    async fn download(&self, file: &FileRef, max: u64) -> Result<Vec<u8>, String> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.tg.download(&file.file_id, MAX_FILE_BYTES).await {
+            match self.tg.download(&file.file_id, max).await {
                 Ok(data) => return Ok(data),
                 Err(DownloadError::TooLarge(n)) => return Err(format!("it is larger than {}", attachments::human(n))),
                 Err(DownloadError::Telegram(telegram::Error::Transport(e))) if attempt < 4 => {

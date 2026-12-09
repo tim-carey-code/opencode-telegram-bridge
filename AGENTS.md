@@ -83,8 +83,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
   downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name
-  or Telegram's MIME type; only images, PDFs and UTF-8 text within the size limits pass, and one refused file refuses
-  the whole message with a reason. Files are stored as BLOBs in the SQLite database (never as files on disk, never
+  or Telegram's MIME type; only images (dimensions read from the header and capped), PDFs and UTF-8 text that
+  OpenCode won't sniff as media pass, within the size limits. One refused part (including a video or a command
+  caption in an album) refuses the whole message with a reason; refused album parts are stored as refusals for that.
+  Only the parts a prompt was built from are marked done, so a late album part is never dropped. Files are stored as BLOBs in the SQLite database (never as files on disk, never
   under a sender-chosen name), and the database must stay outside every project folder (checked in
   `Config::load`). They reach OpenCode only inline as `data:` URLs, never as `file:` URIs: OpenCode reads a `file:`
   attachment on the server with no permission check, so a `file:` URI would bypass the plan rules and the admin fence.

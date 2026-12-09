@@ -55,16 +55,18 @@ mention on any one part is enough. A reply to one of the bot's answers continues
 
 | Accepted | Limit |
 | --- | --- |
-| Photos and images: JPEG, PNG, WebP, GIF | 10 MB each |
+| Photos and images: JPEG, PNG, WebP, GIF | 10 MB each, at most 12,000 pixels per side and 50 megapixels |
 | PDFs | 10 MB each |
 | UTF-8 text files (code, Markdown, CSV, JSON, logs, …) | 256 KB each |
 | Per message (an album holds up to 10) | 10 files, 20 MB together |
 
 The type is decided from the file's bytes, never from its name or the type Telegram reports, so a program named
-`notes.txt` is refused. Everything else is refused too: voice messages, audio, video, stickers, GIF animations,
-archives, Office documents and executables. When anything in a message is refused, **nothing** from it is queued,
-and the bot answers with the reason for each file. Captions that start with another command (`/status`, `/spawn`, …)
-are refused as well.
+`notes.txt` is refused, and so is a text file whose first bytes OpenCode would take for audio or video (such as
+`RIFF…WAVE`, `fLaC` or `…ftyp`). Everything else is refused too: voice messages, audio, video, stickers, GIF animations,
+archives, Office documents and executables. When anything in a message or album is refused, **nothing** from it is
+queued, and the bot answers with the reason. That includes a video or voice part in an album, and a caption that
+starts with another command (`/status`, `/stop`, …). An album part that arrives after the rest was already queued is
+queued on its own, never dropped. Downloads stop as soon as a limit is passed.
 
 How files reach the session:
 
@@ -78,8 +80,9 @@ How files reach the session:
   no file permission is involved, and nothing is ever run.
 - OpenCode hands images and PDFs to the model as attachments and text files as text. If the session's model
   can't read images or PDFs, OpenCode tells the model so and it says so in its answer.
-- Files stay in OpenCode's session history (like any prompt) and are sent to the model provider. The bridge deletes
-  its own copy 7 days after the prompt ends; until then `/retry` sends the same files again.
+- Files are sent to the model provider, and **OpenCode keeps its own copy of every file in the session's history,
+  with no expiry**, like any prompt. The bridge deletes only its own copy, 7 days after the prompt ends; until then
+  `/retry` sends the same files again. To remove a file from OpenCode, delete the session there (closing it from `/sessions` only archives it).
 
 ## Sharing the bot
 

@@ -3,7 +3,10 @@
 use super::*;
 
 const GROUP: i64 = -1001234;
-const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0, 0x10, b'J', b'F', b'I', b'F'];
+/// A JPEG header: APP0, then a frame header for 640×480.
+const JPEG: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, b'J', b'F', 0xff, 0xc0, 0x00, 0x11, 0x08, 0x01, 0xe0, 0x02, 0x80,
+];
 const ELF: &[u8] = b"\x7fELF\x02\x01\x01\0\0\0";
 
 /// getFile and the file download, from a table of file IDs to bytes. Counts downloads.
@@ -355,4 +358,165 @@ async fn files_survive_a_restart_before_their_prompt_is_built() {
     bridge2.flush_media(true).await.unwrap();
     assert!(sent_texts(&tg).await.is_empty());
     assert_eq!(sent_texts(&tg2).await, ["Queued with 1 file. Nothing ahead of it."]);
+}
+
+fn album_part(id: i64, chat: i64, kind: &str, group: &str, extra: Value) -> Update {
+    let mut e = json!({"media_group_id": group});
+    for (k, v) in extra.as_object().unwrap() {
+        e[k] = v.clone();
+    }
+    media_update(id, USER, chat, kind, e)
+}
+
+#[tokio::test]
+async fn one_unusable_album_part_refuses_the_whole_album() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake, downloads) =
+        media_setup(dir.path(), vec![("p1", JPEG.to_vec()), ("p2", JPEG.to_vec())]).await;
+    // A photo with the caption and a video without one.
+    bridge
+        .handle_update(album_part(
+            1,
+            USER,
+            "private",
+            "a",
+            json!({"photo": photo("p1"), "caption": "look"}),
+        ))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(album_part(2, USER, "private", "a", json!({"video": {"file_id": "v"}})))
+        .await
+        .unwrap();
+    // A command as the caption of one part.
+    bridge
+        .handle_update(album_part(3, USER, "private", "b", json!({"photo": photo("p1")})))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(album_part(
+            4,
+            USER,
+            "private",
+            "b",
+            json!({"photo": photo("p2"), "caption": "/stop"}),
+        ))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    let texts = sent_texts(&tg).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].starts_with("Nothing was queued. Part 2: I can't take videos."),
+        "{}",
+        texts[0]
+    );
+    assert!(
+        texts[1].starts_with("Nothing was queued. Part 2: Files go with a plain caption or /ask"),
+        "{}",
+        texts[1]
+    );
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    assert_eq!(
+        downloads.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing downloaded"
+    );
+}
+
+#[tokio::test]
+async fn late_album_parts_are_never_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![("p1", JPEG.to_vec()), ("p2", JPEG.to_vec()), ("p3", JPEG.to_vec())];
+    let (bridge, tg, _oc, _fake, _) = media_setup(dir.path(), files).await;
+
+    // Private: a part arriving after its album was built becomes its own prompt.
+    bridge
+        .handle_update(album_part(
+            1,
+            USER,
+            "private",
+            "a",
+            json!({"photo": photo("p1"), "caption": "two"}),
+        ))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(album_part(2, USER, "private", "a", json!({"photo": photo("p2")})))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    bridge
+        .handle_update(album_part(3, USER, "private", "a", json!({"photo": photo("p3")})))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    assert_eq!(
+        sent_texts(&tg).await,
+        [
+            "Queued with 2 files. Nothing ahead of it.",
+            "Queued with 1 file. 1 prompt ahead of it."
+        ]
+    );
+
+    // Group: parts without the mention wait for the one with it, even when it comes after a flush.
+    bridge
+        .handle_update(album_part(10, GROUP, "supergroup", "g", json!({"photo": photo("p1")})))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(album_part(11, GROUP, "supergroup", "g", json!({"photo": photo("p2")})))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    assert_eq!(sent_texts(&tg).await.len(), 2, "waiting for a part meant for the bot");
+    bridge
+        .handle_update(album_part(
+            12,
+            GROUP,
+            "supergroup",
+            "g",
+            json!({"photo": photo("p3"), "caption": "@wrench_dude_bot all three"}),
+        ))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    assert_eq!(sent_texts(&tg).await[2], "Queued with 3 files. 2 prompts ahead of it.");
+    // And a late part without the mention, after that album was built, still belongs to the bot.
+    bridge
+        .handle_update(album_part(13, GROUP, "supergroup", "g", json!({"photo": photo("p1")})))
+        .await
+        .unwrap();
+    bridge.flush_media(true).await.unwrap();
+    assert_eq!(sent_texts(&tg).await[3], "Queued with 1 file. 3 prompts ahead of it.");
+    assert_eq!(bridge.pending_count_for_test(), 4);
+}
+
+#[tokio::test]
+async fn downloads_stop_at_the_message_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = |n: usize| {
+        let mut d = b"%PDF-1.7\n".to_vec();
+        d.resize(n, b' ');
+        d
+    };
+    let nine = 9 * 1024 * 1024;
+    let files = vec![("d1", pdf(nine)), ("d2", pdf(nine)), ("d3", pdf(nine))];
+    let (bridge, tg, _oc, _fake, _) = media_setup(dir.path(), files).await;
+    // Telegram reports no sizes here, so only the download itself can stop at the limit.
+    for (i, id) in ["d1", "d2", "d3"].iter().enumerate() {
+        let doc = json!({"file_id": id, "file_name": format!("{id}.pdf")});
+        bridge
+            .handle_update(album_part(i as i64 + 1, USER, "private", "x", json!({"document": doc})))
+            .await
+            .unwrap();
+    }
+    bridge.flush_media(true).await.unwrap();
+    let texts = sent_texts(&tg).await;
+    assert!(
+        texts[0].starts_with("Nothing was queued. d3.pdf: together with the files before it, it is larger than 20 MB."),
+        "{}",
+        texts[0]
+    );
+    assert_eq!(bridge.pending_count_for_test(), 0);
 }

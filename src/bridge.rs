@@ -751,13 +751,17 @@ impl Bridge {
                 return self.take_media(update.update_id, &msg, Some(t)).await;
             }
             Intake::Accept(t) => t,
+            // A video or voice part of an album refuses the whole album.
+            Intake::NotText if msg.media_group_id.is_some() => {
+                return self.take_media(update.update_id, &msg, Some(String::new())).await;
+            }
             Intake::NotText => {
                 let text = media::refusal(&msg);
                 self.reply(msg.chat.id, Some(msg.message_id), &text).await;
                 return Ok(());
             }
             // An album part without the caption can still belong to an album meant for the bot.
-            Intake::Ignore if msg.media_group_id.is_some() && msg.has_attachment() => {
+            Intake::Ignore if msg.media_group_id.is_some() => {
                 return self.take_media(update.update_id, &msg, None).await;
             }
             Intake::UnknownGroup => {
@@ -1196,7 +1200,10 @@ impl Bridge {
                 return Ok(());
             }
         };
-        if let Err(e) = self.submit(&p, &session, &files).await {
+        let submitted = self.submit(&p, &session, &files).await;
+        // Files can be large; don't hold them for the whole turn (a re-send reads them again).
+        drop(files);
+        if let Err(e) = submitted {
             let text = format!("Could not hand the prompt to OpenCode: {e}");
             self.store.finish(p.id, State::Failed, Some(&e.to_string()))?;
             self.reply(p.chat_id, Some(p.tg_message_id), &text).await;
@@ -1214,7 +1221,7 @@ impl Bridge {
                 }
             })
         };
-        let result = self.wait_for_turn(&p, &session, &files).await;
+        let result = self.wait_for_turn(&p, &session).await;
         typing.abort();
         let mut text = format_reply(&result);
         if !build && who.build_level() != crate::config::BuildLevel::None && mode::asks_for_build(&text) {
@@ -1276,7 +1283,7 @@ impl Bridge {
         }
     }
 
-    async fn wait_for_turn(&self, p: &Prompt, session: &str, files: &[serde_json::Value]) -> TurnResult {
+    async fn wait_for_turn(&self, p: &Prompt, session: &str) -> TurnResult {
         let mut attempt = 0;
         let mut idle_polls = 0u32;
         loop {
@@ -1299,7 +1306,10 @@ impl Bridge {
                     // Idle but no result: the prompt may still sit in the inbox (for example after an
                     // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
-                        self.oc.prompt(session, &p.oc_message_id, &p.text, files).await?;
+                        match self.prompt_files(p) {
+                            Ok(files) => self.oc.prompt(session, &p.oc_message_id, &p.text, &files).await?,
+                            Err(e) => warn!("cannot read the files of prompt {} to re-send it: {e:#}", p.id),
+                        }
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }

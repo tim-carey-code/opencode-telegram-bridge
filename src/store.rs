@@ -242,11 +242,11 @@ impl Store {
         session_id: &str,
         user_id: i64,
     ) -> Result<Enqueued> {
-        self.enqueue_with_files(update_id, chat_id, tg_message_id, text, session_id, user_id, &[], None)
+        self.enqueue_with_files(update_id, chat_id, tg_message_id, text, session_id, user_id, &[], &[])
     }
 
-    /// [`Self::enqueue`] with files, stored in the same transaction as the prompt. `group` names the
-    /// media parts the prompt was built from; they are marked done in that transaction too.
+    /// [`Self::enqueue`] with files, stored in the same transaction as the prompt. `parts` are the update IDs
+    /// of the media parts the prompt was built from; they are marked done in that transaction too.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_with_files(
         &self,
@@ -257,7 +257,7 @@ impl Store {
         session_id: &str,
         user_id: i64,
         files: &[Attachment],
-        group: Option<&str>,
+        parts: &[i64],
     ) -> Result<Enqueued> {
         self.with(|conn| {
             let tx = conn.transaction()?;
@@ -282,8 +282,8 @@ impl Store {
                     )?;
                 }
             }
-            if let Some(g) = group {
-                tx.execute("UPDATE media_parts SET done = 1 WHERE group_key = ?1", [g])?;
+            for id in parts {
+                tx.execute("UPDATE media_parts SET done = 1 WHERE update_id = ?1", [id])?;
             }
             let ahead: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM prompts WHERE state IN ('queued','active') AND id < ?1 AND session_id IS ?2",
@@ -379,11 +379,22 @@ impl Store {
         Ok(groups)
     }
 
-    /// Mark a group of media parts handled without a prompt (refused, or not meant for the bot).
-    pub fn finish_media(&self, group: &str) -> Result<()> {
+    /// Mark media parts handled without a prompt (refused, or not meant for the bot).
+    pub fn finish_media(&self, parts: &[i64]) -> Result<()> {
         self.with(|conn| {
-            conn.execute("UPDATE media_parts SET done = 1 WHERE group_key = ?1", [group])
-                .map(|_| ())
+            let tx = conn.transaction()?;
+            for id in parts {
+                tx.execute("UPDATE media_parts SET done = 1 WHERE update_id = ?1", [id])?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Whether a handled part of this group was meant for the bot (a late album part then is too).
+    pub fn media_group_was_meant(&self, group: &str) -> Result<bool> {
+        self.with(|conn| {
+            conn.prepare("SELECT 1 FROM media_parts WHERE group_key = ?1 AND done = 1 AND text IS NOT NULL")?
+                .exists([group])
         })
     }
 

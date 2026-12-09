@@ -303,7 +303,7 @@ impl Bridge {
             &session,
             who.id,
             &files,
-            None,
+            &[],
         )?;
         self.wake.notify_one();
         let place = match q.ahead {
