@@ -7,7 +7,8 @@ use super::{Bridge, Who};
 use crate::usage::{self, Row};
 
 impl Bridge {
-    pub(super) async fn usage_text(&self, who: &Who) -> Result<String> {
+    /// `private`: the request came in a private chat; per-person lines are only shown there, never in a shared group.
+    pub(super) async fn usage_text(&self, who: &Who, private: bool) -> Result<String> {
         let now = crate::store::now_ms();
         let since = (usage::day_start(now) - 6 * usage::DAY_MS) as f64;
         let o = &self.cfg.opencode;
@@ -63,6 +64,6 @@ impl Bridge {
                     .map_or_else(|| format!("user {u}"), |g| g.name.clone())
             }
         };
-        Ok(usage::render(&rows, now, who.is_owner(), &name))
+        Ok(usage::render(&rows, now, who.is_owner() && private, &name))
     }
 }

@@ -2109,6 +2109,30 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
 }
 
 #[tokio::test]
+async fn only_the_owner_can_start_a_session_from_an_issue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("is1.sqlite3"), "").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/issue 3"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
+    assert!(
+        Store::open(&dir.path().join("is1.sqlite3"))
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    );
+    // Bad input gets usage text, and nothing is queued.
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/issue abc"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /spawn #"));
+}
+
+#[tokio::test]
 async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("us1.sqlite3"), "").await;

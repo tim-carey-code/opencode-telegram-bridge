@@ -92,7 +92,7 @@ pub fn render(rows: &[Row], now_ms: i64, show_people: bool, name: &dyn Fn(i64) -
             out.push(format!("  {m}: {}", line(t)));
         }
     }
-    out.push("\nCost is what OpenCode reports; plan-based models often show $0.".into());
+    out.push("\nCounts the replies in your sessions, at the cost OpenCode reports (plan-based models often show $0). /btw questions and automatic session titles are not included.".into());
     out.join("\n")
 }
 

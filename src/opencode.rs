@@ -444,12 +444,16 @@ impl Client {
         for _ in 0..MAX_PAGES {
             let path = format!("/api/session/{session}/message");
             let req = match &cursor {
-                None => self
-                    .request(reqwest::Method::GET, &path)
-                    .query(&[("order", "desc"), ("limit", "50")]),
-                Some(c) => self
-                    .request(reqwest::Method::GET, &path)
-                    .query(&[("cursor", c.as_str()), ("limit", "50")]),
+                None => self.request(reqwest::Method::GET, &path).query(&[
+                    ("order", "desc"),
+                    ("limit", "50"),
+                    ("type", "assistant"),
+                ]),
+                Some(c) => self.request(reqwest::Method::GET, &path).query(&[
+                    ("cursor", c.as_str()),
+                    ("limit", "50"),
+                    ("type", "assistant"),
+                ]),
             };
             let page: MessagePage = self.json(req, Self::SHORT).await?;
             for m in page.data {
