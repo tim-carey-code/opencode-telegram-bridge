@@ -84,6 +84,47 @@ pub struct Message {
     /// Assistant messages only: the files OpenCode's snapshots saw change during the step.
     #[serde(default)]
     pub snapshot: Option<MessageSnapshot>,
+    /// Assistant messages only: when it was created (epoch ms), the model, the cost in USD and token counts.
+    #[serde(default)]
+    pub time: Option<MessageTime>,
+    #[serde(default)]
+    pub model: Option<MessageModel>,
+    #[serde(default)]
+    pub cost: Option<f64>,
+    #[serde(default)]
+    pub tokens: Option<Tokens>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageTime {
+    pub created: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageModel {
+    pub id: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct Tokens {
+    #[serde(default)]
+    pub input: f64,
+    #[serde(default)]
+    pub output: f64,
+    #[serde(default)]
+    pub reasoning: f64,
+    #[serde(default)]
+    pub cache: CacheTokens,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct CacheTokens {
+    #[serde(default)]
+    pub read: f64,
+    #[serde(default)]
+    pub write: f64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -420,6 +461,11 @@ impl Client {
 
     /// `GET /api/session`: root sessions in `dir` that this bridge created, most recently updated first.
     pub async fn list_sessions(&self, dir: &str) -> Result<Vec<SessionSummary>, Error> {
+        self.list_sessions_where(dir, false).await
+    }
+
+    /// Bridge sessions of `dir` that are archived (`true`) or not (`false`), newest first, at most 50.
+    pub async fn list_sessions_where(&self, dir: &str, archived: bool) -> Result<Vec<SessionSummary>, Error> {
         #[derive(Deserialize)]
         struct R {
             data: Vec<SessionSummary>,
@@ -429,7 +475,7 @@ impl Client {
             ("order", "desc"),
             ("limit", "50"),
             ("parentID", "null"),
-            ("archived", "false"),
+            ("archived", if archived { "true" } else { "false" }),
         ]);
         let mut list: Vec<SessionSummary> = self
             .json::<R>(req, Self::SHORT)
@@ -440,6 +486,42 @@ impl Client {
             .collect();
         list.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
         Ok(list)
+    }
+
+    /// The assistant messages of `session` created at or after `since_ms`, newest first.
+    pub async fn messages_since(&self, session: &str, since_ms: f64) -> Result<Vec<Message>, Error> {
+        const MAX_PAGES: usize = 40;
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let path = format!("/api/session/{session}/message");
+            let req = match &cursor {
+                None => self.request(reqwest::Method::GET, &path).query(&[
+                    ("order", "desc"),
+                    ("limit", "50"),
+                    ("type", "assistant"),
+                ]),
+                Some(c) => self.request(reqwest::Method::GET, &path).query(&[
+                    ("cursor", c.as_str()),
+                    ("limit", "50"),
+                    ("type", "assistant"),
+                ]),
+            };
+            let page: MessagePage = self.json(req, Self::SHORT).await?;
+            for m in page.data {
+                if let Some(t) = &m.time
+                    && t.created < since_ms
+                {
+                    return Ok(out);
+                }
+                out.push(m);
+            }
+            match page.cursor.next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     pub async fn get_session(&self, session: &str) -> Result<SessionInfo, Error> {

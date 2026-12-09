@@ -34,6 +34,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
 | `src/bridge/undo.rs` | `/undo`: lists the last turn's changed files, then (after a tap) reverts them through OpenCode's revert endpoints |
+| `src/bridge/digest.rs` | Morning digest to the owner (`[digest] time`), sent from the worker loop, once per day |
+
+| `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
+| `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
+
+| `src/github.rs` | Reads GitHub through the logged-in `gh` CLI (no token held by the bridge); issue text is untrusted data |
+| `src/bridge/issue.rs` | `/issue <n>`: a new plan session seeded from a GitHub issue (owner only) |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
@@ -94,6 +101,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   proceeds if that message is still the newest, no other bridge prompt or any other OpenCode session in the folder was
   active since the turn started, and every recorded file still hashes the same. The tap re-runs every check under the
   session lock; an undone turn is marked so it is never offered twice. Don't loosen these checks.
+- **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
+  logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
+  (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.
+  `/issue` is owner-only like `/spawn`.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
@@ -107,7 +118,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
   filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
-  `dashboard::collect` or the same rules.
+  `dashboard::collect` or the same rules. `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
+  rows from their own sessions and no per-person lines.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).

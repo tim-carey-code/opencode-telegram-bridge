@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, ModelRef};
+use crate::github;
 use crate::opencode::{self, TurnResult};
 use crate::store::{self, Prompt, State, Store};
 use crate::telegram::{self, Update};
@@ -27,8 +28,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
-    ("spawn", "Run a prompt in a new session, alongside the others"),
     ("undo", "Put back the files the last turn changed"),
+    ("usage", "Tokens and cost, today and this week"),
+    ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
     (
@@ -56,8 +58,9 @@ mention the bot, or reply to one of its messages.\n\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
-/spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /undo - put back the files the last turn changed and drop that turn (asks first)\n\
+/usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
+/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
 /schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
@@ -73,11 +76,15 @@ mod media;
 mod dash;
 
 mod deliver;
+mod digest;
+
+mod issue;
 mod mode;
 mod progress;
 mod schedule;
 mod silence;
 mod undo;
+mod usage;
 
 pub struct Bridge {
     cfg: Config,
@@ -101,6 +108,8 @@ enum Command<'a> {
     New,
     Spawn(&'a str),
     Undo,
+    Usage,
+    Issue(&'a str),
     Queue,
     Cancel(&'a str),
     Retry,
@@ -137,6 +146,8 @@ fn parse_command(text: &str) -> Command<'_> {
         "stop" => Command::Stop(args),
         "spawn" => Command::Spawn(args),
         "undo" => Command::Undo,
+        "usage" => Command::Usage,
+        "issue" => Command::Issue(args),
         "new" => Command::New,
         "queue" => Command::Queue,
         "cancel" => Command::Cancel(args),
@@ -856,6 +867,7 @@ impl Bridge {
             && let Command::Project(_)
             | Command::New
             | Command::Spawn(_)
+            | Command::Issue(_)
             | Command::Schedule(_)
             | Command::Schedules
             | Command::Unschedule(_) = command
@@ -878,7 +890,19 @@ impl Bridge {
                 self.ack_queued(who, chat, mid, &q, &session, &current, "").await?;
                 self.wake.notify_one();
             }
+            Command::Issue(arg) => {
+                let text = self.issue_cmd(who, update_id, chat, msg.message_id, arg).await?;
+                if let Some(text) = text {
+                    self.reply_only(chat, mid, &text).await;
+                }
+            }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
+            Command::Spawn(prompt) if github::issue_number(prompt).is_some() => {
+                let text = self.issue_cmd(who, update_id, chat, msg.message_id, prompt).await?;
+                if let Some(text) = text {
+                    self.reply_only(chat, mid, &text).await;
+                }
+            }
             Command::Spawn(prompt) => {
                 let dir = self.current_dir(who)?;
                 // The session ID is derived from the update, so a redelivered update reuses it.
@@ -901,6 +925,10 @@ impl Bridge {
                 self.wake.notify_one();
             }
             Command::Undo => self.undo_card(who, chat, mid).await?,
+            Command::Usage => {
+                let text = self.usage_text(who, msg.chat.kind == "private").await?;
+                self.reply(chat, mid, &text).await;
+            }
             Command::Status => {
                 let text = self.status_text(who).await?;
                 self.reply(chat, mid, &text).await;
@@ -1170,6 +1198,9 @@ impl Bridge {
         loop {
             if let Err(e) = self.run_due_schedules(schedule_now()).await {
                 warn!("running due schedules failed: {e:#}");
+            }
+            if let Err(e) = self.maybe_send_digest(schedule_now()).await {
+                warn!("morning digest failed: {e:#}");
             }
             for p in self.store.runnable()? {
                 if running.len() >= self.cfg.opencode.max_parallel {

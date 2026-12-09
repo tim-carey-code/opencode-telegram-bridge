@@ -77,6 +77,14 @@ pub struct Schedule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub user_id: Option<i64>,
+    pub scheduled: bool,
+    pub failed: bool,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// Who sent the failed prompt (none: the owner, from before multiple users).
     pub user_id: Option<i64>,
@@ -666,6 +674,25 @@ impl Store {
                 params![id, user_id],
             )
             .map(|n| n == 1)
+        })
+    }
+
+    /// Prompts that ended (done or failed) since `since_ms`: (user, scheduled run?, failed?, error), oldest first.
+    pub fn finished_since(&self, since_ms: i64) -> Result<Vec<Finished>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, update_id < 0, state = 'failed', COALESCE(error, '') FROM prompts
+                 WHERE state IN ('done','failed') AND updated_at >= ?1 ORDER BY id",
+            )?;
+            stmt.query_map([since_ms], |r| {
+                Ok(Finished {
+                    user_id: r.get(0)?,
+                    scheduled: r.get(1)?,
+                    failed: r.get(2)?,
+                    error: r.get(3)?,
+                })
+            })?
+            .collect()
         })
     }
 
