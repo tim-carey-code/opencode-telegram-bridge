@@ -108,3 +108,9 @@ progress_after_secs = 10
 # SQLite queue. Defaults to $STATE_DIRECTORY/queue.sqlite3 under systemd,
 # otherwise ~/.local/state/opencode-telegram/queue.sqlite3.
 # database = "~/.local/state/opencode-telegram/queue.sqlite3"
+
+# Morning digest to the owner's private chat: what finished since the last one, failures, and the queue.
+# Off unless `time` is set. `utc_offset_minutes` is minutes east of UTC (60 = UTC+1, -300 = UTC-5).
+# [digest]
+# time = "08:00"
+# utc_offset_minutes = 0

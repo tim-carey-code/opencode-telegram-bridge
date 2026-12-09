@@ -56,6 +56,18 @@ struct FileConfig {
     opencode: OpenCodeFile,
     #[serde(default)]
     storage: StorageFile,
+    #[serde(default)]
+    digest: DigestFile,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DigestFile {
+    /// `HH:MM` local to `utc_offset_minutes`. Absent: no digest.
+    time: Option<String>,
+    /// Minutes east of UTC, for example 60 for UTC+1 or -300 for UTC-5.
+    #[serde(default)]
+    utc_offset_minutes: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,6 +301,8 @@ pub struct Config {
     pub telegram: TelegramConfig,
     pub opencode: OpenCodeConfig,
     pub database: PathBuf,
+    /// Minute of the UTC day at which the owner gets the morning digest; none when it is off.
+    pub digest_minute_utc: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -625,8 +639,23 @@ impl Config {
                 projects,
             },
             database,
+            digest_minute_utc: digest_minute_utc(&file.digest)?,
         })
     }
+}
+
+fn digest_minute_utc(d: &DigestFile) -> Result<Option<u32>> {
+    let Some(t) = &d.time else { return Ok(None) };
+    let parsed = t
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)));
+    let Some((h, m)) = parsed.filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m)) else {
+        bail!("digest.time must look like 08:00");
+    };
+    if d.utc_offset_minutes.abs() > 14 * 60 {
+        bail!("digest.utc_offset_minutes must be between -840 and 840");
+    }
+    Ok(Some((h * 60 + m - d.utc_offset_minutes).rem_euclid(1440) as u32))
 }
 
 #[cfg(test)]
@@ -759,6 +788,18 @@ mod tests {
         assert_eq!(cfg.telegram.token.expose(), "999:from-cred");
         assert_eq!(cfg.opencode.password.unwrap().expose(), "pw");
         assert_eq!(cfg.database, PathBuf::from("/var/lib/x/queue.sqlite3"));
+    }
+
+    #[test]
+    fn digest_time_is_converted_to_utc() {
+        let with = |extra: &str| Config::parse(&format!("{MINIMAL}\n{extra}"), &env(&[(BOT_TOKEN_ENV, "1:a")]));
+        assert_eq!(with("").unwrap().digest_minute_utc, None);
+        let t = |toml: &str| with(toml).unwrap().digest_minute_utc;
+        assert_eq!(t("[digest]\ntime = \"08:00\""), Some(480));
+        assert_eq!(t("[digest]\ntime = \"08:00\"\nutc_offset_minutes = 120"), Some(360));
+        assert_eq!(t("[digest]\ntime = \"01:00\"\nutc_offset_minutes = 120"), Some(1380));
+        assert!(with("[digest]\ntime = \"25:00\"").is_err());
+        assert!(with("[digest]\ntime = \"nine\"").is_err());
     }
 
     #[test]

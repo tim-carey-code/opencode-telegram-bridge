@@ -71,6 +71,7 @@ mod media;
 mod dash;
 
 mod deliver;
+mod digest;
 mod mode;
 mod progress;
 mod schedule;
@@ -1164,6 +1165,9 @@ impl Bridge {
         loop {
             if let Err(e) = self.run_due_schedules(schedule_now()).await {
                 warn!("running due schedules failed: {e:#}");
+            }
+            if let Err(e) = self.maybe_send_digest(schedule_now()).await {
+                warn!("morning digest failed: {e:#}");
             }
             for p in self.store.runnable()? {
                 if running.len() >= self.cfg.opencode.max_parallel {

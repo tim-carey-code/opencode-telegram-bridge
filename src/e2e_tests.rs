@@ -2107,3 +2107,33 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
     assert_eq!(s.pending().unwrap().len(), 2, "the scheduled run was queued as well");
     assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
 }
+
+#[tokio::test]
+async fn the_digest_is_sent_once_per_day_to_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dg1.sqlite3");
+    let (bridge, tg, _oc, _fake) = setup_with(&db, "\n[digest]\ntime = \"00:00\"").await;
+    let now = crate::store::now_ms();
+    let slot = now - now.rem_euclid(86_400_000);
+    // First run only starts the clock.
+    bridge.maybe_send_digest(now).await.unwrap();
+    assert!(sent_texts(&tg).await.is_empty());
+    // A day later (pretend), one digest goes out, and not a second one.
+    let store = Store::open(&db).unwrap();
+    store.set("digest_last", &(slot - 86_400_000).to_string()).unwrap();
+    bridge.maybe_send_digest(now).await.unwrap();
+    bridge.maybe_send_digest(now + 1000).await.unwrap();
+    let sent = sent_texts(&tg).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with("☀️ Morning digest"), "{}", sent[0]);
+    let to = bodies(&tg, "/sendMessage").await;
+    assert_eq!(to[0]["chat_id"], USER);
+}
+
+#[tokio::test]
+async fn no_digest_without_a_configured_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("dg2.sqlite3")).await;
+    bridge.maybe_send_digest(crate::store::now_ms()).await.unwrap();
+    assert!(sent_texts(&tg).await.is_empty());
+}
