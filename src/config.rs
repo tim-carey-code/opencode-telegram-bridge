@@ -443,7 +443,19 @@ impl Config {
         Self::parse(&text, env)
     }
 
+    /// Like [`Self::load`] for the read-only `watch` command: the bot token is neither read nor checked
+    /// (it gets a placeholder), so a terminal without the bridge's credentials can still run it.
+    pub fn load_for_watch(path: &Path, env: &dyn CredentialSource) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
+        Self::parse_inner(&text, env, false)
+    }
+
     pub fn parse(text: &str, env: &dyn CredentialSource) -> Result<Self> {
+        Self::parse_inner(text, env, true)
+    }
+
+    fn parse_inner(text: &str, env: &dyn CredentialSource, need_token: bool) -> Result<Self> {
         let file: FileConfig = toml::from_str(text).context("invalid config file")?;
 
         if file.telegram.allowed_user_id.is_some_and(|id| id <= 0) || file.telegram.users.iter().any(|u| u.id <= 0) {
@@ -541,21 +553,26 @@ impl Config {
             });
         }
 
-        let token = resolve_secret(
-            env,
-            BOT_TOKEN_CREDENTIAL,
-            BOT_TOKEN_ENV,
-            file.telegram.token_file.as_deref(),
-            "Telegram bot token",
-        )?
-        .with_context(|| {
-            format!(
-                "no Telegram bot token: provide the systemd credential {BOT_TOKEN_CREDENTIAL}, set {BOT_TOKEN_ENV}, or set telegram.token_file"
-            )
-        })?;
-        if !token.expose().contains(':') {
-            bail!("the Telegram bot token does not look like a bot token (expected <id>:<secret>)");
-        }
+        let token = if need_token {
+            let token = resolve_secret(
+                env,
+                BOT_TOKEN_CREDENTIAL,
+                BOT_TOKEN_ENV,
+                file.telegram.token_file.as_deref(),
+                "Telegram bot token",
+            )?
+            .with_context(|| {
+                format!(
+                    "no Telegram bot token: provide the systemd credential {BOT_TOKEN_CREDENTIAL}, set {BOT_TOKEN_ENV}, or set telegram.token_file"
+                )
+            })?;
+            if !token.expose().contains(':') {
+                bail!("the Telegram bot token does not look like a bot token (expected <id>:<secret>)");
+            }
+            token
+        } else {
+            Secret::new("0:unused-by-watch".to_string())
+        };
 
         let password = resolve_secret(
             env,
@@ -748,6 +765,16 @@ mod tests {
     fn missing_token_is_reported_without_values() {
         let err = Config::parse(MINIMAL, &env(&[])).unwrap_err().to_string();
         assert!(err.contains("no Telegram bot token"), "{err}");
+    }
+
+    #[test]
+    fn watch_needs_no_bot_token_even_a_malformed_one() {
+        let (text, home) = (MINIMAL, ("HOME", "/home/x"));
+        let cfg = Config::parse_inner(text, &env(&[home]), false).unwrap();
+        assert!(cfg.telegram.token.expose().contains(':'));
+        let bad = env(&[home, (BOT_TOKEN_ENV, "garbage")]);
+        assert!(Config::parse(text, &bad).is_err());
+        assert!(Config::parse_inner(text, &bad, false).is_ok());
     }
 
     #[test]
