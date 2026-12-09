@@ -1,6 +1,9 @@
 # opencode-telegram-bridge
 
 A small Rust program that lets you send prompts to [OpenCode](https://opencode.ai) from a private Telegram bot.
+Anyone can run it: you create your own bot with @BotFather, run it on your own Linux machine next to your own
+OpenCode, and it uses whatever model plans and API keys you have connected to OpenCode. Nothing is hosted or
+shared; the author never sees your bot, prompts or keys. Released under the [MIT license](LICENSE).
 It runs on the same Linux machine as the OpenCode V2 service, talks to it over loopback, and keeps one
 dedicated, persistent session pinned to a configured project directory.
 
@@ -130,8 +133,8 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
 - has their own queue, sessions, `/model` and `/effort`, in their project only, and can't see or continue the
   owner's sessions (a reply to someone else's answer starts nothing), cancel or stop the owner's prompts, or tap
   the owner's buttons;
-- can pick only models from their `providers` (default `["claude-agent"]`, the owner's Claude plan through Claude
-  Code). API-key providers stay the owner's;
+- can pick only models from their `providers`, which you must list for each admin (for example
+  `["claude-agent"]`, the owner's Claude plan through Claude Code). API-key providers stay the owner's unless you list them;
 - can't use `/project`, `/new` or `/spawn`;
 - starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).

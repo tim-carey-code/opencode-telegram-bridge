@@ -1541,7 +1541,7 @@ mod tests {
     fn bot() -> BotIdentity {
         BotIdentity {
             id: BOT,
-            username: "wrench_dude_bot".into(),
+            username: "example_bot".into(),
         }
     }
 
@@ -1586,8 +1586,8 @@ mod tests {
         let take = |text: &str, reply: Option<i64>| accepted(&msg_with(42, -100, "supergroup", false, text, reply), g);
         assert_eq!(take("/status", None), Intake::Accept("/status".into()));
         assert_eq!(
-            take("/status@Wrench_Dude_Bot", None),
-            Intake::Accept("/status@Wrench_Dude_Bot".into())
+            take("/status@Example_Bot", None),
+            Intake::Accept("/status@Example_Bot".into())
         );
         assert_eq!(
             take("/status@other_bot", None),
@@ -1595,11 +1595,11 @@ mod tests {
             "command for another bot"
         );
         assert_eq!(
-            take("@wrench_dude_bot what does main.rs do?", None),
+            take("@example_bot what does main.rs do?", None),
             Intake::Accept("what does main.rs do?".into())
         );
         assert_eq!(
-            take("hey @WRENCH_DUDE_BOT, list files", None),
+            take("hey @EXAMPLE_BOT, list files", None),
             Intake::Accept("hey , list files".into())
         );
         assert_eq!(
@@ -1610,7 +1610,7 @@ mod tests {
         assert_eq!(take("just chatting", None), Intake::Ignore, "ordinary group chatter");
         // Other members can't prompt it, even with a mention or a command.
         let other = |text: &str| accepted(&msg_with(43, -100, "supergroup", false, text, Some(BOT)), g);
-        assert_eq!(other("@wrench_dude_bot do it"), Intake::Ignore);
+        assert_eq!(other("@example_bot do it"), Intake::Ignore);
         assert_eq!(other("/ask do it"), Intake::Ignore);
         assert_eq!(
             accepted(&msg_with(42, -100, "channel", false, "/status", None), g),

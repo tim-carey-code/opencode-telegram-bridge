@@ -168,7 +168,7 @@ async fn a_group_album_with_the_mention_on_one_part_becomes_one_prompt() {
     bridge
         .handle_update(album(
             2,
-            json!({"document": doc("a2", "spec.pdf", 20), "caption": "@wrench_dude_bot compare these"}),
+            json!({"document": doc("a2", "spec.pdf", 20), "caption": "@example_bot compare these"}),
         ))
         .await
         .unwrap();
@@ -219,7 +219,7 @@ async fn files_from_others_or_not_meant_for_the_bot_are_never_downloaded() {
             999,
             GROUP,
             "supergroup",
-            json!({"photo": photo("x"), "caption": "@wrench_dude_bot hi", "media_group_id": "1"}),
+            json!({"photo": photo("x"), "caption": "@example_bot hi", "media_group_id": "1"}),
         ))
         .await
         .unwrap();
@@ -229,7 +229,7 @@ async fn files_from_others_or_not_meant_for_the_bot_are_never_downloaded() {
             USER,
             -555,
             "group",
-            json!({"photo": photo("x"), "caption": "@wrench_dude_bot hi"}),
+            json!({"photo": photo("x"), "caption": "@example_bot hi"}),
         ))
         .await
         .unwrap();
@@ -476,7 +476,7 @@ async fn late_album_parts_are_never_dropped() {
             GROUP,
             "supergroup",
             "g",
-            json!({"photo": photo("p3"), "caption": "@wrench_dude_bot all three"}),
+            json!({"photo": photo("p3"), "caption": "@example_bot all three"}),
         ))
         .await
         .unwrap();
