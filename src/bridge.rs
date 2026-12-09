@@ -30,6 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("spawn", "Run a prompt in a new session, alongside the others"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
+    ("dashboard", "Sessions, queue and recent errors in one message"),
     ("help", "What this bot can do"),
 ];
 
@@ -50,12 +51,15 @@ mention the bot, or reply to one of its messages.\n\n\
 /project [name] - show or switch the project (only when idle)\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
-/sessions [n] - list this project's sessions, or switch to session n\n\n\
+/sessions [n] - list this project's sessions, or switch to session n\n\
+/dashboard - sessions, what each is doing, the queue and recent errors, with a Refresh button\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
 mod cards;
 mod close;
 mod commands;
+mod dash;
+
 mod deliver;
 mod mode;
 mod progress;
@@ -88,6 +92,7 @@ enum Command<'a> {
     Models(&'a str),
     Sessions(&'a str),
     Effort(&'a str),
+    Dashboard,
     Mode(&'a str),
     Compact,
     Project(&'a str),
@@ -120,6 +125,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "models" => Command::Models(args),
         "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
+        "dashboard" | "dash" => Command::Dashboard,
         "mode" => Command::Mode(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
@@ -871,6 +877,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
+            Command::Dashboard => self.dashboard_card(who, chat, mid).await?,
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
