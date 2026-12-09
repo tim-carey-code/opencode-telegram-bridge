@@ -30,6 +30,11 @@ fn answer_key(prompt: i64) -> String {
     format!("answer:{prompt}")
 }
 
+/// The bot's "Queued" notice messages for a prompt, comma separated.
+pub(super) fn ack_key(prompt: i64) -> String {
+    format!("ack:{prompt}")
+}
+
 fn sent_key(prompt: i64) -> String {
     format!("answer_sent:{prompt}")
 }
@@ -67,6 +72,17 @@ fn outage_pause(attempt: u32) -> Duration {
 }
 
 impl Bridge {
+    /// Delete the "Queued" notice of a finished prompt (only the bot's own message; failures are ignored).
+    async fn forget_acks(&self, p: &Prompt) {
+        let Ok(Some(ids)) = self.store.get(&ack_key(p.id)) else {
+            return;
+        };
+        for id in ids.split(',').filter_map(|i| i.parse::<i64>().ok()) {
+            let _ = self.tg.delete_message(p.chat_id, id).await;
+        }
+        let _ = self.store.delete(&ack_key(p.id));
+    }
+
     /// Keep the finished answer, so delivery can resume after a restart.
     pub(super) fn save_answer(&self, p: &Prompt, saved: &Saved) -> Result<()> {
         self.store.set(&answer_key(p.id), &serde_json::to_string(saved)?)?;
@@ -148,6 +164,7 @@ impl Bridge {
         self.store.finish(p.id, state, error)?;
         self.store.delete(&answer_key(p.id))?;
         self.store.delete(&sent_key(p.id))?;
+        self.forget_acks(p).await;
         info!(prompt = p.id, failed = saved.failed, "prompt finished");
         Ok(())
     }

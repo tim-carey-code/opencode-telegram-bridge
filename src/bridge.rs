@@ -746,6 +746,11 @@ impl Bridge {
             };
             let sent = self.reply(chat, mid, &ack).await;
             self.store.record_replies(chat, &sent, session, who.id)?;
+            // Remembered so the notice can be deleted once the answer is delivered (`deliver::forget_acks`).
+            if self.cfg.opencode.delete_acks && !sent.is_empty() {
+                let ids: Vec<String> = sent.iter().map(i64::to_string).collect();
+                self.store.set(&deliver::ack_key(q.prompt.id), &ids.join(","))?;
+            }
         }
         Ok(())
     }

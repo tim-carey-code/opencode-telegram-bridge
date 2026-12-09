@@ -173,6 +173,9 @@ struct OpenCodeFile {
     /// Seconds a turn runs before the bot shows a live progress message (0 turns it off).
     #[serde(default = "default_progress_after")]
     progress_after_secs: u64,
+    /// Delete the bot's "Queued…" notice once the prompt's answer has been delivered.
+    #[serde(default = "default_true")]
+    delete_acks: bool,
     /// How many sessions may run a turn at the same time (each session still runs one at a time).
     #[serde(default = "default_max_parallel")]
     max_parallel: usize,
@@ -212,6 +215,10 @@ fn default_username() -> String {
 fn default_agent() -> String {
     "plan".into()
 }
+fn default_true() -> bool {
+    true
+}
+
 fn default_stuck_after() -> u64 {
     600
 }
@@ -392,6 +399,7 @@ pub struct OpenCodeConfig {
     pub external_dirs: Vec<PathBuf>,
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
+    pub delete_acks: bool,
     /// How many sessions may run a turn at once, at least 1.
     pub max_parallel: usize,
     pub permissions: Vec<PermissionRule>,
@@ -779,6 +787,7 @@ impl Config {
                 owner_starts_in_build: file.opencode.owner_starts_in_build,
                 external_dirs: owner_external_dirs,
                 progress_after_secs: file.opencode.progress_after_secs,
+                delete_acks: file.opencode.delete_acks,
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,

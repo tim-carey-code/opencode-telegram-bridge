@@ -80,6 +80,10 @@ silence_alert_secs = 300
 # deleted when the answer arrives). 0 turns it off. Typing is shown the whole time either way.
 progress_after_secs = 10
 
+# Delete the bot's "Queued. Nothing ahead of it." notice once the answer has been delivered, so chats stay
+# tidy. The answer itself and your own messages are never deleted. false keeps the notices.
+# delete_acks = true
+
 # Session permission rules: leave unset. The built-in list denies everything, then allows back only reading
 # (not .env files), grep, glob and todowrite. A custom `[[opencode.permissions]]` list replaces it entirely and
 # must start with a rule that denies everything (action "*", resource "*", effect "deny"), or the bot refuses to
