@@ -19,7 +19,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "Side question from the current context, kept out of history"),
     ("status", "Is a turn running, and how many prompts are waiting"),
     ("queue", "List the running and waiting prompts"),
-    ("cancel", "Drop a waiting prompt: /cancel <n>"),
+    ("cancel", "Drop a waiting prompt: /cancel <n>, or /cancel stuck"),
     ("stop", "Interrupt the current turn: /stop all for every session"),
     ("retry", "Run the last finished prompt again"),
     ("models", "List the available models: /models [filter]"),
@@ -49,7 +49,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /btw <question> - side question from the session's current context; not added to its history\n\
 /status - whether a turn is running and how many prompts are waiting\n\
 /queue - list the running and waiting prompts\n\
-/cancel <n> - drop waiting prompt n from /queue\n\
+/cancel <n> - drop waiting prompt n from /queue; /cancel stuck - drop a running prompt OpenCode is no longer working on\n\
 /stop [all] - interrupt the current session's turn, or every running turn\n\
 /retry - run the last finished prompt again\n\
 /models [filter] - list the available models, by provider\n\
@@ -961,7 +961,11 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Cancel(arg) => {
-                let text = self.cancel(who, arg)?;
+                let text = if arg.trim().eq_ignore_ascii_case("stuck") {
+                    self.cancel_stuck(who).await?
+                } else {
+                    self.cancel(who, arg)?
+                };
                 self.reply(chat, mid, &text).await;
             }
             Command::Retry => {
@@ -1409,8 +1413,17 @@ impl Bridge {
         if limit > 0 {
             poll = poll.min(Duration::from_secs((limit / 3).clamp(1, 20)));
         }
+        let mut idle_since: Option<std::time::Instant> = None;
         let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
+                // `/cancel stuck`: the owner of this prompt gave up on it.
+                if self.store.get(&cancel_key(p.id)).ok().flatten().is_some() {
+                    return Ok(Some(TurnResult {
+                        outcome: "failed".into(),
+                        text: String::new(),
+                        error: Some("dropped with /cancel stuck".into()),
+                    }));
+                }
                 let after = self.oc.messages_after(session, &p.oc_message_id).await?;
                 if let Some(after) = &after {
                     if let Some(r) = opencode::turn_result(after) {
@@ -1436,6 +1449,7 @@ impl Bridge {
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
+                    idle_since = None;
                     // A timeout just means "still running".
                     match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
@@ -1444,6 +1458,18 @@ impl Bridge {
                     }
                 } else {
                     idle_polls += 1;
+                    // Idle for this long with no end of turn: OpenCode lost the prompt (killed mid-turn, history
+                    // compacted, too long a history to find it). Don't hold a session slot for ever.
+                    let stuck = self.cfg.opencode.stuck_after_secs;
+                    if stuck > 0
+                        && idle_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(stuck)
+                    {
+                        return Ok(Some(TurnResult {
+                            outcome: "failed".into(),
+                            text: String::new(),
+                            error: Some("OpenCode stopped working on this prompt and never reported an end".into()),
+                        }));
+                    }
                     // Idle but no result: the prompt may still sit in the inbox (for example after an
                     // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
@@ -1480,6 +1506,11 @@ impl Bridge {
         }
         result
     }
+}
+
+/// The key that marks a prompt as dropped by `/cancel stuck`.
+pub(super) fn cancel_key(prompt: i64) -> String {
+    format!("cancel:{prompt}")
 }
 
 #[cfg(test)]
