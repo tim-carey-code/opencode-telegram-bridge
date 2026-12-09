@@ -46,6 +46,26 @@ fn retry_pause(attempt: u32) -> Duration {
     }
 }
 
+/// How long a piece keeps being retried while Telegram is unreachable (or failing on its side) before giving up.
+const OUTAGE_LIMIT: Duration = Duration::from_secs(6 * 3600);
+
+/// A failure that says nothing about the chat or the message: Telegram or the network is down for the moment.
+fn is_outage(e: &telegram::Error) -> bool {
+    match e {
+        telegram::Error::Transport(_) => true,
+        telegram::Error::Api { code, .. } => *code == 429 || *code >= 500,
+    }
+}
+
+/// Pause between tries during an outage: 5 s, 10 s, ... up to a minute (short in tests).
+fn outage_pause(attempt: u32) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs((5 * u64::from(attempt)).min(60))
+    }
+}
+
 impl Bridge {
     /// Keep the finished answer, so delivery can resume after a restart.
     pub(super) fn save_answer(&self, p: &Prompt, saved: &Saved) -> Result<()> {
@@ -81,10 +101,25 @@ impl Bridge {
         while done < chunks.len() {
             let reply_to = (done == 0).then_some(p.tg_message_id);
             let mut attempt = 0;
+            let mut outage_tries = 0;
+            let outage_since = std::time::Instant::now();
             let ids = loop {
                 attempt += 1;
                 match self.tg.send_markdown_chunk(p.chat_id, &chunks[done], reply_to).await {
                     Ok(ids) => break Some(ids),
+                    // The answer is saved: wait out an outage rather than throw it away.
+                    Err(e) if is_outage(&e) && outage_since.elapsed() < OUTAGE_LIMIT => {
+                        outage_tries += 1;
+                        attempt = 0;
+                        if outage_tries == 1 || outage_tries % 20 == 0 {
+                            warn!(
+                                prompt = p.id,
+                                piece = done,
+                                "Telegram is unreachable, will keep retrying: {e}"
+                            );
+                        }
+                        tokio::time::sleep(outage_pause(outage_tries)).await;
+                    }
                     Err(e) if attempt < ATTEMPTS => {
                         warn!(
                             prompt = p.id,
@@ -115,5 +150,24 @@ impl Bridge {
         self.store.delete(&sent_key(p.id))?;
         info!(prompt = p.id, failed = saved.failed, "prompt finished");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outages_are_told_apart_from_refusals() {
+        let api = |code| telegram::Error::Api {
+            code,
+            description: String::new(),
+            retry_after: None,
+        };
+        assert!(is_outage(&telegram::Error::Transport("down".into())));
+        assert!(is_outage(&api(502)));
+        assert!(is_outage(&api(429)));
+        assert!(!is_outage(&api(403)));
+        assert!(!is_outage(&api(400)));
     }
 }
