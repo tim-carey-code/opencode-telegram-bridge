@@ -56,6 +56,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
+| `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
+| `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
 | `examples/config.example.toml` | Example config (placeholders only; a test parses it) |
 
 ## Invariants to keep
@@ -140,6 +142,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.
 - **Never commit** `config.toml`, credential files, `*.sqlite3` or logs (see `.gitignore`).
+- **Workflows stay least-privilege.** Workflows default to `contents: read`, use no secrets, never use `pull_request_target`, and only the release job that publishes gets `contents: write`. Don't add self-hosted runners or secrets to workflows that run on pull requests.
 - **Loopback only.** `opencode.url` must be a loopback address, and the client bypasses proxies.
 
 ## OpenCode API
