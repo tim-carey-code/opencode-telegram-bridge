@@ -36,11 +36,15 @@ impl Who {
 impl Bridge {
     /// The session rules for build mode for this person: their level, plus the extra folders the config gives them.
     pub(super) fn build_rules(&self, who: &Who, level: BuildLevel) -> Vec<crate::opencode::PermissionRule> {
-        let dirs = match &who.guest {
+        build_permissions(level, self.extra_dirs(who))
+    }
+
+    /// The folders outside the project that `who`'s build sessions may use (`external_dirs`).
+    pub(super) fn extra_dirs<'a>(&'a self, who: &'a Who) -> &'a [std::path::PathBuf] {
+        match &who.guest {
             Some(g) => &g.external_dirs,
             None => &self.cfg.opencode.external_dirs,
-        };
-        build_permissions(level, dirs)
+        }
     }
 
     /// Whether a new session of this person starts in build mode (the config says so, and they may build).
@@ -51,6 +55,21 @@ impl Bridge {
         };
         wanted && who.build_level() != BuildLevel::None
     }
+}
+
+/// A line added to prompts in build sessions that may use folders outside the project, naming them. Without it the
+/// agent can't know them and may, say, put a git worktree next to the project, where every call is then refused.
+pub(super) fn folders_note(dirs: &[std::path::PathBuf]) -> String {
+    if dirs.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    format!(
+        "\n\n[Note from the Telegram bridge: besides the project folder, you may only read and write inside these \
+         folders: {}. Put any new git worktree inside one of them (for example {}/<branch-name>); anywhere else is blocked.]",
+        list.join(", "),
+        list[0]
+    )
 }
 
 /// Whether a plan-mode answer asks to switch to a write-capable agent.
@@ -293,6 +312,16 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_note_names_every_extra_folder_and_is_empty_without_any() {
+        assert_eq!(folders_note(&[]), "");
+        let n = folders_note(&["/w/feature".into(), "/w/fix".into()]);
+        assert!(
+            n.contains("/w/feature, /w/fix") && n.contains("/w/feature/<branch-name>"),
+            "{n}"
+        );
+    }
 
     #[test]
     fn hint_only_when_the_answer_asks_to_switch() {
