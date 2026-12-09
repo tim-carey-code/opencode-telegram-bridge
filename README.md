@@ -171,6 +171,20 @@ starting with `-100`). Put it in the config and restart:
 allowed_chat_ids = [-1001234567890]
 ```
 
+## Install
+
+Download the tarball for your machine (`x86_64-linux` or `aarch64-linux`) and `SHA256SUMS` from the
+[latest release](https://github.com/tim-carey-code/opencode-telegram-bridge/releases/latest), then:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar xzf opencode-telegram-*-linux.tar.gz
+install -Dm755 opencode-telegram-*-linux/opencode-telegram ~/.local/bin/opencode-telegram
+opencode-telegram setup
+```
+
+The binaries are built on Ubuntu 22.04 (glibc 2.35 or newer). Anything else, or to change the code, build from source:
+
 ## Build
 
 ```sh
