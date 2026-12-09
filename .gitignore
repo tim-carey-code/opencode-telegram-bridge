@@ -1,0 +1,11 @@
+/target
+
+# Local runtime state: never commit
+config.toml
+!examples/config.example.toml
+*.sqlite3
+*.sqlite3-*
+*.db
+*.log
+/credentials/
+.env

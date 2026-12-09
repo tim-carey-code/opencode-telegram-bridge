@@ -1,0 +1,306 @@
+//! End-to-end tests against mocked Telegram and OpenCode HTTP servers.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use crate::bridge::Bridge;
+use crate::config::{Config, CredentialSource};
+use crate::store::{self, Store};
+use crate::telegram::Update;
+
+const USER: i64 = 4242;
+
+/// A tiny fake of the OpenCode session state: every prompt gets an assistant reply and an idle marker.
+#[derive(Default)]
+struct FakeOpenCode {
+    prompts: Mutex<Vec<(String, String)>>,
+    prompt_posts: Mutex<u32>,
+}
+
+struct PromptResponder(Arc<FakeOpenCode>);
+impl Respond for PromptResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["delivery"], "queue");
+        let id = body["id"].as_str().unwrap().to_string();
+        let text = body["text"].as_str().unwrap().to_string();
+        *self.0.prompt_posts.lock().unwrap() += 1;
+        let mut prompts = self.0.prompts.lock().unwrap();
+        if !prompts.iter().any(|(i, _)| *i == id) {
+            prompts.push((id.clone(), text.clone()));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "sessionID": "ses_test", "type": "user", "time": {"created": 1}, "payload": {"text": text}}}))
+    }
+}
+
+struct MessagesResponder(Arc<FakeOpenCode>);
+impl Respond for MessagesResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let prompts = self.0.prompts.lock().unwrap();
+        let mut data = Vec::new();
+        // Newest first, as with order=desc.
+        for (i, (id, text)) in prompts.iter().enumerate().rev() {
+            data.push(
+                json!({"id": format!("msg_idle{i}"), "type": "idle", "outcome": "succeeded", "time": {"created": 1}}),
+            );
+            data.push(json!({"id": format!("msg_asst{i}"), "type": "assistant", "agent": "plan", "model": {"id":"m","providerID":"p"}, "time": {"created": 1},
+                "content": [{"type": "text", "text": format!("answer to {text}")}]}));
+            data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"data": data, "cursor": {"next": null, "previous": null}}))
+    }
+}
+
+struct NoEnv;
+impl CredentialSource for NoEnv {
+    fn env(&self, key: &str) -> Option<String> {
+        (key == crate::config::BOT_TOKEN_ENV).then(|| "123:test-token".to_string())
+    }
+}
+
+async fn setup(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    let tg = MockServer::start().await;
+    let oc = MockServer::start().await;
+    let fake = Arc::new(FakeOpenCode::default());
+
+    let ok = |v: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
+    Mock::given(path("/bot123:test-token/getMe"))
+        .respond_with(ok(json!({"id": 1, "is_bot": true, "username": "b"})))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/getWebhookInfo"))
+        .respond_with(ok(json!({"url": ""})))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/sendMessage"))
+        .respond_with(ok(json!({"message_id": 1})))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/sendChatAction"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "build"}, {"id": "plan"}]})))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+        .mount(&oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/session/ses_test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/prompt"))
+        .respond_with(PromptResponder(fake.clone()))
+        .mount(&oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/session/ses_test/message"))
+        .respond_with(MessagesResponder(fake.clone()))
+        .mount(&oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/session/active"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/generate"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"text": "side answer", "tokens": {}, "cost": 0}})),
+        )
+        .mount(&oc)
+        .await;
+
+    let text = format!(
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n\n[storage]\ndatabase = \"{}\"\n",
+        tg.uri(),
+        oc.uri(),
+        db.display()
+    );
+    let cfg = Config::parse(&text, &NoEnv).unwrap();
+    let store = Store::open(&cfg.database).unwrap();
+    let bridge = Bridge::new(cfg, store).unwrap();
+    (bridge, tg, oc, fake)
+}
+
+fn update(update_id: i64, from: i64, chat: i64, kind: &str, text: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {"message_id": update_id * 10, "from": {"id": from, "is_bot": false}, "chat": {"id": chat, "type": kind}, "date": 0, "text": text}
+    }))
+    .unwrap()
+}
+
+async fn sent_texts(tg: &MockServer) -> Vec<String> {
+    tg.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/sendMessage"))
+        .map(|r| {
+            serde_json::from_slice::<Value>(&r.body).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+async fn until<F: AsyncFn() -> bool>(f: F) {
+    for _ in 0..100 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn queue_acks_replies_in_order_and_ignores_strangers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, fake) = setup(&dir.path().join("q.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+
+    // Session is created pinned to the project dir, with the plan agent and deny rules.
+    let create = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(body["agent"], "plan");
+    assert_eq!(body["location"]["directory"], "/srv/p");
+    assert!(
+        body["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "edit" && r["effect"] == "deny")
+    );
+    assert!(body["id"].as_str().unwrap().starts_with("ses_"));
+
+    // Strangers and groups are ignored silently.
+    bridge
+        .handle_update(update(1, 999, 999, "private", "hack"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, -5, "group", "group msg"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.is_empty());
+
+    for (i, t) in ["one", "two", "three"].iter().enumerate() {
+        bridge
+            .handle_update(update(10 + i as i64, USER, USER, "private", t))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sent_texts(&tg).await,
+        vec![
+            "Queued. Nothing ahead of it.",
+            "Queued. 1 prompt ahead of it.",
+            "Queued. 2 prompts ahead of it.",
+        ]
+    );
+
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || sent_texts(&tg).await.len() == 6).await;
+    let texts = sent_texts(&tg).await;
+    assert_eq!(&texts[3..], ["answer to one", "answer to two", "answer to three"]);
+    assert_eq!(fake.prompts.lock().unwrap().len(), 3);
+
+    // /btw goes to generate, not the queue.
+    bridge
+        .handle_update(update(20, USER, USER, "private", "/btw what now?"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.len() == 7).await;
+    assert_eq!(sent_texts(&tg).await[6], "btw: side answer");
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        3,
+        "/btw added nothing to the session"
+    );
+
+    bridge
+        .handle_update(update(21, USER, USER, "private", "/status"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await[7], "No turn is running. No prompts waiting.");
+
+    bridge
+        .handle_update(update(22, USER, USER, "private", "/stop"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await[8], "Nothing is running.");
+
+    bridge
+        .handle_update(update(23, USER, USER, "private", "/new"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await[9], "Started a fresh session.");
+    worker.abort();
+}
+
+#[tokio::test]
+async fn restart_resumes_without_duplicate_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("q.sqlite3");
+    let (bridge, tg, oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+
+    // Simulate a previous run: prompt A was submitted and is mid-turn, B is waiting.
+    let s = Store::open(&db).unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha").unwrap().prompt;
+    s.enqueue(31, USER, 310, "beta").unwrap();
+    s.mark_active(a.id, "ses_test").unwrap();
+    s.mark_submitted(a.id).unwrap();
+    fake.prompts
+        .lock()
+        .unwrap()
+        .push((a.oc_message_id.clone(), "alpha".into()));
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/api/session/ses_test/message/{}$",
+            a.oc_message_id
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"data": {"id": a.oc_message_id, "type": "user", "text": "alpha", "time": {"created": 1}}}),
+        ))
+        .mount(&oc)
+        .await;
+    assert_eq!(s.get(store::KEY_SESSION).unwrap().as_deref(), Some("ses_test"));
+
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || sent_texts(&tg).await.len() == 2).await;
+    assert_eq!(sent_texts(&tg).await, ["answer to alpha", "answer to beta"]);
+    assert_eq!(
+        *fake.prompt_posts.lock().unwrap(),
+        1,
+        "alpha was not posted again; only beta was"
+    );
+    worker.abort();
+}

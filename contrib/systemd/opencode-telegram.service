@@ -1,0 +1,23 @@
+# User service for the OpenCode-Telegram bridge.
+# Install: see README.md ("Run as a user service").
+[Unit]
+Description=OpenCode Telegram bridge
+Documentation=https://github.com/tim-carey-code/opencode-telegram-bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/opencode-telegram run --config %h/.config/opencode-telegram/config.toml
+# Credentials are read from these files (chmod 600) and exposed to the bridge
+# through $CREDENTIALS_DIRECTORY; they never appear in the environment or logs.
+LoadCredential=telegram-bot-token:%h/.config/opencode-telegram/credentials/telegram-bot-token
+LoadCredential=opencode-password:%h/.config/opencode-telegram/credentials/opencode-password
+StateDirectory=opencode-telegram
+Restart=on-failure
+RestartSec=10
+Environment=RUST_LOG=opencode_telegram=info
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

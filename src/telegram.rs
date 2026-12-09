@@ -1,0 +1,287 @@
+//! Telegram Bot API client (long polling) and message helpers.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config::{Secret, TelegramConfig};
+
+/// Telegram's limit for one text message, in UTF-16 code units.
+pub const MAX_MESSAGE_LEN: usize = 4096;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot reach Telegram: {0}")]
+    Transport(String),
+    #[error("Telegram API error {code}: {description}")]
+    Api {
+        code: i64,
+        description: String,
+        retry_after: Option<u64>,
+    },
+}
+
+impl Error {
+    pub fn code(&self) -> Option<i64> {
+        match self {
+            Error::Api { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+}
+
+fn transport(e: reqwest::Error) -> Error {
+    // The request URL contains the bot token, so never let it into an error message.
+    Error::Transport(e.without_url().to_string())
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    api_base: String,
+    token: Secret,
+    poll_timeout: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Update {
+    pub update_id: i64,
+    pub message: Option<Message>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    pub message_id: i64,
+    pub from: Option<User>,
+    pub chat: Chat,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub id: i64,
+    #[serde(default)]
+    pub is_bot: bool,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Envelope<T> {
+    ok: bool,
+    result: Option<T>,
+    error_code: Option<i64>,
+    description: Option<String>,
+    parameters: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookInfo {
+    pub url: String,
+}
+
+impl Client {
+    pub fn new(cfg: &TelegramConfig) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            http,
+            api_base: cfg.api_base.clone(),
+            token: cfg.token.clone(),
+            poll_timeout: cfg.poll_timeout_secs,
+        })
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<T, Error> {
+        let url = format!("{}/bot{}/{}", self.api_base, self.token.expose(), method);
+        let resp = self
+            .http
+            .post(url)
+            .json(&body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(transport)?;
+        let env: Envelope<T> = resp.json().await.map_err(transport)?;
+        if env.ok
+            && let Some(result) = env.result
+        {
+            return Ok(result);
+        }
+        Err(Error::Api {
+            code: env.error_code.unwrap_or(0),
+            description: env.description.unwrap_or_else(|| "unknown error".into()),
+            retry_after: env
+                .parameters
+                .as_ref()
+                .and_then(|p| p.get("retry_after"))
+                .and_then(Value::as_u64),
+        })
+    }
+
+    pub async fn get_me(&self) -> Result<User, Error> {
+        self.call("getMe", json!({}), Duration::from_secs(20)).await
+    }
+
+    pub async fn get_webhook_info(&self) -> Result<WebhookInfo, Error> {
+        self.call("getWebhookInfo", json!({}), Duration::from_secs(20)).await
+    }
+
+    /// Long-poll for message updates after `offset`.
+    pub async fn get_updates(&self, offset: i64) -> Result<Vec<Update>, Error> {
+        let body = json!({
+            "offset": offset,
+            "timeout": self.poll_timeout,
+            "allowed_updates": ["message"],
+        });
+        self.call("getUpdates", body, Duration::from_secs(self.poll_timeout + 15))
+            .await
+    }
+
+    /// Fetch pending updates without waiting (used to skip the backlog on first start).
+    pub async fn get_updates_now(&self, offset: i64) -> Result<Vec<Update>, Error> {
+        let body = json!({ "offset": offset, "timeout": 0, "allowed_updates": ["message"] });
+        self.call("getUpdates", body, Duration::from_secs(20)).await
+    }
+
+    /// Send plain text (no parse mode), split into Telegram-sized messages.
+    /// Retries on flood control.
+    pub async fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), Error> {
+        let chunks = split_message(text, MAX_MESSAGE_LEN);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut body =
+                json!({ "chat_id": chat_id, "text": chunk, "link_preview_options": { "is_disabled": true } });
+            if i == 0
+                && let Some(id) = reply_to
+            {
+                body["reply_parameters"] = json!({ "message_id": id, "allow_sending_without_reply": true });
+            }
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                match self
+                    .call::<Value>("sendMessage", body.clone(), Duration::from_secs(30))
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(Error::Api {
+                        retry_after: Some(s), ..
+                    }) if attempts < 5 => {
+                        tokio::time::sleep(Duration::from_secs(s.min(60))).await;
+                    }
+                    Err(Error::Transport(_)) if attempts < 5 => {
+                        tokio::time::sleep(Duration::from_secs(2 * attempts)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn send_typing(&self, chat_id: i64) {
+        let _ = self
+            .call::<Value>(
+                "sendChatAction",
+                json!({ "chat_id": chat_id, "action": "typing" }),
+                Duration::from_secs(10),
+            )
+            .await;
+    }
+}
+
+/// Split `text` into chunks of at most `limit` UTF-16 code units, preferring
+/// paragraph, then line, then word boundaries. Never splits inside a character.
+pub fn split_message(text: &str, limit: usize) -> Vec<String> {
+    let text = if text.trim().is_empty() { "(empty reply)" } else { text };
+    let mut out = Vec::new();
+    let mut rest = text;
+    while utf16_len(rest) > limit {
+        // Largest byte index whose prefix fits.
+        let mut units = 0;
+        let mut hard = 0;
+        for (i, ch) in rest.char_indices() {
+            if units + ch.len_utf16() > limit {
+                break;
+            }
+            units += ch.len_utf16();
+            hard = i + ch.len_utf8();
+        }
+        let window = &rest[..hard];
+        let cut = ["\n\n", "\n", " "]
+            .iter()
+            .filter_map(|sep| window.rfind(sep).map(|i| i + sep.len()))
+            .find(|&i| i > hard / 2)
+            .unwrap_or(hard);
+        let (head, tail) = rest.split_at(cut);
+        let head = head.trim_end();
+        if !head.is_empty() {
+            out.push(head.to_string());
+        }
+        rest = tail.trim_start_matches(['\n', ' ']);
+    }
+    if !rest.trim().is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_text_is_one_chunk() {
+        assert_eq!(split_message("hello", 4096), vec!["hello"]);
+        assert_eq!(split_message("  ", 4096), vec!["(empty reply)"]);
+    }
+
+    #[test]
+    fn splits_on_paragraphs_and_respects_limit() {
+        let para = "word ".repeat(300); // 1500 chars
+        let text = format!("{para}\n\n{para}\n\n{para}\n\n{para}");
+        let chunks = split_message(&text, 4096);
+        assert!(chunks.len() >= 2);
+        assert!(chunks.iter().all(|c| utf16_len(c) <= 4096));
+        let joined: String = chunks.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let original: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(joined, original, "no words lost");
+    }
+
+    #[test]
+    fn hard_splits_long_words_without_breaking_chars() {
+        let text = "é".repeat(5000) + &"😀".repeat(3000);
+        let chunks = split_message(&text, 4096);
+        assert!(chunks.iter().all(|c| utf16_len(c) <= 4096));
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn update_parsing() {
+        let raw = r#"[{"update_id":5,"message":{"message_id":9,"from":{"id":42,"is_bot":false,"first_name":"T"},"chat":{"id":42,"type":"private"},"date":1,"text":"hi"}},{"update_id":6,"edited_message":{}}]"#;
+        let updates: Vec<Update> = serde_json::from_str(raw).unwrap();
+        assert_eq!(updates.len(), 2);
+        let m = updates[0].message.as_ref().unwrap();
+        assert_eq!(m.chat.kind, "private");
+        assert_eq!(m.from.as_ref().unwrap().id, 42);
+        assert!(updates[1].message.is_none());
+    }
+}

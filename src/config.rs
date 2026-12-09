@@ -1,0 +1,461 @@
+//! Configuration loading.
+//!
+//! Non-secret settings live in a TOML file. The Telegram bot token and the
+//! OpenCode password are read separately, from systemd credentials, environment
+//! variables, or files named in the config, and are wrapped in [`Secret`] so
+//! they never end up in logs or error messages.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::opencode::PermissionRule;
+
+/// Name of the systemd credential (or file in `$CREDENTIALS_DIRECTORY`) holding the bot token.
+pub const BOT_TOKEN_CREDENTIAL: &str = "telegram-bot-token";
+/// Name of the systemd credential holding the OpenCode server password.
+pub const OPENCODE_PASSWORD_CREDENTIAL: &str = "opencode-password";
+/// Environment variable fallback for the bot token.
+pub const BOT_TOKEN_ENV: &str = "OPENCODE_TELEGRAM_BOT_TOKEN";
+/// Environment variable fallback for the OpenCode password (the same name the OpenCode CLI uses).
+pub const OPENCODE_PASSWORD_ENV: &str = "OPENCODE_PASSWORD";
+
+/// A credential that redacts itself in `Debug` and `Display`.
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    telegram: TelegramFile,
+    opencode: OpenCodeFile,
+    #[serde(default)]
+    storage: StorageFile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelegramFile {
+    allowed_user_id: i64,
+    #[serde(default = "default_api_base")]
+    api_base: String,
+    #[serde(default = "default_poll_timeout")]
+    poll_timeout_secs: u64,
+    token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeFile {
+    #[serde(default = "default_opencode_url")]
+    url: String,
+    #[serde(default = "default_username")]
+    username: String,
+    password_file: Option<PathBuf>,
+    project_dir: PathBuf,
+    #[serde(default = "default_agent")]
+    agent: String,
+    model: Option<ModelFile>,
+    #[serde(default = "default_btw")]
+    btw_during_turn: bool,
+    permissions: Option<Vec<PermissionRule>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelFile {
+    provider_id: String,
+    id: String,
+    variant: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StorageFile {
+    database: Option<PathBuf>,
+}
+
+fn default_api_base() -> String {
+    "https://api.telegram.org".into()
+}
+fn default_poll_timeout() -> u64 {
+    30
+}
+/// `opencode` service default port for the latest/dev/beta/next channels (0xC0DE).
+fn default_opencode_url() -> String {
+    "http://127.0.0.1:49374".into()
+}
+fn default_username() -> String {
+    "opencode".into()
+}
+fn default_agent() -> String {
+    "plan".into()
+}
+fn default_btw() -> bool {
+    true
+}
+
+/// The rules applied on top of the agent's own permissions when the bridge
+/// creates its session. Nobody is at a terminal to answer an `ask`, so every
+/// restricted action is a hard `deny`.
+pub fn default_permissions() -> Vec<PermissionRule> {
+    ["edit", "shell", "external_directory", "question"]
+        .into_iter()
+        .map(|action| PermissionRule {
+            action: action.into(),
+            resource: "*".into(),
+            effect: "deny".into(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub telegram: TelegramConfig,
+    pub opencode: OpenCodeConfig,
+    pub database: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelegramConfig {
+    pub token: Secret,
+    pub allowed_user_id: i64,
+    pub api_base: String,
+    pub poll_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenCodeConfig {
+    pub url: String,
+    pub username: String,
+    pub password: Option<Secret>,
+    pub project_dir: PathBuf,
+    pub agent: String,
+    pub model: Option<ModelRef>,
+    pub btw_during_turn: bool,
+    pub permissions: Vec<PermissionRule>,
+}
+
+/// Where credentials come from. Abstracted so tests don't touch the real environment.
+pub trait CredentialSource {
+    fn env(&self, key: &str) -> Option<String>;
+}
+
+pub struct ProcessEnv;
+
+impl CredentialSource for ProcessEnv {
+    fn env(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+}
+
+pub fn default_config_path(env: &dyn CredentialSource) -> PathBuf {
+    if let Some(dir) = env.env("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("opencode-telegram/config.toml");
+    }
+    let home = env.env("HOME").unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".config/opencode-telegram/config.toml")
+}
+
+fn default_database_path(env: &dyn CredentialSource) -> PathBuf {
+    if let Some(dir) = env.env("STATE_DIRECTORY").filter(|v| !v.is_empty()) {
+        // systemd's StateDirectory= may list several, colon separated.
+        let first = dir.split(':').next().unwrap_or(&dir).to_string();
+        return PathBuf::from(first).join("queue.sqlite3");
+    }
+    if let Some(dir) = env.env("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("opencode-telegram/queue.sqlite3");
+    }
+    let home = env.env("HOME").unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".local/state/opencode-telegram/queue.sqlite3")
+}
+
+fn expand_home(path: &Path, env: &dyn CredentialSource) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = env.env("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn read_secret_file(path: &Path, what: &str) -> Result<Secret> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("cannot read {what} from {}", path.display()))?;
+    let value = raw.trim();
+    if value.is_empty() {
+        bail!("{what} file {} is empty", path.display());
+    }
+    Ok(Secret::new(value))
+}
+
+/// Resolve one credential: systemd credential, then environment variable, then a configured file.
+fn resolve_secret(
+    env: &dyn CredentialSource,
+    credential: &str,
+    env_key: &str,
+    file: Option<&Path>,
+    what: &str,
+) -> Result<Option<Secret>> {
+    if let Some(dir) = env.env("CREDENTIALS_DIRECTORY").filter(|v| !v.is_empty()) {
+        let path = Path::new(&dir).join(credential);
+        if path.exists() {
+            return read_secret_file(&path, what).map(Some);
+        }
+    }
+    if let Some(value) = env.env(env_key) {
+        let value = value.trim().to_string();
+        if value.is_empty() {
+            bail!("{env_key} is set but empty");
+        }
+        return Ok(Some(Secret::new(value)));
+    }
+    if let Some(file) = file {
+        let file = expand_home(file, env);
+        return read_secret_file(&file, what).map(Some);
+    }
+    Ok(None)
+}
+
+fn check_loopback(url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).with_context(|| format!("opencode.url {url:?} is not a valid URL"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        bail!("opencode.url must use http or https");
+    }
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback(),
+        None => false,
+    };
+    if !loopback {
+        bail!(
+            "opencode.url must point at a loopback address (127.0.0.1, ::1 or localhost); the bridge only talks to a local OpenCode service"
+        );
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn load(path: &Path, env: &dyn CredentialSource) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
+        Self::parse(&text, env)
+    }
+
+    pub fn parse(text: &str, env: &dyn CredentialSource) -> Result<Self> {
+        let file: FileConfig = toml::from_str(text).context("invalid config file")?;
+
+        if file.telegram.allowed_user_id <= 0 {
+            bail!("telegram.allowed_user_id must be your positive numeric Telegram user ID");
+        }
+        if !(1..=50).contains(&file.telegram.poll_timeout_secs) {
+            bail!("telegram.poll_timeout_secs must be between 1 and 50");
+        }
+        check_loopback(&file.opencode.url)?;
+
+        let project_dir = expand_home(&file.opencode.project_dir, env);
+        if !project_dir.is_absolute() {
+            bail!("opencode.project_dir must be an absolute path");
+        }
+        if file.opencode.agent.trim().is_empty() {
+            bail!("opencode.agent must not be empty");
+        }
+
+        let token = resolve_secret(
+            env,
+            BOT_TOKEN_CREDENTIAL,
+            BOT_TOKEN_ENV,
+            file.telegram.token_file.as_deref(),
+            "Telegram bot token",
+        )?
+        .with_context(|| {
+            format!(
+                "no Telegram bot token: provide the systemd credential {BOT_TOKEN_CREDENTIAL}, set {BOT_TOKEN_ENV}, or set telegram.token_file"
+            )
+        })?;
+        if !token.expose().contains(':') {
+            bail!("the Telegram bot token does not look like a bot token (expected <id>:<secret>)");
+        }
+
+        let password = resolve_secret(
+            env,
+            OPENCODE_PASSWORD_CREDENTIAL,
+            OPENCODE_PASSWORD_ENV,
+            file.opencode.password_file.as_deref(),
+            "OpenCode password",
+        )?;
+
+        let database = match file.storage.database {
+            Some(p) => expand_home(&p, env),
+            None => default_database_path(env),
+        };
+
+        Ok(Config {
+            telegram: TelegramConfig {
+                token,
+                allowed_user_id: file.telegram.allowed_user_id,
+                api_base: file.telegram.api_base.trim_end_matches('/').to_string(),
+                poll_timeout_secs: file.telegram.poll_timeout_secs,
+            },
+            opencode: OpenCodeConfig {
+                url: file.opencode.url.trim_end_matches('/').to_string(),
+                username: file.opencode.username,
+                password,
+                project_dir,
+                agent: file.opencode.agent,
+                model: file.opencode.model.map(|m| ModelRef {
+                    provider_id: m.provider_id,
+                    id: m.id,
+                    variant: m.variant,
+                }),
+                btw_during_turn: file.opencode.btw_during_turn,
+                permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
+            },
+            database,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct FakeEnv(HashMap<&'static str, String>);
+
+    impl CredentialSource for FakeEnv {
+        fn env(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    fn env(pairs: &[(&'static str, &str)]) -> FakeEnv {
+        FakeEnv(pairs.iter().map(|(k, v)| (*k, v.to_string())).collect())
+    }
+
+    const MINIMAL: &str = r#"
+        [telegram]
+        allowed_user_id = 42
+
+        [opencode]
+        project_dir = "/srv/project"
+    "#;
+
+    #[test]
+    fn minimal_config_uses_defaults() {
+        let cfg = Config::parse(MINIMAL, &env(&[(BOT_TOKEN_ENV, "123:abc"), ("HOME", "/home/u")])).unwrap();
+        assert_eq!(cfg.telegram.allowed_user_id, 42);
+        assert_eq!(cfg.opencode.url, "http://127.0.0.1:49374");
+        assert_eq!(cfg.opencode.username, "opencode");
+        assert_eq!(cfg.opencode.agent, "plan");
+        assert!(cfg.opencode.password.is_none());
+        assert!(cfg.opencode.btw_during_turn);
+        assert_eq!(
+            cfg.database,
+            PathBuf::from("/home/u/.local/state/opencode-telegram/queue.sqlite3")
+        );
+        let actions: Vec<_> = cfg.opencode.permissions.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(actions, ["edit", "shell", "external_directory", "question"]);
+        assert!(cfg.opencode.permissions.iter().all(|r| r.effect == "deny"));
+    }
+
+    #[test]
+    fn systemd_credentials_take_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(BOT_TOKEN_CREDENTIAL), "999:from-cred\n").unwrap();
+        std::fs::write(dir.path().join(OPENCODE_PASSWORD_CREDENTIAL), "pw\n").unwrap();
+        let e = env(&[
+            ("CREDENTIALS_DIRECTORY", dir.path().to_str().unwrap()),
+            (BOT_TOKEN_ENV, "123:from-env"),
+            ("STATE_DIRECTORY", "/var/lib/x"),
+        ]);
+        let cfg = Config::parse(MINIMAL, &e).unwrap();
+        assert_eq!(cfg.telegram.token.expose(), "999:from-cred");
+        assert_eq!(cfg.opencode.password.unwrap().expose(), "pw");
+        assert_eq!(cfg.database, PathBuf::from("/var/lib/x/queue.sqlite3"));
+    }
+
+    #[test]
+    fn missing_token_is_reported_without_values() {
+        let err = Config::parse(MINIMAL, &env(&[])).unwrap_err().to_string();
+        assert!(err.contains("no Telegram bot token"), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_loopback_url() {
+        let text = MINIMAL.replace("[opencode]", "[opencode]\nurl = \"http://10.0.0.5:4096\"");
+        let err = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("loopback"), "{err}");
+        for ok in ["http://localhost:1", "http://[::1]:2", "http://127.0.0.2:3"] {
+            let text = MINIMAL.replace("[opencode]", &format!("[opencode]\nurl = \"{ok}\""));
+            Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_relative_project_dir_and_bad_user() {
+        let text = MINIMAL.replace("/srv/project", "relative/dir");
+        assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
+        let text = MINIMAL.replace("42", "0");
+        assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let text = include_str!("../examples/config.example.toml");
+        let cfg = Config::parse(text, &env(&[(BOT_TOKEN_ENV, "1:a"), ("HOME", "/h")])).unwrap();
+        assert_eq!(cfg.opencode.permissions, default_permissions());
+    }
+
+    #[test]
+    fn secret_never_prints() {
+        let s = Secret::new("123:supersecret");
+        assert!(!format!("{s:?} {s}").contains("supersecret"));
+        let cfg = Config::parse(MINIMAL, &env(&[(BOT_TOKEN_ENV, "123:supersecret")])).unwrap();
+        assert!(!format!("{cfg:?}").contains("supersecret"));
+    }
+
+    #[test]
+    fn custom_permissions_and_model() {
+        let text = format!(
+            "{MINIMAL}\n[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude\"\n\n[[opencode.permissions]]\naction = \"edit\"\nresource = \"*\"\neffect = \"deny\"\n"
+        );
+        let cfg = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
+        assert_eq!(cfg.opencode.permissions.len(), 1);
+        assert_eq!(cfg.opencode.model.unwrap().provider_id, "anthropic");
+    }
+}

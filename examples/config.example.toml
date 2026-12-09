@@ -1,0 +1,66 @@
+# opencode-telegram configuration.
+# Copy to ~/.config/opencode-telegram/config.toml and fill in the placeholders.
+# Do not put credentials in this file; see "Credentials" in README.md.
+
+[telegram]
+# Your numeric Telegram user ID (ask @userinfobot). Only this user, in a private
+# chat with the bot, is accepted. Everything else is ignored.
+allowed_user_id = 123456789
+# Long-polling timeout in seconds (1-50).
+poll_timeout_secs = 30
+# Optional: read the bot token from this file instead of a systemd credential
+# or the OPENCODE_TELEGRAM_BOT_TOKEN environment variable. Keep it chmod 600.
+# token_file = "~/.config/opencode-telegram/credentials/telegram-bot-token"
+
+[opencode]
+# The local OpenCode V2 service. Must be a loopback address.
+# 49374 (0xC0DE) is the default port of `opencode` service mode.
+url = "http://127.0.0.1:49374"
+# Basic auth username; OpenCode uses "opencode".
+username = "opencode"
+# Optional: read the password from this file instead of a systemd credential
+# or the OPENCODE_PASSWORD environment variable.
+# password_file = "~/.config/opencode-telegram/credentials/opencode-password"
+
+# The project the session is pinned to (absolute path).
+project_dir = "/home/YOU/Projects/YOUR-PROJECT"
+# Agent for the bridge's session. "plan" is OpenCode's read-only agent.
+agent = "plan"
+# Optional model override:
+# [opencode.model]
+# provider_id = "anthropic"
+# id = "MODEL-ID"
+
+# Allow /btw while a turn is running. The installed OpenCode answers
+# /api/session/{id}/generate from committed history without touching the turn;
+# set to false if your version can't, and /btw will say it is unavailable
+# while a turn runs.
+btw_during_turn = true
+
+# Session permission rules, applied on top of the agent's own rules.
+# Nobody can answer an "ask" from Telegram, so restrictions are hard denies.
+# These are the defaults; uncomment to override (the whole list is replaced).
+# [[opencode.permissions]]
+# action = "edit"
+# resource = "*"
+# effect = "deny"
+#
+# [[opencode.permissions]]
+# action = "shell"
+# resource = "*"
+# effect = "deny"
+#
+# [[opencode.permissions]]
+# action = "external_directory"
+# resource = "*"
+# effect = "deny"
+#
+# [[opencode.permissions]]
+# action = "question"
+# resource = "*"
+# effect = "deny"
+
+[storage]
+# SQLite queue. Defaults to $STATE_DIRECTORY/queue.sqlite3 under systemd,
+# otherwise ~/.local/state/opencode-telegram/queue.sqlite3.
+# database = "~/.local/state/opencode-telegram/queue.sqlite3"

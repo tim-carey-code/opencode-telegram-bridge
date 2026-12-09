@@ -1,0 +1,452 @@
+//! Minimal client for the OpenCode V2 HTTP API (`/api/...`).
+//!
+//! Endpoints and shapes follow the OpenCode protocol OpenAPI document
+//! (https://opencode.ai/docs/openapi.json). Only the operations the bridge needs
+//! are covered.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{ModelRef, OpenCodeConfig, Secret};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRule {
+    pub action: String,
+    pub resource: String,
+    pub effect: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The service could not be reached or the connection broke. Worth retrying.
+    #[error("cannot reach OpenCode: {0}")]
+    Transport(String),
+    /// The service answered with an error status.
+    #[error("OpenCode returned HTTP {status}: {tag}: {message}")]
+    Api { status: u16, tag: String, message: String },
+    #[error("unexpected response from OpenCode: {0}")]
+    Decode(String),
+}
+
+impl Error {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.status() == Some(404)
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.status() == Some(401)
+    }
+
+    /// Transport failures and 5xx answers may clear up on their own.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Transport(_) => true,
+            Error::Api { status, .. } => *status >= 500 || *status == 429,
+            Error::Decode(_) => false,
+        }
+    }
+}
+
+fn transport(e: reqwest::Error) -> Error {
+    // reqwest errors can include the URL but never the Authorization header.
+    Error::Transport(e.without_url().to_string())
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base: String,
+    username: String,
+    password: Option<Secret>,
+    directory: String,
+}
+
+/// A message from `GET /api/session/{id}/message`, reduced to what the bridge reads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub content: Vec<Value>,
+    /// `succeeded`, `failed` or `interrupted` on `idle` messages.
+    pub outcome: Option<String>,
+    pub error: Option<Value>,
+}
+
+impl Message {
+    /// The text parts of an assistant message, joined.
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MessagePage {
+    data: Vec<Message>,
+    cursor: Cursor,
+}
+
+#[derive(Debug, Deserialize)]
+struct Cursor {
+    next: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentInfo {
+    pub id: String,
+}
+
+impl Client {
+    pub fn new(cfg: &OpenCodeConfig) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            // Loopback only: never route through a proxy from the environment.
+            .no_proxy()
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            http,
+            base: cfg.url.clone(),
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            directory: cfg.project_dir.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut req = self.http.request(method, format!("{}{}", self.base, path));
+        if let Some(pw) = &self.password {
+            req = req.basic_auth(&self.username, Some(pw.expose()));
+        }
+        req
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder, timeout: Duration) -> Result<reqwest::Response, Error> {
+        let resp = req.timeout(timeout).send().await.map_err(transport)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Err(Error::Api {
+            status: status.as_u16(),
+            tag: body.get("_tag").and_then(Value::as_str).unwrap_or("Error").to_string(),
+            message: body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("(no message)")
+                .chars()
+                .take(300)
+                .collect(),
+        })
+    }
+
+    async fn json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<T, Error> {
+        let resp = self.send(req, timeout).await?;
+        resp.json::<T>()
+            .await
+            .map_err(|e| Error::Decode(e.without_url().to_string()))
+    }
+
+    const SHORT: Duration = Duration::from_secs(30);
+
+    /// `GET /api/agent` in the project directory. Checks auth, the directory and the agent list in one call.
+    pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Vec<AgentInfo>,
+        }
+        let req = self
+            .request(reqwest::Method::GET, "/api/agent")
+            .query(&[("location[directory]", self.directory.as_str())]);
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// `POST /api/session` pinned to the project directory. Passing `id` makes retries safe.
+    pub async fn create_session(
+        &self,
+        id: &str,
+        title: &str,
+        agent: &str,
+        model: Option<&ModelRef>,
+        permissions: &[PermissionRule],
+    ) -> Result<SessionInfo, Error> {
+        let mut body = json!({
+            "id": id,
+            "title": title,
+            "agent": agent,
+            "location": { "directory": self.directory },
+            "permissions": permissions,
+            "metadata": { "createdBy": "opencode-telegram" },
+        });
+        if let Some(m) = model {
+            let mut model = json!({ "id": m.id, "providerID": m.provider_id });
+            if let Some(v) = &m.variant {
+                model["variant"] = json!(v);
+            }
+            body["model"] = model;
+        }
+        #[derive(Deserialize)]
+        struct R {
+            data: SessionInfo,
+        }
+        let req = self.request(reqwest::Method::POST, "/api/session").json(&body);
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    pub async fn get_session(&self, session: &str) -> Result<SessionInfo, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: SessionInfo,
+        }
+        let req = self.request(reqwest::Method::GET, &format!("/api/session/{session}"));
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// `POST /api/session/{id}/prompt`. The message `id` makes the call idempotent.
+    /// `delivery: queue` never steers into a turn that is already running.
+    pub async fn prompt(&self, session: &str, message_id: &str, text: &str) -> Result<(), Error> {
+        let body = json!({
+            "id": message_id,
+            "text": text,
+            "delivery": "queue",
+            "metadata": { "source": "telegram" },
+        });
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/prompt"))
+            .json(&body);
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `GET /api/session/{id}/message/{messageID}`; `None` when the message isn't in history (yet).
+    pub async fn get_message(&self, session: &str, message_id: &str) -> Result<Option<Message>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Message,
+        }
+        let req = self.request(
+            reqwest::Method::GET,
+            &format!("/api/session/{session}/message/{message_id}"),
+        );
+        match self.json::<R>(req, Self::SHORT).await {
+            Ok(r) => Ok(Some(r.data)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The messages that follow `message_id`, oldest first. `None` when `message_id`
+    /// is not in the session history (for example, still waiting in the inbox).
+    pub async fn messages_after(&self, session: &str, message_id: &str) -> Result<Option<Vec<Message>>, Error> {
+        const PAGE: &str = "50";
+        const MAX_PAGES: usize = 40;
+        let mut newer: Vec<Message> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let path = format!("/api/session/{session}/message");
+            let req = match &cursor {
+                None => self
+                    .request(reqwest::Method::GET, &path)
+                    .query(&[("order", "desc"), ("limit", PAGE)]),
+                Some(c) => self
+                    .request(reqwest::Method::GET, &path)
+                    .query(&[("cursor", c.as_str()), ("limit", PAGE)]),
+            };
+            let page: MessagePage = self.json(req, Self::SHORT).await?;
+            for m in page.data {
+                if m.id == message_id {
+                    newer.reverse();
+                    return Ok(Some(newer));
+                }
+                newer.push(m);
+            }
+            match page.cursor.next {
+                Some(c) => cursor = Some(c),
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// `GET /api/session/active`: whether this session's agent is running right now.
+    pub async fn is_running(&self, session: &str) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: serde_json::Map<String, Value>,
+        }
+        let req = self.request(reqwest::Method::GET, "/api/session/active");
+        Ok(self.json::<R>(req, Self::SHORT).await?.data.contains_key(session))
+    }
+
+    /// `POST /api/experimental/session/{id}/wait`: returns once the agent is idle,
+    /// or with a timeout error after `timeout`.
+    pub async fn wait_idle(&self, session: &str, timeout: Duration) -> Result<(), Error> {
+        let req = self.request(
+            reqwest::Method::POST,
+            &format!("/api/experimental/session/{session}/wait"),
+        );
+        self.send(req, timeout).await.map(|_| ())
+    }
+
+    /// `POST /api/session/{id}/interrupt`. Returns whether a running turn was stopped.
+    pub async fn interrupt(&self, session: &str) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            interrupted: bool,
+        }
+        let req = self.request(reqwest::Method::POST, &format!("/api/session/{session}/interrupt"));
+        Ok(self.json::<R>(req, Self::SHORT).await?.interrupted)
+    }
+
+    /// `POST /api/session/{id}/generate`: transient text from the session's context,
+    /// without adding anything to its history.
+    pub async fn generate(&self, session: &str, prompt: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Data {
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct R {
+            data: Data,
+        }
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/generate"))
+            .json(&json!({ "prompt": prompt }));
+        Ok(self.json::<R>(req, Duration::from_secs(600)).await?.data.text)
+    }
+}
+
+/// The outcome of one turn, read from the messages after the user's prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnResult {
+    pub outcome: String,
+    pub text: String,
+    pub error: Option<String>,
+}
+
+/// Find the end of the turn that answered our prompt. `after` is every message
+/// after the prompt, oldest first. Returns `None` while the turn is still going.
+pub fn turn_result(after: &[Message]) -> Option<TurnResult> {
+    let mut last_text = String::new();
+    for m in after {
+        match m.kind.as_str() {
+            // A prompt from another client may be steered into the same turn; the next idle
+            // marker still ends the execution that handled ours.
+            "user" => last_text.clear(),
+            "assistant" => {
+                let t = m.text();
+                if !t.trim().is_empty() {
+                    last_text = t;
+                }
+            }
+            "idle" => {
+                return Some(TurnResult {
+                    outcome: m.outcome.clone().unwrap_or_else(|| "succeeded".into()),
+                    text: last_text,
+                    error: m.error.as_ref().map(describe_error),
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn describe_error(v: &Value) -> String {
+    v.get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| v.get("_tag").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "unknown error".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(v: Value) -> Message {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn turn_result_waits_for_idle() {
+        let after = vec![msg(
+            json!({"id":"msg_a","type":"assistant","content":[{"type":"text","text":"partial"}]}),
+        )];
+        assert_eq!(turn_result(&after), None);
+    }
+
+    #[test]
+    fn turn_result_takes_last_assistant_text() {
+        let after = vec![
+            msg(
+                json!({"id":"m1","type":"assistant","content":[{"type":"reasoning","text":"hmm"},{"type":"text","text":"Let me look."},{"type":"tool","name":"read"}]}),
+            ),
+            msg(json!({"id":"m2","type":"assistant","content":[{"type":"tool","name":"grep"}]})),
+            msg(
+                json!({"id":"m3","type":"assistant","content":[{"type":"text","text":"Final "},{"type":"text","text":"answer."}]}),
+            ),
+            msg(json!({"id":"m4","type":"idle","outcome":"succeeded"})),
+        ];
+        let r = turn_result(&after).unwrap();
+        assert_eq!(r.outcome, "succeeded");
+        assert_eq!(r.text, "Final answer.");
+        assert_eq!(r.error, None);
+    }
+
+    #[test]
+    fn turn_result_reports_interruption_and_errors() {
+        let after = vec![
+            msg(json!({"id":"m1","type":"assistant","content":[{"type":"text","text":"Half"}]})),
+            msg(
+                json!({"id":"m2","type":"idle","outcome":"failed","error":{"_tag":"ProviderError","message":"rate limited"}}),
+            ),
+        ];
+        let r = turn_result(&after).unwrap();
+        assert_eq!(r.outcome, "failed");
+        assert_eq!(r.text, "Half");
+        assert_eq!(r.error.as_deref(), Some("rate limited"));
+    }
+
+    #[test]
+    fn turn_result_ignores_text_before_a_steered_user_message() {
+        let after = vec![
+            msg(json!({"id":"m1","type":"assistant","content":[{"type":"text","text":"old"}]})),
+            msg(json!({"id":"m2","type":"user","text":"next"})),
+            msg(json!({"id":"m3","type":"idle","outcome":"succeeded"})),
+        ];
+        assert_eq!(turn_result(&after).unwrap().text, "");
+    }
+
+    #[test]
+    fn message_decodes_unknown_kinds() {
+        let m = msg(json!({"id":"x","type":"agent-switched","agent":"plan","time":{"created":1}}));
+        assert_eq!(m.kind, "agent-switched");
+        assert_eq!(m.text(), "");
+    }
+}
