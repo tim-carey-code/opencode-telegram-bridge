@@ -56,6 +56,7 @@ Reply to one of the bot's answers to continue that answer's session.";
 mod cards;
 mod close;
 mod commands;
+mod deliver;
 mod mode;
 mod progress;
 
@@ -1105,6 +1106,10 @@ impl Bridge {
                 .finish(p.id, State::Cancelled, Some("sender no longer allowed"))?;
             return Ok(());
         };
+        if let Some(saved) = self.saved_answer(&p) {
+            // The turn finished before a restart; only delivery is left.
+            return self.deliver(&p, &saved).await;
+        }
         if !who.is_owner() && p.state == State::Queued {
             // The owner may have narrowed this admin's providers since the session got its model.
             let dir = self.current_dir(&who)?;
@@ -1183,21 +1188,17 @@ impl Bridge {
         if others_busy || current != session {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
-        let sent = self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
-        self.store.record_replies(
-            p.chat_id,
-            &sent,
-            &session,
-            p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
-        )?;
-        let state = if result.outcome == "failed" {
-            State::Failed
-        } else {
-            State::Done
+        let saved = deliver::Saved {
+            text,
+            failed: result.outcome == "failed",
+            error: result.error.clone(),
+            session: session.clone(),
+            user: p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
         };
-        self.store.finish(p.id, state, result.error.as_deref())?;
-        info!(prompt = p.id, outcome = %result.outcome, "prompt finished");
-        Ok(())
+        // Save before sending, so a restart resumes delivery instead of running or sending it again.
+        self.save_answer(&p, &saved)?;
+        info!(prompt = p.id, outcome = %result.outcome, "turn finished");
+        self.deliver(&p, &saved).await
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.

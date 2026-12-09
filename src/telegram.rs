@@ -232,38 +232,53 @@ impl Client {
         Ok(sent)
     }
 
+    /// The pieces `send_markdown` sends for `text`: each fits one Telegram message once rendered, with
+    /// code fences closed and reopened across pieces. Deterministic, so a reply cut off by a restart can
+    /// be resumed at the first piece not yet sent.
+    pub fn markdown_chunks(text: &str) -> Vec<String> {
+        markdown::balance_fences(split_message(text, MARKDOWN_CHUNK_LEN))
+    }
+
     /// Send Markdown (as a model writes it) rendered as Telegram HTML, split into
     /// Telegram-sized messages. A chunk Telegram refuses to parse, or that grows
     /// past the limit once rendered, is sent as plain text instead.
     /// Returns the IDs of the messages sent.
     pub async fn send_markdown(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
         let mut sent = Vec::new();
-        let chunks = markdown::balance_fences(split_message(text, MARKDOWN_CHUNK_LEN));
-        for (i, chunk) in chunks.iter().enumerate() {
-            let reply_to = if i == 0 { reply_to } else { None };
-            let html = markdown::to_telegram_html(chunk);
-            if !html.trim().is_empty() && utf16_len(&html) <= MAX_MESSAGE_LEN {
-                let mut body = self.message_body(chat_id, &html, reply_to);
-                body["parse_mode"] = json!("HTML");
-                match self.send_with_retry(body).await {
-                    Ok(id) => {
-                        sent.push(id);
-                        continue;
-                    }
-                    Err(Error::Api {
-                        code: 400, description, ..
-                    }) => {
-                        tracing::warn!(
-                            "Telegram refused the formatted reply ({description}); sending it as plain text"
-                        );
-                    }
-                    Err(e) => return Err(e),
+        for (i, chunk) in Self::markdown_chunks(text).iter().enumerate() {
+            sent.extend(
+                self.send_markdown_chunk(chat_id, chunk, if i == 0 { reply_to } else { None })
+                    .await?,
+            );
+        }
+        Ok(sent)
+    }
+
+    /// Send one piece from [`Self::markdown_chunks`]; returns the IDs of the messages it took.
+    pub async fn send_markdown_chunk(
+        &self,
+        chat_id: i64,
+        chunk: &str,
+        reply_to: Option<i64>,
+    ) -> Result<Vec<i64>, Error> {
+        let html = markdown::to_telegram_html(chunk);
+        if !html.trim().is_empty() && utf16_len(&html) <= MAX_MESSAGE_LEN {
+            let mut body = self.message_body(chat_id, &html, reply_to);
+            body["parse_mode"] = json!("HTML");
+            match self.send_with_retry(body).await {
+                Ok(id) => return Ok(vec![id]),
+                Err(Error::Api {
+                    code: 400, description, ..
+                }) => {
+                    tracing::warn!("Telegram refused the formatted reply ({description}); sending it as plain text");
                 }
+                Err(e) => return Err(e),
             }
-            for (j, part) in split_message(chunk, MAX_MESSAGE_LEN).iter().enumerate() {
-                let body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
-                sent.push(self.send_with_retry(body).await?);
-            }
+        }
+        let mut sent = Vec::new();
+        for (j, part) in split_message(chunk, MAX_MESSAGE_LEN).iter().enumerate() {
+            let body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
+            sent.push(self.send_with_retry(body).await?);
         }
         Ok(sent)
     }

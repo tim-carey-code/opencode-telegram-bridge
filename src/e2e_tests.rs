@@ -1696,3 +1696,78 @@ async fn quick_turns_get_no_progress_message() {
     worker.abort();
     assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⏳")));
 }
+
+fn long_text(paragraphs: usize) -> String {
+    (0..paragraphs)
+        .map(|i| format!("paragraph {i}: {}", "word ".repeat(700)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[tokio::test]
+async fn a_restart_mid_delivery_resumes_at_the_first_unsent_piece_without_rerunning_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("resume.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    let text = long_text(4);
+    let chunks = crate::telegram::Client::markdown_chunks(&text);
+    assert!(chunks.len() >= 3, "{}", chunks.len());
+
+    // A previous run finished the turn, sent the first piece, and died.
+    let s = Store::open(&db).unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha", "ses_test", USER).unwrap().prompt;
+    s.mark_active(a.id, "ses_test").unwrap();
+    s.mark_submitted(a.id).unwrap();
+    s.set(
+        &format!("answer:{}", a.id),
+        &json!({"text": text, "failed": false, "error": null, "session": "ses_test", "user": USER}).to_string(),
+    )
+    .unwrap();
+    s.set(&format!("answer_sent:{}", a.id), "1").unwrap();
+
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || sent_texts(&tg).await.len() == chunks.len() - 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let sent = sent_texts(&tg).await;
+    assert_eq!(sent.len(), chunks.len() - 1, "pieces 2.. only");
+    assert!(
+        !sent.iter().any(|t| t.contains("paragraph 0:")),
+        "the first piece is not sent again"
+    );
+    assert_eq!(*fake.prompt_posts.lock().unwrap(), 0, "the prompt did not run again");
+    until(async || s.pending().unwrap().is_empty()).await;
+    assert!(
+        s.get(&format!("answer:{}", a.id)).unwrap().is_none(),
+        "saved answer cleaned up"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_delivered_fails_the_prompt_instead_of_stalling_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("dead.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // Telegram refuses every send from now on (the chat was deleted, say).
+    Mock::given(path("/bot123:test-token/sendMessage"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            json!({"ok": false, "error_code": 403, "description": "Forbidden: bot was blocked by the user"}),
+        ))
+        .with_priority(1)
+        .mount(&tg)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&dir.path().join("dead.sqlite3")).unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || s.pending().unwrap().is_empty()).await;
+    worker.abort();
+    assert!(s.get("answer:1").unwrap().is_none());
+}

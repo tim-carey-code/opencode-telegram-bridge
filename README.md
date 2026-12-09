@@ -46,6 +46,13 @@ Each running session uses your model quota at the same time.
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
 
+## Long answers and restarts
+
+A long answer goes out as several messages. The bot saves the finished answer before sending the first one and counts
+the pieces it has sent, so if it restarts partway through it carries on with the next piece instead of running the
+prompt again or repeating what you already got (at most the one piece being sent at that moment can appear twice).
+If Telegram keeps refusing a piece, the prompt is marked failed after four tries and the queue moves on.
+
 ## Live progress
 
 While a turn runs, Telegram shows "typing…". After `opencode.progress_after_secs` (default 10, 0 turns it off) the
