@@ -17,7 +17,7 @@ use crate::telegram::{self, Update};
 pub const COMMANDS: &[(&str, &str)] = &[
     ("ask", "Queue a prompt (handy in groups): /ask <prompt>"),
     ("btw", "Side question from the current context, kept out of history"),
-    ("status", "Is a turn running, and how many prompts are waiting"),
+    ("status", "Turn, queue, project, branch, session, model and bridge info"),
     ("queue", "List the running and waiting prompts"),
     ("cancel", "Drop a waiting prompt: /cancel <n>, or /cancel stuck"),
     ("stop", "Interrupt the current turn: /stop all for every session"),
@@ -48,7 +48,7 @@ const HELP: &str = "Send any text to queue it as a prompt for OpenCode. In a gro
 mention the bot, or reply to one of its messages.\n\n\
 /ask <prompt> - queue a prompt\n\
 /btw <question> - side question from the session's current context; not added to its history\n\
-/status - whether a turn is running and how many prompts are waiting\n\
+/status - turn and queue, then project, branch, session, model and effort, and the bridge's version and uptime\n\
 /queue - list the running and waiting prompts\n\
 /cancel <n> - drop waiting prompt n from /queue; /cancel stuck - drop a running prompt OpenCode is no longer working on\n\
 /stop [all] - interrupt the current session's turn, or every running turn\n\
