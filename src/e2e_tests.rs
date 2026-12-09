@@ -3237,8 +3237,11 @@ async fn a_digest_that_could_not_be_sent_is_retried_and_not_counted_twice() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dg3.sqlite3");
     let (bridge, tg, _oc, _fake) = setup_with(&db, "\n[digest]\ntime = \"00:00\"").await;
-    let now = crate::store::now_ms();
-    let slot = now - now.rem_euclid(86_400_000);
+    // Noon UTC today, so "a few minutes later" never crosses midnight into the next day's slot (it did on CI at 23:55).
+    let real = crate::store::now_ms();
+    let today = real - real.rem_euclid(86_400_000);
+    let now = today + 43_200_000;
+    let slot = today;
     bridge.maybe_send_digest(now).await.unwrap(); // starts the clock
     let store = Store::open(&db).unwrap();
     store.set("digest_last", &(slot - 86_400_000).to_string()).unwrap();
