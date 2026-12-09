@@ -595,6 +595,17 @@ impl Config {
             "OpenCode password",
         )?;
 
+        // OpenCode agents start from "allow everything", so a custom list that does not begin by denying everything
+        // would leave web tools, session search, subagents and more open in every session.
+        if let Some(rules) = &file.opencode.permissions {
+            let first = rules.first();
+            if !first.is_some_and(|r| r.action == "*" && r.resource == "*" && r.effect == "deny") {
+                bail!(
+                    "opencode.permissions must start with a rule that denies everything (action \"*\", resource \"*\", \
+                     effect \"deny\"), then allow back what you need; the built-in list is the safe default"
+                );
+            }
+        }
         let database = match file.storage.database {
             Some(p) => expand_home(&p, env),
             None => default_database_path(env),
@@ -913,10 +924,21 @@ mod tests {
     #[test]
     fn custom_permissions_and_model() {
         let text = format!(
-            "{MINIMAL}\n[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude\"\n\n[[opencode.permissions]]\naction = \"edit\"\nresource = \"*\"\neffect = \"deny\"\n"
+            "{MINIMAL}\n[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude\"\n\n[[opencode.permissions]]\naction = \"*\"\nresource = \"*\"\neffect = \"deny\"\n\n[[opencode.permissions]]\naction = \"read\"\nresource = \"*\"\neffect = \"allow\"\n"
         );
         let cfg = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
-        assert_eq!(cfg.opencode.permissions.len(), 1);
+        assert_eq!(cfg.opencode.permissions.len(), 2);
         assert_eq!(cfg.opencode.model.unwrap().provider_id, "anthropic");
+    }
+
+    #[test]
+    fn a_rule_list_that_does_not_start_by_denying_everything_is_refused() {
+        // The old four-deny list from earlier example configs.
+        let old =
+            format!("{MINIMAL}\n[[opencode.permissions]]\naction = \"edit\"\nresource = \"*\"\neffect = \"deny\"\n");
+        let err = Config::parse(&old, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap_err();
+        assert!(err.to_string().contains("denies everything"), "{err}");
+        let empty = format!("{MINIMAL}\n[opencode]\npermissions = []\n");
+        assert!(Config::parse(&empty, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
     }
 }
