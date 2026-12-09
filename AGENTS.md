@@ -101,7 +101,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `snapshot.files`, each file's SHA-256 and the session's newest message. `/undo` (owner, build session, not busy) only
   proceeds if that message is still the newest, no other bridge prompt or any other OpenCode session in the folder was
   active since the turn started, and every recorded file still hashes the same. The tap re-runs every check under the
-  session lock; an undone turn is marked so it is never offered twice. Don't loosen these checks.
+  session lock; an undone turn is marked so it is never offered twice. OpenCode's file paths are relative to the git work
+  tree's top (`github::top_of`), which can sit above the project folder, so files are hashed from that root; a path that
+  doesn't resolve inside the project folder means no undo. Edits by an editor or by a session in a parent or child folder
+  can't be seen, and the card says so. Don't loosen these checks.
 - **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
   logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
   (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.

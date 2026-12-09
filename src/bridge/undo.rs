@@ -39,6 +39,10 @@ pub(super) struct FileState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TurnRecord {
     pub dir: String,
+    /// The git work tree's top folder: OpenCode's file paths are relative to it, not to `dir`. Empty in records
+    /// made before this was tracked, which are refused.
+    #[serde(default)]
+    pub root: String,
     /// When the turn was handed to OpenCode (epoch ms).
     pub started_ms: i64,
     /// The session's newest message when the turn ended.
@@ -93,6 +97,14 @@ pub(super) fn changed_since(recorded: &[FileState], now: &[FileState]) -> Vec<St
         .collect()
 }
 
+/// Every path, resolved against `root`, lies inside the project folder `dir`.
+fn all_inside(root: &Path, dir: &Path, paths: &[String]) -> bool {
+    let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    paths.iter().all(|p| safe_relative(p) && root.join(p).starts_with(&dir))
+}
+
 const MOVED_ON: &str = "The session has moved on since that turn.";
 
 impl Bridge {
@@ -117,8 +129,17 @@ impl Bridge {
             if paths.is_empty() || paths.len() > MAX_FILES {
                 return Ok(());
             }
-            let files = hash_files(Path::new(&dir), &paths)?;
+            // OpenCode reports paths relative to the git work tree's top, which can sit above the project folder.
+            let root = crate::github::top_of(Path::new(&dir))
+                .await
+                .unwrap_or_else(|_| std::path::PathBuf::from(&dir));
+            if !all_inside(&root, Path::new(&dir), &paths) {
+                tracing::warn!("a turn's files do not resolve inside the project folder; /undo not offered");
+                return Ok(());
+            }
+            let files = hash_files(&root, &paths)?;
             let record = TurnRecord {
+                root: root.to_string_lossy().into_owned(),
                 dir,
                 started_ms,
                 last_message_id: last.id.clone(),
@@ -190,9 +211,18 @@ impl Bridge {
         {
             return Err("Another OpenCode session in this folder was active since this turn started, so its changes could be mixed in. Not undoing.".into());
         }
+        if record.root.is_empty()
+            || !all_inside(
+                Path::new(&record.root),
+                Path::new(&record.dir),
+                &record.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+            )
+        {
+            return Err("I can't tell where that turn's files are on disk. Not undoing.".into());
+        }
         // Every file still exactly as the turn left it.
         let paths: Vec<String> = record.files.iter().map(|f| f.path.clone()).collect();
-        let now = hash_files(Path::new(&record.dir), &paths).map_err(|e| internal(&e))?;
+        let now = hash_files(Path::new(&record.root), &paths).map_err(|e| internal(&e))?;
         let changed = changed_since(&record.files, &now);
         if !changed.is_empty() {
             let dir = &record.dir;
@@ -232,7 +262,8 @@ impl Bridge {
         let text = format!(
             "Undo the last turn of {label}?\nThese files go back to how they were before that turn (files it created are \
              removed, files it deleted come back):\n{}\n\nThe turn (your prompt and the answer) is removed from the session. \
-             I checked that nothing else touched them since. This can't be undone.",
+             I checked that nothing else touched them since, but I can't see edits made by an editor or by an OpenCode \
+             session in a parent or child folder during the turn: those would be reverted too. This can't be undone.",
             lines.join("\n")
         );
         let rows: Vec<Vec<Button>> = vec![vec![
@@ -352,5 +383,39 @@ mod tests {
             assert!(hash_files(d.path(), &[bad.to_string()]).is_err(), "{bad}");
         }
         assert!(hash_files(d.path(), &["ok/file.txt".to_string()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_project_in_a_subfolder_of_a_repo_resolves_paths_from_the_repo_root() {
+        let d = dir_with(&[("sub/proj/a.txt", "one"), ("other/b.txt", "two")]);
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(d.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q"]);
+        let proj = d.path().join("sub/proj");
+        let root = crate::github::top_of(&proj).await.unwrap();
+        assert_eq!(root.canonicalize().unwrap(), d.path().canonicalize().unwrap());
+        // OpenCode reports "sub/proj/a.txt", relative to the repo root, not to the project folder.
+        let paths = vec!["sub/proj/a.txt".to_string()];
+        assert!(all_inside(&root, &proj, &paths));
+        let before = hash_files(&root, &paths).unwrap();
+        assert_ne!(before[0].hash, "-", "the file is found, not treated as absent");
+        // Resolved against the project folder it would look absent, and never match.
+        assert_eq!(hash_files(&proj, &paths).unwrap()[0].hash, "-");
+        std::fs::write(proj.join("a.txt"), "edited").unwrap();
+        assert_eq!(
+            changed_since(&before, &hash_files(&root, &paths).unwrap()),
+            ["sub/proj/a.txt"]
+        );
+        // A path in another part of the repo is outside the project: refused.
+        assert!(!all_inside(&root, &proj, &["other/b.txt".to_string()]));
+        assert!(!all_inside(&root, &proj, &["../x".to_string()]));
     }
 }
