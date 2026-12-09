@@ -1,1 +1,129 @@
 # opencode-telegram-bridge
+
+A small Rust program that lets you send prompts to [OpenCode](https://opencode.ai) from a private Telegram bot.
+It runs on the same Linux machine as the OpenCode V2 service, talks to it over loopback, and keeps one
+dedicated, persistent session pinned to a configured project directory.
+
+- Long polling only, so there is no public listener.
+- Only your numeric Telegram user ID, in a private chat with the bot, is accepted. Groups and other users are ignored.
+- Every prompt is written to a local SQLite queue before it is acknowledged. One worker submits prompts in arrival
+  order, one turn at a time. Each prompt carries a stable OpenCode message ID, so retries and restarts never submit
+  it twice.
+
+## Telegram commands
+
+| Input | Behaviour |
+| --- | --- |
+| Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
+| `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
+| `/status` | Whether a turn is running and how many prompts are waiting. |
+| `/stop` | Interrupts the current turn. The next queued prompt starts once OpenCode records the turn's end. |
+| `/new` | Starts a fresh session, only when the bridge is idle and the queue is empty. |
+| `/queue` | Lists the running prompt and the waiting ones, numbered. |
+| `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
+| `/retry` | Queues the last finished prompt again. |
+| `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
+| `/effort [level\|default]` | Shows or sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
+| `/project [name]` | Lists the configured projects or switches to one (only when idle). Each project keeps its own session. |
+
+## Build
+
+```sh
+cargo build --release
+install -Dm755 target/release/opencode-telegram ~/.local/bin/opencode-telegram
+```
+
+## Configure
+
+```sh
+mkdir -p ~/.config/opencode-telegram/credentials
+chmod 700 ~/.config/opencode-telegram/credentials
+cp examples/config.example.toml ~/.config/opencode-telegram/config.toml
+$EDITOR ~/.config/opencode-telegram/config.toml   # allowed_user_id, project_dir, url
+```
+
+### Credentials
+
+The bot token and the OpenCode password never go in the config file or the repository. The bridge looks for each,
+in this order:
+
+1. A systemd credential (`telegram-bot-token`, `opencode-password`) in `$CREDENTIALS_DIRECTORY`.
+2. An environment variable: `OPENCODE_TELEGRAM_BOT_TOKEN`, `OPENCODE_PASSWORD`.
+3. A file named by `telegram.token_file` / `opencode.password_file` in the config.
+
+OpenCode V2 (checked against v2.4.6) never runs without a password. The background service generates one the first
+time it starts and saves it in its own config, so you can't have chosen one. Read it with:
+
+```sh
+opencode service get password
+```
+
+To pick your own instead, run `opencode service set password 'YOUR-PASSWORD'` and `opencode service restart`.
+(If you run `opencode serve` in a terminal rather than as the service, it uses `$OPENCODE_PASSWORD` or prints a
+random `server password …` line at startup.) The username is always `opencode`.
+
+Create the credential files with:
+
+```sh
+umask 077
+printf '%s' 'BOT-TOKEN-HERE' > ~/.config/opencode-telegram/credentials/telegram-bot-token
+printf '%s' 'OPENCODE-PASSWORD-HERE' > ~/.config/opencode-telegram/credentials/opencode-password
+```
+
+Error messages and logs never print either value.
+
+## Run
+
+```sh
+opencode-telegram check   # verify config, bot token, OpenCode connection and agent, then exit
+opencode-telegram run     # run in the foreground
+```
+
+At startup the bridge checks the bot token (`getMe`), refuses to start if the bot already delivers updates to a
+webhook (long polling cannot run beside it), checks OpenCode auth and the configured agent (`GET /api/agent` in the
+project directory), and creates or reloads its session. On the very first start it skips Telegram messages that were
+sent before the bridge existed.
+
+### Run as a user service
+
+```sh
+install -Dm644 contrib/systemd/opencode-telegram.service ~/.config/systemd/user/opencode-telegram.service
+systemctl --user daemon-reload
+systemctl --user enable --now opencode-telegram
+journalctl --user -u opencode-telegram -f
+```
+
+The unit passes the credential files with `LoadCredential=`. If your systemd is too old to support credentials in
+user services, remove those two lines and set `token_file` / `password_file` in the config instead.
+
+## How it uses OpenCode
+
+Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
+[schema](https://opencode.ai/docs/openapi.json)), all with Basic auth (user `opencode`):
+
+| Purpose | Call |
+| --- | --- |
+| Startup check | `GET /api/agent?location[directory]=…` |
+| Session | `POST /api/session` with a client-chosen `ses_…` ID, `location.directory`, `agent` and `permissions`; `GET /api/session/{id}` on restart |
+| Prompt | `POST /api/session/{id}/prompt` with a stable `msg_…` ID and `delivery: "queue"` (resending the same ID is a no-op) |
+| Turn end | `POST /api/experimental/session/{id}/wait`, `GET /api/session/active`, then the `idle` message after the prompt in `GET /api/session/{id}/message` |
+| Reconcile after restart | `GET /api/session/{id}/message/{msgID}` before resubmitting |
+| `/stop` | `POST /api/session/{id}/interrupt` |
+| `/btw` | `POST /api/session/{id}/generate` |
+
+The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny `edit`, `shell`,
+`external_directory` and `question`. They are hard denies because nobody can answer a permission prompt from
+Telegram.
+
+## Files kept off GitHub
+
+`config.toml`, credential files, the SQLite queue (`*.sqlite3`) and logs are ignored by `.gitignore`. Only source,
+the service template and the example config are committed.
+
+## Development
+
+```sh
+cargo test     # unit tests plus end-to-end tests against mocked Telegram and OpenCode servers
+cargo clippy --all-targets
+```

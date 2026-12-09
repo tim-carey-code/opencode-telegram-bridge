@@ -1,0 +1,67 @@
+# AGENTS.md
+
+Guidance for AI coding agents (and humans) working on this repository.
+
+## What this is
+
+A single Rust binary, `opencode-telegram`, that lets one Telegram user send prompts to a local
+OpenCode V2 service. See README.md for the user-facing behaviour and setup.
+
+## Commands
+
+```sh
+cargo build                     # debug build
+cargo test                      # unit + end-to-end tests (mock Telegram and OpenCode servers; no network)
+cargo clippy --all-targets      # must report no warnings
+cargo fmt                       # rustfmt.toml sets max_width = 120
+```
+
+Run all four before committing. Tests need no credentials and no running OpenCode.
+
+## Layout
+
+| File | Role |
+| --- | --- |
+| `src/main.rs` | CLI (`run`, `check`), logging, signal handling |
+| `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
+| `src/store.rs` | SQLite queue and key-value state (session, offset, /model, /effort, project) |
+| `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
+| `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
+| `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
+| `src/bridge.rs` | Startup checks, update handler, queue worker, /btw /status /stop /new |
+| `src/bridge/commands.rs` | /queue /cancel /retry /model /effort /compact /project |
+| `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
+| `contrib/systemd/` | User service template |
+| `examples/config.example.toml` | Example config (placeholders only; a test parses it) |
+
+## Invariants to keep
+
+- **Persist before acknowledging.** A prompt is written to SQLite before the user is told it is
+  queued. Never acknowledge first.
+- **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
+  a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
+  before resubmitting. Don't generate a new ID for an existing prompt.
+- **One turn at a time.** The worker submits with `delivery: "queue"` (OpenCode's default `steer`
+  would inject into a running turn) and finishes a prompt only when an `idle` message follows it.
+- **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
+  `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
+  a way to switch to a write-capable agent without the owner's explicit decision.
+- **Only the owner.** Accept messages only from `telegram.allowed_user_id` in a private chat.
+- **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
+  OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
+  Keep `Secret`'s `Debug`/`Display` redacted.
+- **Never commit** `config.toml`, credential files, `*.sqlite3` or logs (see `.gitignore`).
+- **Loopback only.** `opencode.url` must be a loopback address, and the client bypasses proxies.
+
+## OpenCode API
+
+The target is OpenCode V2 (checked against v2.4.6). Verify endpoints against
+`packages/protocol/openapi.json` at the matching tag of the OpenCode repository, not against the
+npm `opencode-ai` 1.x SDK, which is the older V1 API. Auth is HTTP Basic with username `opencode`.
+The service always has a password (`opencode service get password`).
+
+## Testing changes live
+
+Live checks need the owner's machine: the running OpenCode service plus the bot token and
+password, stored as systemd credentials (see README). They can't run in CI or a cloud sandbox.
+Mocked end-to-end tests in `src/e2e_tests.rs` are the substitute; add one for new behaviour.
