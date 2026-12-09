@@ -70,6 +70,8 @@ pub struct Schedule {
     pub next_run: i64,
     /// How many times it has run.
     pub runs: i64,
+    /// Epoch ms it was created; part of its session ID so a reset database can't reuse an old session.
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,7 +538,8 @@ impl Store {
     }
 }
 
-const SCHEDULE_COLUMNS: &str = "id, user_id, chat_id, tg_message_id, dir, kind, interval_secs, prompt, next_run, runs";
+const SCHEDULE_COLUMNS: &str =
+    "id, user_id, chat_id, tg_message_id, dir, kind, interval_secs, prompt, next_run, runs, created_at";
 
 fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
     Ok(Schedule {
@@ -550,6 +553,7 @@ fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         prompt: r.get(7)?,
         next_run: r.get(8)?,
         runs: r.get(9)?,
+        created_at: r.get(10)?,
     })
 }
 

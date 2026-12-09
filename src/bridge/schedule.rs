@@ -19,8 +19,20 @@ pub(super) const SCHEDULE_SESSION_PREFIX: &str = "ses_telegram_sched_";
 /// Most schedules the owner can keep.
 const MAX_SCHEDULES: usize = 10;
 
-fn session_of(id: i64) -> String {
-    format!("{SCHEDULE_SESSION_PREFIX}{id}")
+/// The schedule's session ID. The creation time keeps a database that was reset (so IDs start again at 1)
+/// from picking up an old schedule's session.
+fn session_of(s: &crate::store::Schedule) -> String {
+    format!("{SCHEDULE_SESSION_PREFIX}{}_{}", s.id, s.created_at)
+}
+
+/// The schedule number inside a schedule session's ID.
+pub(super) fn schedule_id_of(session: &str) -> Option<i64> {
+    session
+        .strip_prefix(SCHEDULE_SESSION_PREFIX)?
+        .split('_')
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn describe(kind: &str, interval_secs: i64, next_run: i64) -> String {
@@ -122,14 +134,22 @@ impl Bridge {
                 self.store.remove_schedule(s.id, s.user_id)?;
                 continue;
             };
-            let session = session_of(s.id);
+            // A schedule created in a chat that is no longer allowed must not keep posting there.
+            let t = &self.cfg.telegram;
+            if s.chat_id != t.allowed_user_id && !t.allowed_chat_ids.contains(&s.chat_id) {
+                warn!(schedule = s.id, "dropping a schedule whose chat is no longer allowed");
+                self.store.remove_schedule(s.id, s.user_id)?;
+                continue;
+            }
+            let session = session_of(&s);
             let next = schedule::next_run(&s.kind, s.interval_secs, s.next_run, now);
             // The previous run is still going: skip this slot instead of piling up.
             if self
                 .store
                 .pending()?
                 .iter()
-                .any(|p| p.session_id.as_deref() == Some(session.as_str()))
+                // Only earlier scheduled runs count (negative update IDs), not a reply someone sent into the session.
+                .any(|p| p.session_id.as_deref() == Some(session.as_str()) && p.update_id < 0)
             {
                 info!(schedule = s.id, "previous run still pending; skipping this one");
                 self.store.schedule_ran(s.id, next.or(Some(now + 60_000)))?;
@@ -151,5 +171,16 @@ impl Bridge {
             self.wake.notify_one();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_ids_come_out_of_session_ids() {
+        assert_eq!(schedule_id_of("ses_telegram_sched_12_1796788800000"), Some(12));
+        assert_eq!(schedule_id_of("ses_other"), None);
     }
 }

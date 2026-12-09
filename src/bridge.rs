@@ -670,11 +670,18 @@ impl Bridge {
             };
             for update in updates {
                 let id = update.update_id;
-                if let Err(e) = self.handle_update(update).await {
-                    // The update stays unacknowledged, so Telegram delivers it again.
-                    error!(update_id = id, "handling update failed: {e:#}");
-                    backoff(&mut attempt).await;
-                    break;
+                // Run it as its own task so a panic is contained: a bug triggered by one message must not
+                // crash-loop the bot on the redelivered update. A panicked update is logged and skipped.
+                let me = self.clone();
+                match tokio::spawn(async move { me.handle_update(update).await }).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        // The update stays unacknowledged, so Telegram delivers it again.
+                        error!(update_id = id, "handling update failed: {e:#}");
+                        backoff(&mut attempt).await;
+                        break;
+                    }
+                    Err(e) => error!(update_id = id, "handling update panicked; skipping it: {e}"),
                 }
                 offset = id + 1;
                 self.store.set(store::KEY_OFFSET, &offset.to_string())?;
@@ -1224,7 +1231,11 @@ impl Bridge {
         let result = self.wait_for_turn(&p, &session).await;
         typing.abort();
         let mut text = format_reply(&result);
-        if !build && who.build_level() != crate::config::BuildLevel::None && mode::asks_for_build(&text) {
+        if !build
+            && !session.starts_with(schedule::SCHEDULE_SESSION_PREFIX)
+            && who.build_level() != crate::config::BuildLevel::None
+            && mode::asks_for_build(&text)
+        {
             text = format!("{text}\n\n{}", mode::BUILD_HINT);
         }
         // Name the session when its answer could be mistaken for another session's.

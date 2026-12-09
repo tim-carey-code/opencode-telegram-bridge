@@ -16,16 +16,20 @@ pub struct Parsed<'a> {
     pub prompt: &'a str,
 }
 
-/// `30m`, `2h`, `1d` as seconds.
+/// Longest delay or interval a schedule accepts.
+pub const MAX_SECS: i64 = 365 * 86_400;
+
+/// `30m`, `2h`, `1d` as seconds, at most a year.
 fn duration_secs(word: &str) -> Option<i64> {
-    let (n, unit) = word.split_at(word.len().checked_sub(1)?);
+    let (n, mult) = if let Some(n) = word.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = word.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (word.strip_suffix('d')?, 86_400)
+    };
     let n: i64 = n.parse().ok().filter(|n| *n > 0)?;
-    n.checked_mul(match unit {
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        _ => return None,
-    })
+    n.checked_mul(mult).filter(|s| *s <= MAX_SECS)
 }
 
 /// The next `HH:MM` UTC strictly after `now_ms`.
@@ -59,7 +63,7 @@ pub fn parse(args: &str, now_ms: i64) -> Result<Parsed<'_>, String> {
             Parsed {
                 kind: "once",
                 interval_secs: 0,
-                first_run: now_ms + secs * 1000,
+                first_run: now_ms.checked_add(secs * 1000).ok_or(usage)?,
                 prompt,
             }
         }
@@ -71,7 +75,7 @@ pub fn parse(args: &str, now_ms: i64) -> Result<Parsed<'_>, String> {
             Parsed {
                 kind: "every",
                 interval_secs: secs,
-                first_run: now_ms + secs * 1000,
+                first_run: now_ms.checked_add(secs * 1000).ok_or(usage)?,
                 prompt,
             }
         }
@@ -105,7 +109,7 @@ pub fn next_run(kind: &str, interval_secs: i64, due_ms: i64, now_ms: i64) -> Opt
             }
             Some(next)
         }
-        _ => Some(now_ms + interval_secs * 1000),
+        _ => now_ms.checked_add(interval_secs.checked_mul(1000)?),
     }
 }
 
@@ -189,5 +193,24 @@ mod tests {
     fn formats_dates() {
         assert_eq!(format_utc(0), "1970-01-01 00:00 UTC");
         assert_eq!(format_utc(NOW), "2026-12-09 04:00 UTC");
+    }
+
+    #[test]
+    fn odd_durations_never_panic_and_are_capped() {
+        for bad in [
+            "5é",
+            "é",
+            "",
+            "m",
+            "0m",
+            "-5m",
+            "99999999999999999999d",
+            "366d",
+            "9999999999d",
+        ] {
+            assert!(parse(&format!("every {bad} x"), NOW).is_err(), "{bad}");
+            assert!(parse(&format!("in {bad} x"), NOW).is_err(), "{bad}");
+        }
+        assert!(parse("in 365d x", NOW).is_ok());
     }
 }
