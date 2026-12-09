@@ -33,6 +33,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
+| `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
+| `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
@@ -100,7 +102,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
   filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
-  `dashboard::collect` or the same rules.
+  `dashboard::collect` or the same rules. `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
+  rows from their own sessions and no per-person lines.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
