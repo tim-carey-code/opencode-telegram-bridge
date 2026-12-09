@@ -27,7 +27,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("effort", "Show or set reasoning effort: /effort <level>"),
     ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
-    ("project", "Show or switch the project: /project <name>"),
+    ("projects", "List the projects; tap one to switch"),
+    ("project", "Show the current project, or switch: /project <name>"),
     ("undo", "Put back the files the last turn changed"),
     ("usage", "Tokens and cost, today and this week"),
     ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
@@ -57,7 +58,8 @@ mention the bot, or reply to one of its messages.\n\n\
 /effort [level|default] - show or set reasoning effort\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
-/project [name] - show or switch the project\n\
+/projects - list the projects as buttons; tap one to switch (owner only)\n\
+/project [name] - show the current project, or switch to one by name (owner only)\n\
 /undo - put back the files the last turn changed and drop that turn (asks first)\n\
 /usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
 /spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
@@ -125,6 +127,7 @@ enum Command<'a> {
     Mode(&'a str),
     Compact,
     Project(&'a str),
+    Projects,
     Help,
     Unknown(&'a str),
 }
@@ -164,6 +167,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "mode" => Command::Mode(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
+        "projects" => Command::Projects,
         "help" | "start" => Command::Help,
         _ => Command::Unknown(name),
     }
@@ -807,7 +811,17 @@ impl Bridge {
 
     pub async fn handle_update(self: &Arc<Self>, update: Update) -> Result<()> {
         if let Some(cq) = update.callback_query {
-            // Off the poll loop, so a slow tap never holds up other messages.
+            // A tap that switches the project or the session stays on the poll loop, like `/project` and
+            // `/sessions <n>`: a prompt that arrives right after it must go to where the tap switched to.
+            if cq
+                .data
+                .as_deref()
+                .is_some_and(|d| d.starts_with("c:j:") || d.starts_with("c:s:"))
+            {
+                self.handle_callback(cq).await;
+                return Ok(());
+            }
+            // Others run off the poll loop, so a slow tap never holds up other messages.
             let this = Arc::clone(self);
             tokio::spawn(async move { this.handle_callback(cq).await });
             return Ok(());
@@ -907,6 +921,7 @@ impl Bridge {
         let command = parse_command(text);
         if !who.is_owner()
             && let Command::Project(_)
+            | Command::Projects
             | Command::New
             | Command::Spawn(_)
             | Command::Issue(_)
@@ -1052,6 +1067,7 @@ impl Bridge {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
             }
+            Command::Projects => self.projects_card(who, chat, mid).await?,
             Command::Project(arg) => {
                 let text = self.project_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
