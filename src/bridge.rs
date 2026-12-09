@@ -57,7 +57,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /effort [level|default] - show or set reasoning effort\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
-/project [name] - show or switch the project (only when idle)\n\
+/project [name] - show or switch the project\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
 /spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\

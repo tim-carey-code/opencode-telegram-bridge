@@ -38,10 +38,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
 | `src/bridge/digest.rs` | Morning digest to the owner (`[digest] time`), sent from the worker loop, once per day |
-
 | `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
 | `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
-
 | `src/github.rs` | Reads GitHub through the logged-in `gh` CLI (no token held by the bridge); issue text is untrusted data |
 | `src/bridge/issue.rs` | `/issue <n>`: a new plan session seeded from a GitHub issue (owner only) |
 | `src/bridge/pr.rs` | After an owner's build turn: the "Push and open a PR" card, the git/gh steps, CI report back |
@@ -53,10 +51,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
-
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
-| `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
 | `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
 | `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |

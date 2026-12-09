@@ -661,13 +661,13 @@ mod tests {
             summary("ses_a", None, now - 3.0 * 86_400_000.0),
         ];
         assert_eq!(
-            sessions_text(&list, "ses_a", "rimeblood", now),
-            "Sessions in rimeblood:\n1. Fix the login bug · 5m ago\n2. (untitled) ✅ · 3d ago\n\n\
+            sessions_text(&list, "ses_a", "myproject", now),
+            "Sessions in myproject:\n1. Fix the login bug · 5m ago\n2. (untitled) ✅ · 3d ago\n\n\
              Switch with /sessions <n>. /new starts another."
         );
         assert_eq!(
-            sessions_text(&[], "x", "rimeblood", now),
-            "No Telegram sessions in rimeblood yet."
+            sessions_text(&[], "x", "myproject", now),
+            "No Telegram sessions in myproject yet."
         );
         let other: SessionSummary = serde_json::from_value(serde_json::json!({
             "id": "ses_tui", "time": {"created": 0, "updated": 0}, "metadata": {}
