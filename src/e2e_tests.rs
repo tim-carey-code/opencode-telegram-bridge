@@ -2208,7 +2208,7 @@ fn revert_calls(reqs: &[wiremock::Request]) -> usize {
 
 #[tokio::test]
 async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap_and_only_once() {
-    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un1").await;
+    let (bridge, tg, oc, _fake, dir, _proj) = undo_scene("un1").await;
     bridge
         .handle_update(update(3, USER, USER, "private", "/undo"))
         .await
@@ -2227,6 +2227,16 @@ async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap_and_only_on
         .await
         .unwrap();
     until(async || revert_calls(&oc.received_requests().await.unwrap()) == 2).await;
+    // The file was copied aside, as it was, before the revert.
+    let backups: Vec<_> = std::fs::read_dir(dir.path().join("undo-backups"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(backups[0].path().join("a.txt")).unwrap(),
+        "after the turn"
+    );
     let stage = oc
         .received_requests()
         .await

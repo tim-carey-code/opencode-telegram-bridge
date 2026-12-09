@@ -1303,7 +1303,10 @@ impl Bridge {
         };
         // Kept across restarts: a turn resumed after a restart still started when it first did.
         let start_key = format!("turn_start:{}", p.id);
-        let turn_started_ms = match self.store.get(&start_key)?.and_then(|v| v.parse::<i64>().ok()) {
+        let recorded_start = self.store.get(&start_key)?.and_then(|v| v.parse::<i64>().ok());
+        // A turn that was already started before a restart may have ended while the bridge was down.
+        let resumed = recorded_start.is_some();
+        let turn_started_ms = match recorded_start {
             Some(t) => t,
             None => {
                 let t = store::now_ms();
@@ -1363,7 +1366,7 @@ impl Bridge {
         self.save_answer(&p, &saved)?;
         info!(prompt = p.id, outcome = %result.outcome, "turn finished");
         // What a later /undo needs to check that undoing is safe (owner's build turns only).
-        if build && who.is_owner() {
+        if build && who.is_owner() && !resumed {
             self.record_turn(&session, &p, turn_started_ms).await;
         }
         let delivered = self.deliver(&p, &saved).await;

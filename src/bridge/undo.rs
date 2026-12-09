@@ -97,6 +97,76 @@ pub(super) fn changed_since(recorded: &[FileState], now: &[FileState]) -> Vec<St
         .collect()
 }
 
+/// Whether `path` exists as a non-folder and was last modified well before `started_ms`, so the turn can't have
+/// written it. (Two seconds of slack for coarse file system clocks.)
+fn older_than(path: &Path, started_ms: i64) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if m.is_dir() {
+        return false;
+    }
+    let Ok(modified) = m.modified() else { return true };
+    let ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    ms < started_ms - 2000
+}
+
+/// Most bytes of files copied aside before one undo.
+const BACKUP_CAP: u64 = 100 * 1024 * 1024;
+/// Backups are kept this long.
+const BACKUP_KEEP_SECS: u64 = 7 * 24 * 3600;
+
+/// Copy the files an undo is about to change into a new folder next to the database (outside every project, owner
+/// only), and drop copies older than a week. Returns the folder's name. Errors (including over the size cap) stop the undo.
+fn back_up(db: &Path, root: &Path, files: &[FileState], stamp: i64) -> Result<String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let base = db.parent().unwrap_or(Path::new(".")).join("undo-backups");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base)?;
+    // Prune old copies.
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for e in rd.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() > BACKUP_KEEP_SECS);
+            if old {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let name = format!("{stamp}");
+    let dest = base.join(&name);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dest)?;
+    let mut total = 0u64;
+    for f in files {
+        let src = root.join(&f.path);
+        let Ok(m) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        let target = dest.join(&f.path);
+        if let Some(parent) = target.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+        if m.file_type().is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &target)?;
+        } else if m.is_file() {
+            total += m.len();
+            anyhow::ensure!(
+                total <= BACKUP_CAP,
+                "the files are too large to copy aside first (over 100 MB)"
+            );
+            std::fs::copy(&src, &target)?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(name)
+}
+
 /// Every path, resolved against `root`, lies inside the project folder `dir`.
 fn all_inside(root: &Path, dir: &Path, paths: &[String]) -> bool {
     let (Ok(root), Ok(dir)) = (root.canonicalize(), dir.canonicalize()) else {
@@ -136,6 +206,17 @@ impl Bridge {
                 tracing::warn!("a turn's files do not resolve inside the project folder; /undo not offered");
                 return Ok(());
             }
+            // Files OpenCode lists only because they stopped being ignored (a `.gitignore` edit, a file that shrank
+            // under its size limit) look "created by the turn", and a revert would delete them. Never offer a turn
+            // that edited an ignore file or listed a file that is older than the turn itself.
+            if paths.iter().any(|p| p.rsplit('/').next() == Some(".gitignore")) {
+                tracing::warn!("a turn edited .gitignore; /undo not offered");
+                return Ok(());
+            }
+            if paths.iter().any(|p| older_than(&root.join(p), started_ms)) {
+                tracing::warn!("a turn lists a file it did not write; /undo not offered");
+                return Ok(());
+            }
             let files = hash_files(&root, &paths)?;
             // A folder (a nested repo the turn cloned, or a file it replaced by a folder) is restored by deleting it
             // whole, and its contents aren't hashed, so such a turn is never offered for undo.
@@ -162,7 +243,12 @@ impl Bridge {
 
     /// Every check, in order. `Ok` carries the prompt and what was recorded; `Err` is the reason to show.
     async fn undo_check(&self, who: &Who, session: &str) -> Result<(Prompt, TurnRecord), String> {
-        let internal = |e: &dyn std::fmt::Display| format!("Can't check that safely right now: {e}");
+        let internal = |e: &dyn std::fmt::Display| {
+            format!(
+                "Can't check that safely right now: {}",
+                crate::dashboard::scrub(&e.to_string(), "")
+            )
+        };
         if !who.is_owner() {
             return Err("Only the bot's owner can use /undo.".into());
         }
@@ -338,7 +424,7 @@ impl Bridge {
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let (prompt, _record) = match self.undo_check(who, session).await {
+        let (prompt, record) = match self.undo_check(who, session).await {
             Ok(ok) => ok,
             Err(why) => return Ok(why),
         };
@@ -346,6 +432,20 @@ impl Bridge {
         if prompt.oc_message_id != message_id {
             return Ok("The session has moved on since that card. Send /undo again.".into());
         }
+        // Copies first, so nothing the revert does is permanent.
+        let backup = match back_up(
+            &self.cfg.database,
+            Path::new(&record.root),
+            &record.files,
+            crate::store::now_ms(),
+        ) {
+            Ok(name) => name,
+            Err(e) => {
+                return Ok(format!(
+                    "I couldn't copy the files aside first, so I did not undo anything: {e}"
+                ));
+            }
+        };
         if let Err(e) = self.oc.revert_stage(session, message_id).await {
             return Ok(format!(
                 "OpenCode could not put the files back: {e}. Some files may already be back; check the folder before trying again."
@@ -358,7 +458,7 @@ impl Bridge {
                 "The files were put back, but OpenCode could not drop the turn from the history: {e}"
             ));
         }
-        Ok("Undone: the files the turn listed are back as they were, and that turn is gone from the session. Git commits, branches and stashes the turn made are not undone, and neither is a pull request already opened.".into())
+        Ok(format!("Undone: the files the turn listed are back as they were, and that turn is gone from the session. Git commits, branches and stashes the turn made are not undone, and neither is a pull request already opened. Copies of those files as they were just before are in `undo-backups/{backup}` next to the bot's database, kept for a week."))
     }
 
     /// A turn is queued for, active in, or running in `session`.
@@ -469,5 +569,40 @@ mod tests {
         let states = hash_files(d.path(), &["lib".to_string(), "f.txt".to_string()]).unwrap();
         assert_eq!(states[0].hash, "dir");
         assert_ne!(states[1].hash, "dir");
+    }
+
+    #[test]
+    fn files_older_than_the_turn_are_spotted() {
+        let d = dir_with(&[("old.txt", "x"), ("new.txt", "y")]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("old.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let start = crate::store::now_ms() - 60_000;
+        assert!(older_than(&d.path().join("old.txt"), start));
+        assert!(!older_than(&d.path().join("new.txt"), start));
+        assert!(
+            !older_than(&d.path().join("missing.txt"), start),
+            "a file the turn deleted is fine"
+        );
+    }
+
+    #[test]
+    fn backups_copy_the_files_aside_and_refuse_when_too_large() {
+        let root = dir_with(&[("a.txt", "one"), ("sub/b.txt", "two")]);
+        let state = tempfile::tempdir().unwrap();
+        let db = state.path().join("q.sqlite3");
+        let files = hash_files(root.path(), &["a.txt".into(), "sub/b.txt".into(), "gone.txt".into()]).unwrap();
+        let name = back_up(&db, root.path(), &files, 5).unwrap();
+        let dest = state.path().join("undo-backups").join(name);
+        assert_eq!(std::fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "two");
+        assert!(!dest.join("gone.txt").exists());
+        let big = std::fs::File::create(root.path().join("big.bin")).unwrap();
+        big.set_len(BACKUP_CAP + 1).unwrap();
+        let files = hash_files(root.path(), &["big.bin".into()]).unwrap();
+        assert!(back_up(&db, root.path(), &files, 6).is_err());
     }
 }
