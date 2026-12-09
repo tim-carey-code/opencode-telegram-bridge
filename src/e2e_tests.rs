@@ -1938,6 +1938,54 @@ async fn an_admins_btw_is_refused_when_the_sessions_model_is_no_longer_theirs() 
     );
 }
 
+/// The body of the last `POST /api/session` (a session being created).
+async fn created_session(oc: &MockServer) -> Value {
+    let reqs = oc.received_requests().await.unwrap();
+    let r = reqs
+        .iter()
+        .rev()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .expect("a session was created");
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+#[tokio::test]
+async fn new_sessions_start_in_build_with_the_worktree_folder_only_when_the_owner_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    // Default: plan.
+    let (bridge, _tg, oc, _fake) = setup(&dir.path().join("tr1.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/new"))
+        .await
+        .unwrap();
+    assert_eq!(created_session(&oc).await["agent"], "plan");
+
+    // Configured: build, with the extra folder allowed.
+    let extra = "owner_starts_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]";
+    let (bridge, _tg, oc, _fake) = setup_with(&dir.path().join("tr2.sqlite3"), extra).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/new"))
+        .await
+        .unwrap();
+    let body = created_session(&oc).await;
+    assert_eq!(body["agent"], "build");
+    let rules = body["permissions"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["action"] == "external_directory"
+        && r["resource"] == "/srv/work/trees/*"
+        && r["effect"] == "allow"));
+    assert_eq!(
+        serde_json::to_value(crate::config::build_permissions(
+            crate::config::BuildLevel::Full,
+            &[std::path::PathBuf::from("/srv/work/trees")]
+        ))
+        .unwrap(),
+        body["permissions"],
+        "exactly the build rules, so reconcile keeps the session in build"
+    );
+}
+
 #[tokio::test]
 async fn the_queued_notice_is_deleted_once_the_answer_is_delivered() {
     let dir = tempfile::tempdir().unwrap();
@@ -2235,7 +2283,7 @@ async fn a_schedule_session_is_returned_to_plan_even_if_it_was_switched_to_build
         Store::open(&db).unwrap().schedules(USER).unwrap()[0].created_at
     );
     // Someone made the schedule's session a build session (agent and exact build rules).
-    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap();
     fake.sessions
         .lock()
         .unwrap()
@@ -2352,7 +2400,7 @@ async fn undo_scene(
         .mount(&oc)
         .await;
     // The session is a build session, and the agent has just edited a.txt.
-    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap();
     fake.sessions
         .lock()
         .unwrap()
@@ -2728,7 +2776,7 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
             .mount(&oc)
             .await;
     }
-    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap();
     fake.sessions
         .lock()
         .unwrap()

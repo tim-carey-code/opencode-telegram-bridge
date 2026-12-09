@@ -353,6 +353,20 @@ trust, such as `AGENTS.md`, build scripts or `package.json`; review their change
 folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
 visible to everyone there.
 
+## Trusted people: start in build, extra folders
+
+Everyone starts read-only and inside the project folder. For people you fully trust (usually just you), the config
+can relax that, per person and never by name in the code:
+
+- `owner_starts_in_build = true` under `[opencode]` (or `start_in_build = true` for an admin who has a `build`
+  level) makes their new sessions start in build mode instead of plan. Schedules and sessions started from a GitHub
+  issue always start read-only.
+- `external_dirs = ["/path/to/worktrees"]` (under `[opencode]` for you, or per admin, who then need `build = "full"`)
+  lets their build sessions work in those folders as well, for example a folder of git worktrees. Plain absolute
+  folders only, no wildcards.
+
+Anyone you don't list this way stays fenced exactly as before.
+
 ## What plan mode can read
 
 Plan mode is read-only, but not blind: the model can read files in the project folder and `grep` them, and what it

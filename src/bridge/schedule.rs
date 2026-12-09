@@ -155,7 +155,7 @@ impl Bridge {
                 self.store.schedule_ran(s.id, next.or(Some(now + 60_000)))?;
                 continue;
             }
-            if let Err(e) = self.create_session_with_id(&who, &s.dir, &session).await {
+            if let Err(e) = self.create_plan_session_with_id(&who, &s.dir, &session).await {
                 warn!(
                     schedule = s.id,
                     "cannot create the schedule's session, will retry: {e:#}"
