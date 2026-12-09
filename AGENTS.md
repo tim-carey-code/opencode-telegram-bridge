@@ -29,8 +29,11 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
+| `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
+| `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
@@ -44,6 +47,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
   a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
   before resubmitting. Don't generate a new ID for an existing prompt.
+- **Save the answer before sending it.** When a turn ends, its final text is stored under the prompt
+  (`answer:{id}`, `src/bridge/deliver.rs`) before anything goes to Telegram, and the number of pieces sent is kept in
+  `answer_sent:{id}`. After a restart an active prompt with a saved answer is not run or waited for again;
+  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece that fails four
+  times ends the prompt as failed, so a dead chat can't stall its session. Chunking (`Client::markdown_chunks`) must
+  stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
@@ -75,6 +84,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   (never an API-key provider unless the owner lists it), and `/project`, `/new` and `/spawn` are owner-only.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
+- **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
+  filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
+  Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
+  `dashboard::collect` or the same rules.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).

@@ -464,6 +464,16 @@ impl Client {
         Ok(None)
     }
 
+    /// `GET /api/session/active`: the IDs of the sessions whose agent is running right now.
+    pub async fn active_ids(&self) -> Result<Vec<String>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: serde_json::Map<String, Value>,
+        }
+        let req = self.request(reqwest::Method::GET, "/api/session/active");
+        Ok(self.json::<R>(req, Self::SHORT).await?.data.keys().cloned().collect())
+    }
+
     /// `GET /api/session/active`: whether this session's agent is running right now.
     pub async fn is_running(&self, session: &str) -> Result<bool, Error> {
         #[derive(Deserialize)]

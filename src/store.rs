@@ -42,6 +42,14 @@ impl State {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Who sent the failed prompt (none: the owner, from before multiple users).
+    pub user_id: Option<i64>,
+    pub error: String,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub id: i64,
     pub update_id: i64,
@@ -360,6 +368,24 @@ impl Store {
                  ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, id"
             ))?;
             stmt.query_map([], row_to_prompt)?.collect()
+        })
+    }
+
+    /// The newest failed prompts with their error text, for the dashboard.
+    pub fn recent_failures(&self, limit: usize) -> Result<Vec<Failure>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, COALESCE(error, 'failed'), updated_at FROM prompts
+                 WHERE state = 'failed' ORDER BY id DESC LIMIT ?1",
+            )?;
+            stmt.query_map([limit as i64], |r| {
+                Ok(Failure {
+                    user_id: r.get(0)?,
+                    error: r.get(1)?,
+                    at_ms: r.get(2)?,
+                })
+            })?
+            .collect()
         })
     }
 
