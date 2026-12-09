@@ -28,6 +28,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
+    ("spawn", "Run a prompt in a new session, alongside the others"),
+    ("usage", "Tokens and cost, today and this week"),
     ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
@@ -56,6 +58,8 @@ mention the bot, or reply to one of its messages.\n\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
+/spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
+/usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
 /spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
@@ -77,6 +81,7 @@ mod mode;
 mod progress;
 mod schedule;
 mod silence;
+mod usage;
 
 pub struct Bridge {
     cfg: Config,
@@ -99,6 +104,8 @@ enum Command<'a> {
     Stop(&'a str),
     New,
     Spawn(&'a str),
+    Usage,
+
     Issue(&'a str),
     Queue,
     Cancel(&'a str),
@@ -135,6 +142,8 @@ fn parse_command(text: &str) -> Command<'_> {
         "status" => Command::Status,
         "stop" => Command::Stop(args),
         "spawn" => Command::Spawn(args),
+        "usage" => Command::Usage,
+
         "issue" => Command::Issue(args),
         "new" => Command::New,
         "queue" => Command::Queue,
@@ -911,6 +920,10 @@ impl Bridge {
                     self.store.record_replies(chat, &sent, &session, who.id)?;
                 }
                 self.wake.notify_one();
+            }
+            Command::Usage => {
+                let text = self.usage_text(who, msg.chat.kind == "private").await?;
+                self.reply(chat, mid, &text).await;
             }
             Command::Status => {
                 let text = self.status_text(who).await?;
