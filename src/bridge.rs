@@ -772,8 +772,10 @@ impl Bridge {
                     Err(e) => error!(update_id = id, "handling update panicked; skipping it: {e}"),
                 }
                 offset = id + 1;
-                self.store.set(store::KEY_OFFSET, &offset.to_string())?;
             }
+            // One write per batch (each is a disk sync). A crash inside a batch redelivers its updates; the
+            // queue's update IDs make that harmless.
+            self.store.set(store::KEY_OFFSET, &offset.to_string())?;
         }
     }
 
@@ -843,9 +845,38 @@ impl Bridge {
         let Some(who) = msg.from.as_ref().and_then(|u| self.who(u.id)) else {
             return Ok(());
         };
+        // Commands that only look things up (some call OpenCode, which can be slow) and /stop run off the poll loop, so
+        // they never hold up the messages after them, and /stop is never stuck behind a slow /status.
+        if matches!(
+            parse_command(&text),
+            Command::Status | Command::Usage | Command::Dashboard | Command::Queue | Command::Stop(_)
+        ) {
+            let this = Arc::clone(self);
+            let update_id = update.update_id;
+            let task = tokio::spawn(async move {
+                if let Err(e) = this.run_dispatch(update_id, &msg, &who, &text).await {
+                    warn!("handling a command failed: {e:#}");
+                }
+            });
+            // Tests look at the result straight after handing the update over.
+            if cfg!(test) {
+                let _ = task.await;
+            }
+            return Ok(());
+        }
+        self.run_dispatch(update.update_id, &msg, &who, &text).await
+    }
+
+    async fn run_dispatch(
+        self: &Arc<Self>,
+        update_id: i64,
+        msg: &telegram::Message,
+        who: &Who,
+        text: &str,
+    ) -> Result<()> {
         let chat = msg.chat.id;
         let mid = Some(msg.message_id);
-        match self.dispatch(update.update_id, &msg, &who, &text).await {
+        match self.dispatch(update_id, msg, who, text).await {
             Ok(()) => Ok(()),
             // A storage failure is retried: the update stays unacknowledged and comes back.
             Err(e) if e.chain().any(|c| c.is::<rusqlite::Error>()) => Err(e),

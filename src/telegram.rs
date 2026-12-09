@@ -34,6 +34,24 @@ impl Error {
     }
 }
 
+/// Decode each update on its own. One that doesn't decode is logged and becomes an empty update with its ID, so
+/// the offset still moves past it instead of the same batch coming back for ever.
+fn decode_updates(raw: Vec<Value>) -> Vec<Update> {
+    raw.into_iter()
+        .filter_map(|v| {
+            let id = v.get("update_id").and_then(Value::as_i64)?;
+            Some(serde_json::from_value::<Update>(v).unwrap_or_else(|e| {
+                tracing::warn!(update_id = id, "skipping an update that could not be decoded: {e}");
+                Update {
+                    update_id: id,
+                    message: None,
+                    callback_query: None,
+                }
+            }))
+        })
+        .collect()
+}
+
 fn transport(e: reqwest::Error) -> Error {
     // The request URL contains the bot token, so never let it into an error message.
     Error::Transport(e.without_url().to_string())
@@ -292,14 +310,17 @@ impl Client {
             "timeout": self.poll_timeout,
             "allowed_updates": ["message", "callback_query"],
         });
-        self.call("getUpdates", body, Duration::from_secs(self.poll_timeout + 15))
-            .await
+        let raw: Vec<Value> = self
+            .call("getUpdates", body, Duration::from_secs(self.poll_timeout + 15))
+            .await?;
+        Ok(decode_updates(raw))
     }
 
     /// Fetch pending updates without waiting (used to skip the backlog on first start).
     pub async fn get_updates_now(&self, offset: i64) -> Result<Vec<Update>, Error> {
         let body = json!({ "offset": offset, "timeout": 0, "allowed_updates": ["message", "callback_query"] });
-        self.call("getUpdates", body, Duration::from_secs(20)).await
+        let raw: Vec<Value> = self.call("getUpdates", body, Duration::from_secs(20)).await?;
+        Ok(decode_updates(raw))
     }
 
     /// Send plain text (no parse mode), split into Telegram-sized messages.
@@ -567,6 +588,20 @@ fn utf16_len(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_that_cannot_be_decoded_is_skipped_but_its_id_still_moves_the_offset() {
+        let raw = vec![
+            json!({"update_id": 7, "message": {"message_id": "not a number", "chat": 5}}),
+            json!({"update_id": 8, "message": {"message_id": 1, "chat": {"id": 5, "type": "private"}, "text": "hi"}}),
+            json!({"no_id": true}),
+        ];
+        let updates = decode_updates(raw);
+        assert_eq!(updates.len(), 2, "the one without any ID is dropped");
+        assert_eq!(updates[0].update_id, 7);
+        assert!(updates[0].message.is_none());
+        assert_eq!(updates[1].message.as_ref().unwrap().text.as_deref(), Some("hi"));
+    }
 
     #[test]
     fn short_text_is_one_chunk() {
