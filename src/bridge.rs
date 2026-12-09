@@ -19,7 +19,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("btw", "Side question from the current context, kept out of history"),
     ("status", "Is a turn running, and how many prompts are waiting"),
     ("queue", "List the running and waiting prompts"),
-    ("cancel", "Drop a waiting prompt: /cancel <n>"),
+    ("cancel", "Drop a waiting prompt: /cancel <n>, or /cancel stuck"),
     ("stop", "Interrupt the current turn: /stop all for every session"),
     ("retry", "Run the last finished prompt again"),
     ("models", "List the available models: /models [filter]"),
@@ -49,7 +49,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /btw <question> - side question from the session's current context; not added to its history\n\
 /status - whether a turn is running and how many prompts are waiting\n\
 /queue - list the running and waiting prompts\n\
-/cancel <n> - drop waiting prompt n from /queue\n\
+/cancel <n> - drop waiting prompt n from /queue; /cancel stuck - drop a running prompt OpenCode is no longer working on\n\
 /stop [all] - interrupt the current session's turn, or every running turn\n\
 /retry - run the last finished prompt again\n\
 /models [filter] - list the available models, by provider\n\
@@ -772,8 +772,10 @@ impl Bridge {
                     Err(e) => error!(update_id = id, "handling update panicked; skipping it: {e}"),
                 }
                 offset = id + 1;
-                self.store.set(store::KEY_OFFSET, &offset.to_string())?;
             }
+            // One write per batch (each is a disk sync). A crash inside a batch redelivers its updates; the
+            // queue's update IDs make that harmless.
+            self.store.set(store::KEY_OFFSET, &offset.to_string())?;
         }
     }
 
@@ -843,9 +845,38 @@ impl Bridge {
         let Some(who) = msg.from.as_ref().and_then(|u| self.who(u.id)) else {
             return Ok(());
         };
+        // Commands that only look things up (some call OpenCode, which can be slow) and /stop run off the poll loop, so
+        // they never hold up the messages after them, and /stop is never stuck behind a slow /status.
+        if matches!(
+            parse_command(&text),
+            Command::Status | Command::Usage | Command::Dashboard | Command::Queue | Command::Stop(_)
+        ) {
+            let this = Arc::clone(self);
+            let update_id = update.update_id;
+            let task = tokio::spawn(async move {
+                if let Err(e) = this.run_dispatch(update_id, &msg, &who, &text).await {
+                    warn!("handling a command failed: {e:#}");
+                }
+            });
+            // Tests look at the result straight after handing the update over.
+            if cfg!(test) {
+                let _ = task.await;
+            }
+            return Ok(());
+        }
+        self.run_dispatch(update.update_id, &msg, &who, &text).await
+    }
+
+    async fn run_dispatch(
+        self: &Arc<Self>,
+        update_id: i64,
+        msg: &telegram::Message,
+        who: &Who,
+        text: &str,
+    ) -> Result<()> {
         let chat = msg.chat.id;
         let mid = Some(msg.message_id);
-        match self.dispatch(update.update_id, &msg, &who, &text).await {
+        match self.dispatch(update_id, msg, who, text).await {
             Ok(()) => Ok(()),
             // A storage failure is retried: the update stays unacknowledged and comes back.
             Err(e) if e.chain().any(|c| c.is::<rusqlite::Error>()) => Err(e),
@@ -961,7 +992,11 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Cancel(arg) => {
-                let text = self.cancel(who, arg)?;
+                let text = if arg.trim().eq_ignore_ascii_case("stuck") {
+                    self.cancel_stuck(who).await?
+                } else {
+                    self.cancel(who, arg)?
+                };
                 self.reply(chat, mid, &text).await;
             }
             Command::Retry => {
@@ -1409,8 +1444,17 @@ impl Bridge {
         if limit > 0 {
             poll = poll.min(Duration::from_secs((limit / 3).clamp(1, 20)));
         }
+        let mut idle_since: Option<std::time::Instant> = None;
         let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
+                // `/cancel stuck`: the owner of this prompt gave up on it.
+                if self.store.get(&cancel_key(p.id)).ok().flatten().is_some() {
+                    return Ok(Some(TurnResult {
+                        outcome: "failed".into(),
+                        text: String::new(),
+                        error: Some("dropped with /cancel stuck".into()),
+                    }));
+                }
                 let after = self.oc.messages_after(session, &p.oc_message_id).await?;
                 if let Some(after) = &after {
                     if let Some(r) = opencode::turn_result(after) {
@@ -1436,6 +1480,7 @@ impl Bridge {
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
+                    idle_since = None;
                     // A timeout just means "still running".
                     match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
@@ -1444,6 +1489,18 @@ impl Bridge {
                     }
                 } else {
                     idle_polls += 1;
+                    // Idle for this long with no end of turn: OpenCode lost the prompt (killed mid-turn, history
+                    // compacted, too long a history to find it). Don't hold a session slot for ever.
+                    let stuck = self.cfg.opencode.stuck_after_secs;
+                    if stuck > 0
+                        && idle_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(stuck)
+                    {
+                        return Ok(Some(TurnResult {
+                            outcome: "failed".into(),
+                            text: String::new(),
+                            error: Some("OpenCode stopped working on this prompt and never reported an end".into()),
+                        }));
+                    }
                     // Idle but no result: the prompt may still sit in the inbox (for example after an
                     // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
@@ -1480,6 +1537,11 @@ impl Bridge {
         }
         result
     }
+}
+
+/// The key that marks a prompt as dropped by `/cancel stuck`.
+pub(super) fn cancel_key(prompt: i64) -> String {
+    format!("cancel:{prompt}")
 }
 
 #[cfg(test)]

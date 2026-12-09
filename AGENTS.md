@@ -124,6 +124,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
   `dashboard::collect` or the same rules. `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
   rows from their own sessions and no per-person lines.
+- **The poll loop stays quick.** Each `getUpdates` update is decoded on its own (a bad one is skipped and its ID still
+  moves the offset), the offset is saved once per batch, and the commands that only look things up (`/status`, `/usage`,
+  `/dashboard`, `/queue`) and `/stop` run in their own task. Anything that queues a prompt or changes state stays on the
+  loop, so messages keep their order.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).

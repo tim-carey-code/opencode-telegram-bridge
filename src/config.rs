@@ -154,6 +154,9 @@ struct OpenCodeFile {
     /// Seconds a running turn may show no progress before the bot says so (0 turns it off).
     #[serde(default = "default_silence_alert")]
     silence_alert_secs: u64,
+    /// Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
+    #[serde(default = "default_stuck_after")]
+    stuck_after_secs: u64,
     /// Seconds a turn runs before the bot shows a live progress message (0 turns it off).
     #[serde(default = "default_progress_after")]
     progress_after_secs: u64,
@@ -196,6 +199,10 @@ fn default_username() -> String {
 fn default_agent() -> String {
     "plan".into()
 }
+fn default_stuck_after() -> u64 {
+    600
+}
+
 fn default_silence_alert() -> u64 {
     300
 }
@@ -359,6 +366,7 @@ pub struct OpenCodeConfig {
     pub btw_during_turn: bool,
     /// Seconds of silence before an alert; 0 means never.
     pub silence_alert_secs: u64,
+    pub stuck_after_secs: u64,
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
     /// How many sessions may run a turn at once, at least 1.
@@ -685,6 +693,7 @@ impl Config {
                 }),
                 btw_during_turn: file.opencode.btw_during_turn,
                 silence_alert_secs: file.opencode.silence_alert_secs,
+                stuck_after_secs: file.opencode.stuck_after_secs,
                 progress_after_secs: file.opencode.progress_after_secs,
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
