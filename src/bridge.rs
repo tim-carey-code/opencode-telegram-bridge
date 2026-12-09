@@ -28,7 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
-    ("spawn", "Run a prompt in a new session, alongside the others"),
+    ("undo", "Put back the files the last turn changed"),
     ("usage", "Tokens and cost, today and this week"),
     ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
     ("new", "Start a fresh session"),
@@ -58,7 +58,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project\n\
-/spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
+/undo - put back the files the last turn changed and drop that turn (asks first)\n\
 /usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
 /spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
@@ -84,6 +84,7 @@ mod pr;
 mod progress;
 mod schedule;
 mod silence;
+mod undo;
 mod usage;
 
 pub struct Bridge {
@@ -107,8 +108,8 @@ enum Command<'a> {
     Stop(&'a str),
     New,
     Spawn(&'a str),
+    Undo,
     Usage,
-
     Issue(&'a str),
     Queue,
     Cancel(&'a str),
@@ -145,8 +146,8 @@ fn parse_command(text: &str) -> Command<'_> {
         "status" => Command::Status,
         "stop" => Command::Stop(args),
         "spawn" => Command::Spawn(args),
+        "undo" => Command::Undo,
         "usage" => Command::Usage,
-
         "issue" => Command::Issue(args),
         "new" => Command::New,
         "queue" => Command::Queue,
@@ -955,6 +956,7 @@ impl Bridge {
                 }
                 self.wake.notify_one();
             }
+            Command::Undo => self.undo_card(who, chat, mid).await?,
             Command::Usage => {
                 let text = self.usage_text(who, msg.chat.kind == "private").await?;
                 self.reply(chat, mid, &text).await;
@@ -1345,6 +1347,19 @@ impl Bridge {
                 return Ok(());
             }
         };
+        // Kept across restarts: a turn resumed after a restart still started when it first did.
+        let start_key = format!("turn_start:{}", p.id);
+        let recorded_start = self.store.get(&start_key)?.and_then(|v| v.parse::<i64>().ok());
+        // A turn that was already started before a restart may have ended while the bridge was down.
+        let resumed = recorded_start.is_some();
+        let turn_started_ms = match recorded_start {
+            Some(t) => t,
+            None => {
+                let t = store::now_ms();
+                self.store.set(&start_key, &t.to_string())?;
+                t
+            }
+        };
         let submitted = self.submit(&p, &session, &files).await;
         // Files can be large; don't hold them for the whole turn (a re-send reads them again).
         drop(files);
@@ -1396,6 +1411,10 @@ impl Bridge {
         // Save before sending, so a restart resumes delivery instead of running or sending it again.
         self.save_answer(&p, &saved)?;
         info!(prompt = p.id, outcome = %result.outcome, "turn finished");
+        // What a later /undo needs to check that undoing is safe (owner's build turns only).
+        if build && who.is_owner() && !resumed {
+            self.record_turn(&session, &p, turn_started_ms).await;
+        }
         let delivered = self.deliver(&p, &saved).await;
         if build && result.outcome == "succeeded" && delivered.is_ok() {
             self.offer_pr(&who, p.chat_id, &session, &p.text).await;

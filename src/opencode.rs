@@ -81,6 +81,9 @@ pub struct Message {
     /// `succeeded`, `failed` or `interrupted` on `idle` messages.
     pub outcome: Option<String>,
     pub error: Option<Value>,
+    /// Assistant messages only: the files OpenCode's snapshots saw change during the step.
+    #[serde(default)]
+    pub snapshot: Option<MessageSnapshot>,
     /// Assistant messages only: when it was created (epoch ms), the model, the cost in USD and token counts.
     #[serde(default)]
     pub time: Option<MessageTime>,
@@ -122,6 +125,12 @@ pub struct CacheTokens {
     pub read: f64,
     #[serde(default)]
     pub write: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MessageSnapshot {
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 impl Message {
@@ -379,6 +388,49 @@ impl Client {
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 
+    /// The ID of the newest message of `session`, if it has any.
+    pub async fn newest_message_id(&self, session: &str) -> Result<Option<String>, Error> {
+        let req = self
+            .request(reqwest::Method::GET, &format!("/api/session/{session}/message"))
+            .query(&[("order", "desc"), ("limit", "1")]);
+        let page: MessagePage = self.json(req, Self::SHORT).await?;
+        Ok(page.data.into_iter().next().map(|m| m.id))
+    }
+
+    /// Every session of `dir`, archived or not, from any client (not only the bridge's), newest first, at most 100
+    /// each. Used to find out whether anyone else worked in a folder.
+    pub async fn all_sessions(&self, dir: &str) -> Result<Vec<SessionSummary>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Vec<SessionSummary>,
+        }
+        let mut out = Vec::new();
+        for archived in ["false", "true"] {
+            let req = self.request(reqwest::Method::GET, "/api/session").query(&[
+                ("directory", dir),
+                ("order", "desc"),
+                ("limit", "100"),
+                ("archived", archived),
+            ]);
+            out.extend(self.json::<R>(req, Self::SHORT).await?.data);
+        }
+        Ok(out)
+    }
+
+    /// Stage a revert to just before `message_id` and put the files back as they were.
+    pub async fn revert_stage(&self, session: &str, message_id: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/revert/stage"))
+            .json(&json!({ "messageID": message_id, "files": true }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// Make a staged revert final: the reverted turns leave the session's history.
+    pub async fn revert_commit(&self, session: &str) -> Result<(), Error> {
+        let req = self.request(reqwest::Method::POST, &format!("/api/session/{session}/revert/commit"));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
     /// `POST /api/session` pinned to the project directory. Passing `id` makes retries safe.
     pub async fn create_session(
         &self,
@@ -584,6 +636,21 @@ impl Client {
         }
         let req = self.request(reqwest::Method::GET, "/api/session/active");
         Ok(self.json::<R>(req, Self::SHORT).await?.data.keys().cloned().collect())
+    }
+
+    /// `GET /api/experimental/job?status=running`: how many background jobs (long shell commands moved to the
+    /// background, subagents, ...) are running anywhere. Such a job is not in `active_sessions`.
+    pub async fn running_jobs(&self) -> Result<usize, Error> {
+        let req = self
+            .request(reqwest::Method::GET, "/api/experimental/job")
+            .query(&[("status", "running")]);
+        let v = self.json::<Value>(req, Self::SHORT).await?;
+        Ok(match v.get("data") {
+            Some(Value::Array(a)) => a.len(),
+            Some(Value::Object(o)) => o.len(),
+            // An answer of an unknown shape can't be read as "nothing running".
+            _ => 1,
+        })
     }
 
     /// `POST /api/experimental/session/{id}/wait`: returns once the agent is idle,
