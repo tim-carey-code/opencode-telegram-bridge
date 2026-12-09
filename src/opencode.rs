@@ -320,15 +320,27 @@ impl Client {
     const SHORT: Duration = Duration::from_secs(30);
 
     /// `GET /api/agent` in the project directory. Checks auth, the directory and the agent list in one call.
+    /// A folder OpenCode has not loaded yet can answer with an empty list while it starts up, so an empty answer is
+    /// retried for a few seconds before it is believed.
     pub async fn list_agents(&self, dir: &str) -> Result<Vec<AgentInfo>, Error> {
         #[derive(Deserialize)]
         struct R {
             data: Vec<AgentInfo>,
         }
-        let req = self
-            .request(reqwest::Method::GET, "/api/agent")
-            .query(&[("location[directory]", dir)]);
-        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+        let mut agents = Vec::new();
+        for attempt in 0..10 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let req = self
+                .request(reqwest::Method::GET, "/api/agent")
+                .query(&[("location[directory]", dir)]);
+            agents = self.json::<R>(req, Self::SHORT).await?.data;
+            if !agents.is_empty() {
+                break;
+            }
+        }
+        Ok(agents)
     }
 
     /// `GET /api/model`: chat models available in the project directory.

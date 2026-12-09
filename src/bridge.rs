@@ -394,18 +394,8 @@ impl Bridge {
             );
         }
 
-        // A directory OpenCode has not loaded yet can answer with an empty agent list
-        // while it starts up; give it a few seconds before calling the agent missing.
-        let mut agents = Vec::new();
-        for attempt in 0..10 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            agents = self.list_agents_checked(&self.current_dir(&self.owner())?).await?;
-            if !agents.is_empty() {
-                break;
-            }
-        }
+        // `list_agents` waits out the empty list a folder OpenCode is still loading answers with.
+        let agents = self.list_agents_checked(&self.current_dir(&self.owner())?).await?;
         if !agents.iter().any(|a| a.id == self.cfg.opencode.agent) {
             let names: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
             bail!(
