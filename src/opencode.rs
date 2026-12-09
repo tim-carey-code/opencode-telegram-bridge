@@ -329,6 +329,15 @@ impl Client {
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 
+    /// `PATCH /api/session/{id}` with `archived: true`: hides the session from lists, keeps its history
+    /// (it stays openable in OpenCode itself).
+    pub async fn archive_session(&self, session: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
+            .json(&json!({ "archived": true }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
     /// `POST /api/session` pinned to the project directory. Passing `id` makes retries safe.
     pub async fn create_session(
         &self,

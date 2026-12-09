@@ -1535,3 +1535,113 @@ async fn an_old_mode_card_is_refused_after_the_session_changed() {
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
     assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
 }
+
+#[tokio::test]
+async fn closing_a_session_from_the_sessions_card_archives_it_and_drops_its_waiting_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("close.sqlite3")).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "title": "Current", "time": {"created": 1, "updated": 2},
+         "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    // A prompt waiting in the current session (no worker is running, so it stays queued).
+    bridge
+        .handle_update(update(1, USER, USER, "private", "waiting prompt"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/sessions"))
+        .await
+        .unwrap();
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    let keyboard = card["reply_markup"]["inline_keyboard"].as_array().unwrap().clone();
+    assert_eq!(keyboard.last().unwrap()[0]["callback_data"], "c:x:0", "{keyboard:?}");
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+
+    // Close a session… → pick the current one (newest first, so 1) → confirm.
+    let edits = async || bodies(&tg, "/editMessageText").await.len();
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:x:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 1).await;
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 2).await;
+    assert!(
+        bodies(&tg, "/editMessageText").await[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("archived, not deleted")
+    );
+    assert!(
+        bridge.pending_count_for_test() == 1,
+        "nothing dropped before confirming"
+    );
+    bridge
+        .handle_update(tap(5, USER, USER, card_id, "c:y:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 3).await;
+
+    let done = bodies(&tg, "/editMessageText").await[2]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        done.starts_with("Closed ") && done.contains("1 waiting prompt was dropped"),
+        "{done}"
+    );
+    let archived = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH" && r.url.path() == "/api/session/ses_test")
+        .any(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["archived"] == true);
+    assert!(archived, "the session was archived through PATCH");
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    // They were on the closed session, so they moved to the other one.
+    assert_eq!(bridge.current_session_for_test(USER).as_deref(), Some("ses_old"));
+}
+
+#[tokio::test]
+async fn an_admin_cannot_close_someone_elses_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("cx.sqlite3"), "").await;
+    // The owner's session in the same project; the admin has none of their own listed.
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_owner", "title": "Owner work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "hello"))
+        .await
+        .unwrap();
+    let who = bridge.who(777).unwrap();
+    let text = bridge.close_session_for_test(&who, "ses_owner").await;
+    assert!(text.contains("isn't yours"), "{text}");
+    let _ = tg;
+    let patched = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.method.as_str() == "PATCH" && r.url.path() == "/api/session/ses_owner");
+    assert!(!patched);
+}

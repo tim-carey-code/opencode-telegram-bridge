@@ -374,6 +374,24 @@ impl Store {
         })
     }
 
+    /// Cancel every prompt of `session` that hasn't started yet; returns how many. For closing a session.
+    pub fn cancel_queued_for(&self, session: &str) -> Result<usize> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE prompts SET state = 'cancelled', updated_at = ?2 WHERE session_id = ?1 AND state = 'queued'",
+                params![session, now_ms()],
+            )
+        })
+    }
+
+    /// Forget which bot messages belong to `session`, so a reply to one of them can't continue a closed session.
+    pub fn forget_replies(&self, session: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute("DELETE FROM replies WHERE session_id = ?1", [session])
+                .map(|_| ())
+        })
+    }
+
     /// This user's most recent prompt that ran to an end (done or failed).
     pub fn last_finished(&self, user_id: i64, owner: bool) -> Result<Option<Prompt>> {
         self.with(|conn| {

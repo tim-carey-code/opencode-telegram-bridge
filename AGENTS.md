@@ -29,6 +29,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
+| `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |

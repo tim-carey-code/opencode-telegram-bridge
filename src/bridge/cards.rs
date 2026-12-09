@@ -27,6 +27,10 @@ pub(super) enum Card {
     Effort { items: Vec<String> },
     /// Session IDs, in `/sessions` order.
     Sessions { items: Vec<String> },
+    /// Session IDs offered by "Close a session…".
+    CloseList { items: Vec<String> },
+    /// "Close this session?" for one session.
+    CloseConfirm { session: String },
     /// Plan or build for one session.
     Mode { session: String },
     /// "Switch to build?" for one session.
@@ -192,7 +196,19 @@ pub(super) fn session_buttons(ids: &[String], current: &str) -> (Vec<Vec<Button>
             button(format!("{mark}{}", i + 1), format!("c:s:{i}"))
         })
         .collect();
-    (rows(buttons, 5), Card::Sessions { items: ids.to_vec() })
+    let mut rows = rows(buttons, 5);
+    rows.push(vec![button("✖ Close a session…", "c:x:0".into())]);
+    (rows, Card::Sessions { items: ids.to_vec() })
+}
+
+/// Number buttons for choosing which session to close.
+fn close_list_buttons(ids: &[String]) -> Vec<Vec<Button>> {
+    let buttons = ids
+        .iter()
+        .enumerate()
+        .map(|(i, _)| button(format!("{}", i + 1), format!("c:k:{i}")))
+        .collect();
+    rows(buttons, 5)
 }
 
 /// Parse `c:<action>:<n>`.
@@ -303,7 +319,7 @@ impl Bridge {
             .take(super::commands::SESSIONS_SHOWN)
             .map(|s| s.id)
             .collect();
-        if ids.len() < 2 {
+        if ids.is_empty() {
             self.reply(chat, reply_to, &text).await;
             return Ok(());
         }
@@ -401,6 +417,47 @@ impl Bridge {
                 let text = match list.iter().position(|s| s.id == *id) {
                     Some(i) => self.sessions_inner(who, &(i + 1).to_string()).await?,
                     None => "That session no longer exists. Send /sessions again.".into(),
+                };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Sessions { items }, 'x') => {
+                let list = self.sessions_inner(who, "").await?;
+                let rows = close_list_buttons(&items);
+                let text = format!("{list}\n\nWhich session do you want to close?");
+                self.edit(who, chat, message, &text, &rows, Some(&Card::CloseList { items }))
+                    .await;
+                Ok(())
+            }
+            (Card::CloseList { items }, 'k') => {
+                let Some(id) = items.get(n) else {
+                    return self.stale(who, chat, message, stale).await;
+                };
+                let label = self.session_label(id).await;
+                let text = format!(
+                    "Close {label}?\n\nIt stops its running turn and drops its waiting prompts. The session is \
+                     archived, not deleted: its history stays in OpenCode."
+                );
+                let rows = vec![vec![
+                    button("✅ Yes, close it", "c:y:0".into()),
+                    button("Cancel", "c:y:1".into()),
+                ]];
+                self.edit(
+                    who,
+                    chat,
+                    message,
+                    &text,
+                    &rows,
+                    Some(&Card::CloseConfirm { session: id.clone() }),
+                )
+                .await;
+                Ok(())
+            }
+            (Card::CloseConfirm { session }, 'y') => {
+                let text = if n == 0 {
+                    self.close_session(who, &session).await?
+                } else {
+                    "Cancelled. Nothing was closed.".into()
                 };
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
@@ -524,8 +581,9 @@ mod tests {
         );
         let ids: Vec<String> = (0..7).map(|i| format!("ses_{i}")).collect();
         let (rows, _) = session_buttons(&ids, "ses_5");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[1][0], ("✅ 6".into(), "c:s:5".into()));
+        assert_eq!(rows[2][0], ("✖ Close a session…".into(), "c:x:0".into()));
     }
 
     #[test]

@@ -54,6 +54,7 @@ mention the bot, or reply to one of its messages.\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
 mod cards;
+mod close;
 mod commands;
 mod mode;
 
@@ -387,6 +388,22 @@ impl Bridge {
                 anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count_for_test(&self) -> usize {
+        self.store.pending().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_session_for_test(&self, user: i64) -> Option<String> {
+        let who = self.who(user)?;
+        self.store.get(&who.key(store::KEY_SESSION)).ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_session_for_test(&self, who: &Who, session: &str) -> String {
+        self.close_session(who, session).await.unwrap()
     }
 
     #[cfg(test)]
