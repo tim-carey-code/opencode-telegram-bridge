@@ -1724,7 +1724,11 @@ async fn admin_plain_words_act_on_their_own_session_only() {
         .handle_update(update(4, 777, 777, "private", "stop"))
         .await
         .unwrap();
-    assert_eq!(sent_texts(&tg).await.last().unwrap(), "Nothing is running.");
+    // "first" was still waiting, so it is dropped.
+    assert_eq!(
+        sent_texts(&tg).await.last().unwrap(),
+        "Dropped your waiting message. Nothing is running."
+    );
 
     // A sentence with the word in it is a prompt.
     bridge
@@ -1738,7 +1742,7 @@ async fn admin_plain_words_act_on_their_own_session_only() {
         .unwrap();
     let w = bridge.clone();
     let worker = tokio::spawn(async move { w.work().await });
-    until(async || fake.prompts.lock().unwrap().len() >= 3).await;
+    until(async || fake.prompts.lock().unwrap().len() >= 2).await;
     worker.abort();
     let texts: Vec<String> = fake.prompts.lock().unwrap().iter().map(|p| p.2.clone()).collect();
     assert!(
@@ -1746,6 +1750,42 @@ async fn admin_plain_words_act_on_their_own_session_only() {
         "{texts:?}"
     );
     assert!(texts.iter().any(|t| t == "stop"), "{texts:?}");
+}
+
+/// Review of PR 48: an admin's "stop" while their prompt is still waiting drops it, so it never runs.
+#[tokio::test]
+async fn an_admins_stop_drops_their_waiting_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(
+        &dir.path().join("stopq.sqlite3"),
+        "build = \"full\"\nstart_in_build = true",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "delete the old migrations"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "owner work"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(3, 777, 777, "private", "stop"))
+        .await
+        .unwrap();
+    let reply = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(reply.starts_with("Dropped your waiting message."), "{reply}");
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || !fake.prompts.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    worker.abort();
+    let texts: Vec<String> = fake.prompts.lock().unwrap().iter().map(|p| p.2.clone()).collect();
+    assert!(!texts.iter().any(|t| t.contains("migrations")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "owner work"),
+        "the owner's prompt is untouched: {texts:?}"
+    );
 }
 
 #[tokio::test]

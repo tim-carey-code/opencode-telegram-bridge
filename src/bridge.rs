@@ -1060,7 +1060,11 @@ impl Bridge {
                     Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
                     None => None,
                 };
-                let text = self.stop(who, arg, picked).await?;
+                let text = if who.is_owner() {
+                    self.stop(who, arg, picked).await?
+                } else {
+                    self.admin_stop(who, arg, picked).await?
+                };
                 self.reply(chat, mid, &text).await;
             }
             Command::New => {
@@ -1386,6 +1390,23 @@ impl Bridge {
         })
     }
 
+    /// An admin's "stop" means "don't do it": drop their own waiting prompts first (so the next one doesn't start once
+    /// the turn ends), then interrupt their running turn.
+    async fn admin_stop(&self, who: &Who, arg: &str, picked: Option<String>) -> Result<String> {
+        let mut dropped = 0;
+        for p in self.visible_pending(who)? {
+            if p.state == State::Queued && self.store.cancel_queued(p.id)? {
+                dropped += 1;
+            }
+        }
+        let stopped = self.stop(who, arg, picked).await?;
+        Ok(match dropped {
+            0 => stopped,
+            1 => format!("Dropped your waiting message. {stopped}"),
+            n => format!("Dropped your {n} waiting messages. {stopped}"),
+        })
+    }
+
     async fn new_session(&self, who: &Who) -> Result<String> {
         let dir = self.current_dir(who)?;
         let id = self.create_session(who, &dir).await?;
@@ -1399,7 +1420,9 @@ impl Bridge {
         } else {
             !self.visible_pending(who)?.is_empty()
         };
-        Ok(if busy {
+        Ok(if busy && !who.is_owner() {
+            "Started a fresh session. Your earlier conversation is still working; say \"stop\" to drop it.".into()
+        } else if busy {
             "Started a fresh session for your next prompts. Prompts already queued stay in their sessions.".into()
         } else {
             "Started a fresh session.".into()

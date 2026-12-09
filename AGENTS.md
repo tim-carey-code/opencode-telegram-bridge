@@ -163,7 +163,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   what is blocked and that `telegram.owner_name` can allow it), and their `/help`, unknown-command and stall texts
   name no commands. The note only describes the rules; chat text never changes them. An admin's whole message
   "stop", "status" or "start over" (`plain_command`, exact phrases only) runs `/stop`, `/status` or `/new` for
-  them, with the same checks as the command; never add a plain phrase for anything the admin can't already do.
+  them, with the same checks as the command (an admin's stop also drops their own waiting prompts); never add a plain phrase for anything the admin can't already do.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
