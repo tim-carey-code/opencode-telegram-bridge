@@ -180,6 +180,8 @@ install -Dm755 target/release/opencode-telegram ~/.local/bin/opencode-telegram
 
 ## Configure
 
+The quick way: run `opencode-telegram setup` (see [Setup](#setup)). The manual way is below.
+
 ```sh
 mkdir -p ~/.config/opencode-telegram/credentials
 chmod 700 ~/.config/opencode-telegram/credentials
@@ -230,6 +232,15 @@ At startup the bridge checks the bot token (`getMe`), refuses to start if the bo
 webhook (long polling cannot run beside it), checks OpenCode auth and the configured agent (`GET /api/agent` in the
 project directory), and creates or reloads its session. On the very first start it skips Telegram messages that were
 sent before the bridge existed.
+
+### Setup
+
+`opencode-telegram setup` is the guided first run. It asks for your bot token (create the bot with @BotFather's
+`/newbot`; the token is checked with Telegram), your Telegram user ID (send the bot any message and it reads the ID, or
+type it), the project folder, and the OpenCode address. It reads the OpenCode password itself
+(`opencode service get password`), writes `config.toml` and the two credential files next to it (folder `0700`, files
+`0600`), offers to install and start the systemd user service, and ends by running `doctor`. It won't replace existing
+files unless you add `--force`, and it never prints the token or the password. Use `--config PATH` for another location.
 
 ### Doctor
 
