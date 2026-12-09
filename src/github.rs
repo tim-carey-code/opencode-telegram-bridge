@@ -101,6 +101,24 @@ pub fn issue_number(arg: &str) -> Option<i64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
+/// Most issues one `/spawn` starts.
+pub const MAX_SPAWN: usize = 10;
+
+/// Two or more issue numbers (`#244 #245`, `244, 245`), in order, without repeats. `None` unless every word is one.
+pub fn issue_numbers(arg: &str) -> Option<Vec<i64>> {
+    let mut out: Vec<i64> = Vec::new();
+    for word in arg
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+    {
+        let n = issue_number(word)?;
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
 /// A fence word nobody could have written into an issue in advance: it comes from a per-process random hash key
 /// and the clock, and is chosen again if it happens to occur in the text.
 fn fence(text: &str) -> String {
@@ -788,6 +806,14 @@ mod tests {
         std::fs::remove_file(d.path().join(".github/pull_request_template.md")).unwrap();
         std::fs::write(d.path().join(".github/pull_request_template.md"), "## What changed\n").unwrap();
         assert_eq!(pr_template(d.path()).await.unwrap().trim(), outside.to_string_lossy());
+    }
+
+    #[test]
+    fn several_issue_numbers_are_read() {
+        assert_eq!(issue_numbers("#244 #245, 287 #244"), Some(vec![244, 245, 287]));
+        assert_eq!(issue_numbers("#244"), None, "one issue is the single form");
+        assert_eq!(issue_numbers("244 fix it"), None, "any other word makes it a prompt");
+        assert_eq!(issue_numbers(""), None);
     }
 
     #[test]

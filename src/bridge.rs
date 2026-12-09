@@ -60,7 +60,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /project [name] - show or switch the project\n\
 /undo - put back the files the last turn changed and drop that turn (asks first)\n\
 /usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
-/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
+/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others; /spawn #12 #13 #20 starts one session per issue (up to 10)\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
 /schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
@@ -939,6 +939,33 @@ impl Bridge {
                 }
             }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
+            Command::Spawn(arg) if let Some(numbers) = github::issue_numbers(arg) => {
+                if numbers.len() > github::MAX_SPAWN {
+                    let text = format!(
+                        "That's {} issues; /spawn starts at most {} at once.",
+                        numbers.len(),
+                        github::MAX_SPAWN
+                    );
+                    self.reply_only(chat, mid, &text).await;
+                    return Ok(());
+                }
+                // One session per issue, each as if it had its own /spawn. The first keeps the update's ID; the
+                // others get IDs far above Telegram's range, derived from it, so a redelivered update reuses them all.
+                let mut started = 0;
+                for (i, n) in numbers.iter().enumerate() {
+                    let id = update_id + ((i as i64) << 40);
+                    match self.issue_cmd(who, id, chat, msg.message_id, &format!("#{n}")).await? {
+                        Some(text) => self.reply_only(chat, mid, &text).await,
+                        None => started += 1,
+                    }
+                }
+                let note = format!(
+                    "Started {started} of {} sessions. At most {} run at once; the rest wait their turn. Each starts in plan mode.",
+                    numbers.len(),
+                    self.cfg.opencode.max_parallel
+                );
+                self.reply_only(chat, mid, &note).await;
+            }
             Command::Spawn(prompt) if github::issue_number(prompt).is_some() => {
                 let text = self.issue_cmd(who, update_id, chat, msg.message_id, prompt).await?;
                 if let Some(text) = text {

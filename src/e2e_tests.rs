@@ -2607,6 +2607,37 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
 }
 
 #[tokio::test]
+async fn spawn_with_several_issues_handles_each_and_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sp2.sqlite3");
+    let (bridge, tg, _oc, _fake) = admin_setup(&db, "").await;
+    // Owner-only, like a single /spawn.
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/spawn #1 #2"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
+    // More than the cap: refused before anything starts.
+    let many: Vec<String> = (1..=11).map(|n| format!("#{n}")).collect();
+    bridge
+        .handle_update(update(2, USER, USER, "private", &format!("/spawn {}", many.join(" "))))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("at most 10"));
+    // Each issue is tried on its own (the project here is no GitHub repository, so each one is reported).
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/spawn #5 #6"))
+        .await
+        .unwrap();
+    let texts = sent_texts(&tg).await;
+    let n = texts.len();
+    assert!(texts[n - 3].starts_with("Can't read issue #5"), "{texts:?}");
+    assert!(texts[n - 2].starts_with("Can't read issue #6"), "{texts:?}");
+    assert!(texts[n - 1].starts_with("Started 0 of 2 sessions"), "{texts:?}");
+    assert!(Store::open(&db).unwrap().pending().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("us1.sqlite3"), "").await;
