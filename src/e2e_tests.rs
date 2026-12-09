@@ -79,6 +79,9 @@ impl Respond for MessagesResponder {
                 continue;
             }
             if held.contains(text) {
+                // Still running: the assistant has started a tool and not finished it.
+                data.push(json!({"id": format!("msg_run{i}"), "type": "assistant", "agent": "plan", "model": {"id":"m","providerID":"p"}, "time": {"created": 1},
+                    "content": [{"type": "tool", "id": "t1", "name": "read", "state": {"status": "running", "input": {"path": "/srv/p/src/lib.rs"}, "metadata": {}}}]}));
                 data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
                 continue;
             }
@@ -163,6 +166,10 @@ async fn setup_full(
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/editMessageText"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/deleteMessage"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
         .await;
@@ -1644,6 +1651,50 @@ async fn an_admin_cannot_close_someone_elses_session() {
         .iter()
         .any(|r| r.method.as_str() == "PATCH" && r.url.path() == "/api/session/ses_owner");
     assert!(!patched);
+}
+
+#[tokio::test]
+async fn a_long_turn_shows_a_progress_message_that_is_removed_when_the_answer_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("prog.sqlite3"), "progress_after_secs = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "slow"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("⏳ Working"))).await;
+    let progress = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.starts_with("⏳ Working"))
+        .unwrap();
+    assert!(progress.contains("🔧 read lib.rs"), "file name only: {progress}");
+    assert!(!progress.contains("/srv"), "{progress}");
+    assert!(bodies(&tg, "/deleteMessage").await.is_empty(), "still running");
+    // The turn ends: the progress message is deleted and the answer is sent.
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to slow"))).await;
+    until(async || !bodies(&tg, "/deleteMessage").await.is_empty()).await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn quick_turns_get_no_progress_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("quick.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "fast"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to fast"))).await;
+    worker.abort();
+    assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⏳")));
 }
 
 fn long_text(paragraphs: usize) -> String {

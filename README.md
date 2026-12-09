@@ -53,6 +53,14 @@ the pieces it has sent, so if it restarts partway through it carries on with the
 prompt again or repeating what you already got (at most the one piece being sent at that moment can appear twice).
 If Telegram keeps refusing a piece, the prompt is marked failed after four tries and the queue moves on.
 
+## Live progress
+
+While a turn runs, Telegram shows "typing…". After `opencode.progress_after_secs` (default 10, 0 turns it off) the
+bot also sends one "⏳ Working…" message and edits it, at most every few seconds, with the time, the newest tool
+(`🔧 read lib.rs`, a file name or search pattern only, never a command line or a directory) and how many tool calls
+have run. It is deleted when the answer arrives, so quick turns never show it. In a shared group it is visible to
+everyone there, like the answer itself.
+
 ## Sharing the bot
 
 The owner (`telegram.allowed_user_id`) can let other people in as **admins**, each listed under

@@ -144,6 +144,9 @@ struct OpenCodeFile {
     model: Option<ModelFile>,
     #[serde(default = "default_btw")]
     btw_during_turn: bool,
+    /// Seconds a turn runs before the bot shows a live progress message (0 turns it off).
+    #[serde(default = "default_progress_after")]
+    progress_after_secs: u64,
     /// How many sessions may run a turn at the same time (each session still runs one at a time).
     #[serde(default = "default_max_parallel")]
     max_parallel: usize,
@@ -182,6 +185,9 @@ fn default_username() -> String {
 }
 fn default_agent() -> String {
     "plan".into()
+}
+fn default_progress_after() -> u64 {
+    10
 }
 fn default_max_parallel() -> usize {
     3
@@ -314,6 +320,8 @@ pub struct OpenCodeConfig {
     pub agent: String,
     pub model: Option<ModelRef>,
     pub btw_during_turn: bool,
+    /// Seconds before a running turn gets a progress message; 0 means never.
+    pub progress_after_secs: u64,
     /// How many sessions may run a turn at once, at least 1.
     pub max_parallel: usize,
     pub permissions: Vec<PermissionRule>,
@@ -575,6 +583,7 @@ impl Config {
                     variant: m.variant,
                 }),
                 btw_during_turn: file.opencode.btw_during_turn,
+                progress_after_secs: file.opencode.progress_after_secs,
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,
@@ -618,6 +627,7 @@ mod tests {
         assert_eq!(cfg.opencode.agent, "plan");
         assert!(cfg.opencode.password.is_none());
         assert!(cfg.opencode.btw_during_turn);
+        assert_eq!(cfg.opencode.progress_after_secs, 10);
         assert_eq!(cfg.opencode.max_parallel, 3);
         assert_eq!(
             cfg.database,

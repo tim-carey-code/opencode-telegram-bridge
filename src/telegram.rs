@@ -296,6 +296,21 @@ impl Client {
         self.send_with_retry(body).await
     }
 
+    /// Send one plain message (no Markdown, no keyboard) and return its ID.
+    pub async fn send_plain(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<i64, Error> {
+        self.send_with_retry(self.message_body(chat_id, text, reply_to)).await
+    }
+
+    /// Delete one of the bot's messages. A message that is already gone is not an error.
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), Error> {
+        let body = json!({ "chat_id": chat_id, "message_id": message_id });
+        match self.call::<Value>("deleteMessage", body, Duration::from_secs(10)).await {
+            Ok(_) => Ok(()),
+            Err(Error::Api { description, .. }) if description.contains("message to delete not found") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Replace a card's text and keyboard. An empty `rows` removes the buttons.
     pub async fn edit_card(
         &self,
