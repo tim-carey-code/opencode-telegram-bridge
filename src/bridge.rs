@@ -59,7 +59,10 @@ mod cards;
 mod close;
 mod commands;
 mod dash;
+
+mod deliver;
 mod mode;
+mod progress;
 
 pub struct Bridge {
     cfg: Config,
@@ -1110,6 +1113,10 @@ impl Bridge {
                 .finish(p.id, State::Cancelled, Some("sender no longer allowed"))?;
             return Ok(());
         };
+        if let Some(saved) = self.saved_answer(&p) {
+            // The turn finished before a restart; only delivery is left.
+            return self.deliver(&p, &saved).await;
+        }
         if !who.is_owner() && p.state == State::Queued {
             // The owner may have narrowed this admin's providers since the session got its model.
             let dir = self.current_dir(&who)?;
@@ -1188,21 +1195,17 @@ impl Bridge {
         if others_busy || current != session {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
-        let sent = self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
-        self.store.record_replies(
-            p.chat_id,
-            &sent,
-            &session,
-            p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
-        )?;
-        let state = if result.outcome == "failed" {
-            State::Failed
-        } else {
-            State::Done
+        let saved = deliver::Saved {
+            text,
+            failed: result.outcome == "failed",
+            error: result.error.clone(),
+            session: session.clone(),
+            user: p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
         };
-        self.store.finish(p.id, state, result.error.as_deref())?;
-        info!(prompt = p.id, outcome = %result.outcome, "prompt finished");
-        Ok(())
+        // Save before sending, so a restart resumes delivery instead of running or sending it again.
+        self.save_answer(&p, &saved)?;
+        info!(prompt = p.id, outcome = %result.outcome, "turn finished");
+        self.deliver(&p, &saved).await
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
@@ -1237,17 +1240,26 @@ impl Bridge {
     async fn wait_for_turn(&self, p: &Prompt, session: &str) -> TurnResult {
         let mut attempt = 0;
         let mut idle_polls = 0u32;
-        loop {
+        let secs = self.cfg.opencode.progress_after_secs;
+        let mut progress = progress::Progress::new(
+            (secs > 0).then(|| Duration::from_secs(secs)),
+            p.chat_id,
+            p.tg_message_id,
+        );
+        // With progress on, wake every few seconds to refresh it; otherwise wait long.
+        let poll = Duration::from_secs(if secs > 0 { 4 } else { 300 });
+        let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
-                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await?
-                    && let Some(r) = opencode::turn_result(&after)
-                {
-                    return Ok(Some(r));
+                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await? {
+                    if let Some(r) = opencode::turn_result(&after) {
+                        return Ok(Some(r));
+                    }
+                    progress.update(&self.tg, &after).await;
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
-                    // Long wait; a timeout just means "still running".
-                    match self.oc.wait_idle(session, Duration::from_secs(300)).await {
+                    // A timeout just means "still running".
+                    match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
                         Err(opencode::Error::Transport(_)) => {}
                         Err(e) => return Err(e),
@@ -1265,10 +1277,10 @@ impl Bridge {
             }
             .await;
             match step {
-                Ok(Some(r)) => return r,
+                Ok(Some(r)) => break r,
                 Ok(None) => attempt = 0,
                 Err(e) if e.is_not_found() => {
-                    return TurnResult {
+                    break TurnResult {
                         outcome: "failed".into(),
                         text: String::new(),
                         error: Some(format!("the session or prompt disappeared from OpenCode ({e})")),
@@ -1279,7 +1291,9 @@ impl Bridge {
                     backoff(&mut attempt).await;
                 }
             }
-        }
+        };
+        progress.finish(&self.tg).await;
+        result
     }
 }
 
