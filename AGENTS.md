@@ -37,6 +37,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
+| `src/bridge/undo.rs` | `/undo`: lists the last turn's changed files, then (after a tap) reverts them through OpenCode's revert endpoints |
 | `src/bridge/digest.rs` | Morning digest to the owner (`[digest] time`), sent from the worker loop, once per day |
 | `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
 | `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
@@ -107,6 +108,17 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
   through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
   crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
+- **`/undo` only when it is provably safe.** OpenCode's revert restores every file a turn's steps touched without looking at
+  the disk, so `src/bridge/undo.rs` records, when an owner's build turn ends (`record_turn`), the union of the steps'
+  `snapshot.files`, each file's SHA-256 and the session's newest message. `/undo` (owner, build session, not busy) only
+  proceeds if that message is still the newest, no other bridge prompt or any other OpenCode session in the folder was
+  active since the turn started, and every recorded file still hashes the same. The tap re-runs every check under the
+  session lock; an undone turn is marked so it is never offered twice. OpenCode's file paths are relative to the git work
+  tree's top (`github::top_of`), which can sit above the project folder, so files are hashed from that root; a path that
+  doesn't resolve inside the project folder means no undo. Edits by an editor or by a session in a parent or child folder
+  can't be seen, and the card says so. A turn whose files include a folder is never recorded (OpenCode removes a created
+  folder whole), and undo is refused while any other prompt is queued, any other OpenCode session is running or any OpenCode background job runs (`running_jobs`). The turn's
+  start time is stored (`turn_start:<id>`) so a restart doesn't move it; no git root means no record. A turn that edited a `.gitignore`, listed a file older than the turn, or was resumed after a restart is never recorded (files that merely stopped being ignored would look "created" and be deleted). Before reverting, the listed files are copied to `undo-backups/` next to the database (0700, 100 MB cap, kept a week). Don't loosen these checks.
 - **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
   logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
   (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.
