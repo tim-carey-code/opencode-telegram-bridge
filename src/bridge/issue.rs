@@ -41,7 +41,7 @@ impl Bridge {
         let session = format!("ses_telegram_spawn_{update_id}");
         self.create_plan_session_with_id(who, &dir, &session).await?;
         // Remembered, so the build confirmation can say this session holds text written by others.
-        self.store.set(&issue_key(&session), "1")?;
+        self.store.set(&issue_key(&session), &number.to_string())?;
         let q = self.store.enqueue(
             update_id,
             chat,

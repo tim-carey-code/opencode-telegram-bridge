@@ -497,12 +497,70 @@ pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, title: &str, bod
         "gh",
         &top,
         &[
-            "pr", "create", "--base", &base, "--head", branch, "--title", title, "--body", body,
+            "pr", "create", "--draft", "--base", &base, "--head", branch, "--title", title, "--body", body,
         ],
     )
     .await
     .map_err(|e| anyhow::anyhow!("the branch {branch} was pushed, but the pull request was not opened: {e}"))?;
     Ok(url.trim().to_string())
+}
+
+/// The URL of an open pull request whose head is the checked-out branch, if there is one.
+pub async fn open_pr_of_current_branch(dir: &Path) -> Result<Option<String>> {
+    let top = top_of(dir).await?;
+    let branch = run("git", &top, &["rev-parse", "--abbrev-ref", "HEAD"], &[], false)
+        .await?
+        .trim()
+        .to_string();
+    if branch.is_empty() || branch == "HEAD" {
+        return Ok(None);
+    }
+    let text = run(
+        "gh",
+        &top,
+        &[
+            "pr", "list", "--head", &branch, "--state", "open", "--json", "url", "--limit", "1",
+        ],
+        &[],
+        false,
+    )
+    .await?;
+    #[derive(Deserialize)]
+    struct U {
+        url: String,
+    }
+    let list: Vec<U> = serde_json::from_str(&text)?;
+    Ok(list.into_iter().next().map(|u| u.url))
+}
+
+/// The repository's pull request template (up to 4000 bytes), if it has one.
+pub async fn pr_template(dir: &Path) -> Option<String> {
+    let top = top_of(dir).await.ok()?;
+    let bytes = std::fs::read(top.join(".github/pull_request_template.md")).ok()?;
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4000)]).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Splits `files` into those from this turn and new files that were already lying there before it started
+/// (modified before `since_ms`): leftovers of earlier work, never swept into a pull request. Edited and deleted
+/// files always count as this turn's.
+pub async fn split_older(dir: &Path, files: &[Entry], since_ms: i64) -> Result<(Vec<Entry>, Vec<Entry>)> {
+    let top = top_of(dir).await?;
+    let (mut fresh, mut older) = (Vec::new(), Vec::new());
+    for f in files {
+        let old = f.status == "A"
+            && std::fs::metadata(top.join(&f.path))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| (d.as_millis() as i64) < since_ms);
+        if old {
+            older.push(f.clone())
+        } else {
+            fresh.push(f.clone())
+        }
+    }
+    Ok((fresh, older))
 }
 
 /// One check of a pull request.
@@ -655,6 +713,28 @@ mod tests {
         ] {
             assert!(!looks_like_it_holds_a_secret(no), "{no}");
         }
+    }
+
+    #[tokio::test]
+    async fn new_files_from_before_the_session_are_set_aside() {
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init"]);
+        std::fs::write(d.path().join("a.txt"), "1").unwrap();
+        git(d.path(), &["add", "-A"]);
+        git(d.path(), &["commit", "-m", "first"]);
+        std::fs::write(d.path().join("a.txt"), "edited").unwrap();
+        std::fs::write(d.path().join("new.txt"), "x").unwrap();
+        let files = changes(d.path()).await.unwrap().files;
+        let (fresh, older) = split_older(d.path(), &files, 1).await.unwrap();
+        assert_eq!((fresh.len(), older.len()), (2, 0), "everything is newer than the epoch");
+        let later = i64::MAX / 2;
+        let (fresh, older) = split_older(d.path(), &files, later).await.unwrap();
+        assert_eq!(
+            fresh.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["a.txt"],
+            "an edit always counts"
+        );
+        assert_eq!(older.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.txt"]);
     }
 
     #[test]

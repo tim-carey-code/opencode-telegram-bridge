@@ -44,6 +44,12 @@ pub(super) enum Card {
     OpenPr {
         session: String,
         title: String,
+        /// The pull request description shown on the card and posted as the PR body.
+        #[serde(default)]
+        body: String,
+        /// New files older than this (ms since the epoch) are leftovers from before the turn and are not included.
+        #[serde(default)]
+        since_ms: i64,
         /// The files and contents the card showed, as `github::Changes::fingerprint`.
         fingerprint: String,
         /// The listed files, committed exactly as shown.
@@ -520,6 +526,8 @@ impl Bridge {
                 Card::OpenPr {
                     session,
                     title,
+                    body,
+                    since_ms,
                     fingerprint,
                     files,
                 },
@@ -534,7 +542,17 @@ impl Bridge {
                     self.edit(who, chat, message, "Working on it…", &[], None).await;
                 }
                 let text = self
-                    .open_pr_tap(who, chat, &session, &title, &fingerprint, &files, n == 0)
+                    .open_pr_tap(
+                        who,
+                        chat,
+                        &session,
+                        &title,
+                        &body,
+                        since_ms,
+                        &fingerprint,
+                        &files,
+                        n == 0,
+                    )
                     .await?;
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())

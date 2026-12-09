@@ -1380,6 +1380,11 @@ impl Bridge {
                 t
             }
         };
+        // When the session's first turn started: new files older than that are leftovers a PR never includes.
+        let since_key = format!("session_since:{session}");
+        if self.store.get(&since_key)?.is_none() {
+            self.store.set(&since_key, &turn_started_ms.to_string())?;
+        }
         let submitted = self.submit(&p, &session, &files).await;
         // Files can be large; don't hold them for the whole turn (a re-send reads them again).
         drop(files);
@@ -1437,7 +1442,14 @@ impl Bridge {
         }
         let delivered = self.deliver(&p, &saved).await;
         if build && result.outcome == "succeeded" && delivered.is_ok() {
-            self.offer_pr(&who, p.chat_id, &session, &p.text).await;
+            let since = self
+                .store
+                .get(&since_key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(turn_started_ms);
+            self.offer_pr(&who, p.chat_id, &session, &p.text, since).await;
         }
         delivered
     }

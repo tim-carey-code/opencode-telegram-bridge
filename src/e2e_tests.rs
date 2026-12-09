@@ -2781,6 +2781,8 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
         .lock()
         .unwrap()
         .insert("ses_test".into(), ("build".into(), build));
+    // The session began before the files were written, so they are this session's, not leftovers.
+    Store::open(&db).unwrap().set("session_since:ses_test", "1").unwrap();
     bridge
         .handle_update(update(1, USER, USER, "private", "make the change"))
         .await
