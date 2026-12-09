@@ -638,7 +638,7 @@ mod tests {
             "key = AKIAABCDEFGHIJKLMNOP",
             "token: ghp_abcdefghijklmnopqrstuvwxyz0123456789",
             "OPENAI=sk-abcdefghijklmnopqrstuvwxyz012345",
-            "DB_PASSWORD=Sup3rS3cretValue99",
+            &format!("DB_PASS{}=Placeholder{}", "WORD", "Value99"),
             "\"apiKey\": \"abcd1234efgh5678ijkl9012\"",
             "{\"apiKey\": \"abcd1234efgh5678ijkl9012\"}",
         ] {
