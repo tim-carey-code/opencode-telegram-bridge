@@ -5,7 +5,8 @@ It runs on the same Linux machine as the OpenCode V2 service, talks to it over l
 dedicated, persistent session pinned to a configured project directory.
 
 - Long polling only, so there is no public listener.
-- Only your numeric Telegram user ID, in a private chat with the bot, is accepted. Groups and other users are ignored.
+- Only your numeric Telegram user ID is accepted: in your private chat with the bot, or in group chats you list in
+  the config. Other users, and groups you haven't listed, are ignored.
 - Every prompt is written to a local SQLite queue before it is acknowledged. One worker submits prompts in arrival
   order, one turn at a time. Each prompt carries a stable OpenCode message ID, so retries and restarts never submit
   it twice.
@@ -14,6 +15,7 @@ dedicated, persistent session pinned to a configured project directory.
 
 | Input | Behaviour |
 | --- | --- |
+| `/ask <prompt>` | Same as plain text; the reliable way to prompt the bot in a group. |
 | Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
 | `/status` | Whether a turn is running and how many prompts are waiting. |
@@ -22,10 +24,38 @@ dedicated, persistent session pinned to a configured project directory.
 | `/queue` | Lists the running prompt and the waiting ones, numbered. |
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
 | `/retry` | Queues the last finished prompt again. |
+| `/models [filter]` | Lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
+| `/sessions [n]` | Lists this project's Telegram sessions (newest activity first, current one ✅) or switches to session `n` when idle. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. |
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Shows or sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one (only when idle). Each project keeps its own session. |
+
+## Group chats
+
+You can also use the bot in group chats you list under `telegram.allowed_chat_ids`. Even there, it only accepts
+**your** messages; other members can't prompt it or run commands. In a group it only acts on messages meant for it:
+
+- a command, such as `/ask <prompt>`, `/status` or `/status@your_bot` (commands addressed to another bot are ignored),
+- a message that mentions `@your_bot` (the mention is removed from the prompt),
+- a reply to one of the bot's messages.
+
+Ordinary group chatter is ignored. Replies go to the chat the prompt came from, but there is **one queue and one
+session** shared between your private chat and your groups, so `/queue`, `/stop`, `/model` and so on act on the same
+conversation wherever you send them. Everyone in the group sees the bot's replies, which may quote your code.
+
+Telegram's *privacy mode* (on by default) only shows bots commands and replies to their messages. If @-mentions
+don't reach the bridge, use `/ask` or reply to the bot, or turn privacy mode off in BotFather
+(`/mybots` → your bot → Bot Settings → Group Privacy) and re-add the bot to the group.
+
+**Finding the group's ID:** add the bot to the group and send any message there. The bridge logs
+`ignored your message in a group that is not configured` with the group's `chat_id` (a negative number, usually
+starting with `-100`). Put it in the config and restart:
+
+```toml
+[telegram]
+allowed_chat_ids = [-1001234567890]
+```
 
 ## Build
 

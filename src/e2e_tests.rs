@@ -67,13 +67,21 @@ async fn setup(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Ar
 }
 
 async fn setup_with(db: &std::path::Path, extra: &str) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    setup_full(db, "", extra).await
+}
+
+async fn setup_full(
+    db: &std::path::Path,
+    tg_extra: &str,
+    extra: &str,
+) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
     let tg = MockServer::start().await;
     let oc = MockServer::start().await;
     let fake = Arc::new(FakeOpenCode::default());
 
     let ok = |v: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
     Mock::given(path("/bot123:test-token/getMe"))
-        .respond_with(ok(json!({"id": 1, "is_bot": true, "username": "b"})))
+        .respond_with(ok(json!({"id": 1, "is_bot": true, "username": "wrench_dude_bot"})))
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/getWebhookInfo"))
@@ -136,7 +144,7 @@ async fn setup_with(db: &std::path::Path, extra: &str) -> (Arc<Bridge>, MockServ
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
         oc.uri(),
         db.display()
@@ -454,6 +462,15 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect()
     };
+    let listed = send(118, "/models").await;
+    assert!(
+        listed.starts_with("anthropic (API key, billed per token):\n")
+            && listed.contains("claude-sonnet-5-5 (Claude Sonnet 5.5)")
+            && listed.contains("claude-haiku-5-5 (Claude Haiku 5.5)")
+            && listed.ends_with("Switch with /model <name>, for example /model haiku."),
+        "{listed}"
+    );
+    assert!(send(119, "/models gpt").await.starts_with("No available model matches"));
     assert!(send(120, "/model claude").await.starts_with("Several models match"));
     assert!(
         send(121, "/model haiku")
@@ -533,4 +550,124 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .await
             .starts_with("Switched to p (/srv/p), resuming its session.")
     );
+}
+
+#[tokio::test]
+async fn group_prompts_from_the_owner_are_answered_in_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    const GROUP: i64 = -1001234;
+    let (bridge, tg, _oc, fake) = setup_full(&dir.path().join("q.sqlite3"), "allowed_chat_ids = [-1001234]", "").await;
+    bridge.startup_checks().await.unwrap();
+
+    let chat_of_sends = async || -> Vec<(i64, String)> {
+        tg.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .map(|r| {
+                let v: Value = serde_json::from_slice(&r.body).unwrap();
+                (v["chat_id"].as_i64().unwrap(), v["text"].as_str().unwrap().to_string())
+            })
+            .collect()
+    };
+
+    // Chatter, other members and unknown groups are ignored.
+    bridge
+        .handle_update(update(1, USER, GROUP, "supergroup", "just chatting"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, 999, GROUP, "supergroup", "@wrench_dude_bot hack it"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(3, USER, -555, "group", "@wrench_dude_bot hi"))
+        .await
+        .unwrap();
+    assert!(chat_of_sends().await.is_empty());
+
+    bridge
+        .handle_update(update(4, USER, GROUP, "supergroup", "@wrench_dude_bot what is this?"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(5, USER, GROUP, "supergroup", "/ask@wrench_dude_bot and tests?"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(6, USER, USER, "private", "from private"))
+        .await
+        .unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || chat_of_sends().await.len() == 6).await;
+    let sends = chat_of_sends().await;
+    assert_eq!(sends[3], (GROUP, "answer to what is this?".to_string()));
+    assert_eq!(sends[4], (GROUP, "answer to and tests?".to_string()));
+    assert_eq!(sends[5], (USER, "answer to from private".to_string()));
+    let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(
+        texts,
+        ["what is this?", "and tests?", "from private"],
+        "one shared queue, mention stripped"
+    );
+    worker.abort();
+}
+
+#[tokio::test]
+async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.sqlite3");
+    let (bridge, tg, oc, _fake) = setup(&db).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_tui", "title": "From the TUI", "time": {"created": 1, "updated": 3}, "metadata": {}},
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "time": {"created": 1, "updated": 2}, "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    let send = async |id: i64, text: &str| {
+        bridge
+            .handle_update(update(id, USER, USER, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    let listed = send(300, "/sessions").await;
+    assert!(
+        listed.contains("1. (untitled) ✅") && listed.contains("2. Old work") && !listed.contains("TUI"),
+        "{listed}"
+    );
+    let get = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/session" && r.method.as_str() == "GET")
+        .unwrap();
+    let query = get.url.query().unwrap_or("");
+    assert!(
+        query.contains("parentID=null") && query.contains("directory="),
+        "{query}"
+    );
+
+    assert!(send(301, "/sessions 9").await.starts_with("There is no session"));
+    assert_eq!(send(302, "/sessions 1").await, "Already on that session.");
+    send(303, "queued prompt").await;
+    assert!(send(304, "/sessions 2").await.starts_with("Not switching"));
+    let s = Store::open(&db).unwrap();
+    for p in s.pending().unwrap() {
+        s.finish(p.id, crate::store::State::Done, None).unwrap();
+    }
+    assert_eq!(send(305, "/sessions 2").await, "Switched to session: Old work");
+    assert_eq!(s.get(store::KEY_SESSION).unwrap().as_deref(), Some("ses_old"));
 }

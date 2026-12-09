@@ -1,11 +1,11 @@
-//! Queue and session management commands: /queue, /cancel, /retry, /model, /effort, /compact, /project.
+//! Queue and session management commands: /queue, /cancel, /retry, /sessions, /model, /models, /effort, /compact, /project.
 
 use anyhow::Result;
 use tracing::warn;
 
 use super::Bridge;
 use crate::config::ModelRef;
-use crate::opencode::ModelInfo;
+use crate::opencode::{ModelInfo, SessionSummary};
 use crate::store::{self, State};
 
 /// A one-line preview of a prompt.
@@ -42,6 +42,144 @@ pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a
         [one] => Ok(one),
         _ => Err(hits),
     }
+}
+
+/// A provider name, with how it is billed where that is not obvious: Anthropic models are reachable both
+/// with an API key and through a Claude Code login (OpenCode's Claude Agent provider).
+fn provider_heading(provider: &str) -> String {
+    match provider {
+        "anthropic" => "anthropic (API key, billed per token)".into(),
+        "claude-agent" => "claude-agent (Claude Code login, uses your Claude plan)".into(),
+        p => p.to_string(),
+    }
+}
+
+/// Most model lines `/models` lists in one reply; past this it shows providers instead.
+const MODELS_MAX_LINES: usize = 60;
+
+/// The `/models [filter]` reply: available models grouped by provider, in OpenCode's order, with
+/// the session's current model marked. Too many to list shows a per-provider count instead.
+pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filter: &str) -> String {
+    let q = filter.trim().to_lowercase();
+    let hits: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.label().to_lowercase().contains(&q)
+                || m.name.as_deref().unwrap_or("").to_lowercase().contains(&q)
+        })
+        .collect();
+    if hits.is_empty() {
+        return if q.is_empty() {
+            "OpenCode reports no available models. Connect a provider in OpenCode first.".into()
+        } else {
+            format!("No available model matches {filter:?}. Send /models to see them all.")
+        };
+    }
+    // Group by provider, keeping the order providers first appear in.
+    let mut groups: Vec<(&str, Vec<&ModelInfo>)> = Vec::new();
+    for m in &hits {
+        match groups.iter_mut().find(|(p, _)| *p == m.provider_id) {
+            Some((_, list)) => list.push(m),
+            None => groups.push((&m.provider_id, vec![m])),
+        }
+    }
+    let footer = "Switch with /model <name>, for example /model haiku.";
+    if hits.len() > MODELS_MAX_LINES {
+        let providers = if groups.len() == 1 { "provider" } else { "providers" };
+        let mut lines = vec![format!("{} models from {} {providers}:", hits.len(), groups.len())];
+        for (provider, list) in &groups {
+            let mark = if current.is_some_and(|c| c.provider_id == *provider) {
+                " ✅"
+            } else {
+                ""
+            };
+            lines.push(format!("• {} ({}){mark}", provider_heading(provider), list.len()));
+        }
+        lines.push(String::new());
+        lines.push("Too many to list here. Narrow it with /models <provider> or /models <part of a name>.".into());
+        lines.push(footer.into());
+        return lines.join("\n");
+    }
+    let mut lines = Vec::new();
+    for (provider, list) in &groups {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(format!("{}:", provider_heading(provider)));
+        for m in list {
+            let mark = if current.is_some_and(|c| m.matches(c)) {
+                "✅"
+            } else {
+                "•"
+            };
+            let id = m.ref_id();
+            match m.name.as_deref().filter(|n| !n.is_empty() && *n != id) {
+                Some(name) => lines.push(format!("{mark} {id} ({name})")),
+                None => lines.push(format!("{mark} {id}")),
+            }
+        }
+    }
+    if let Some(c) = current
+        && !hits.iter().any(|m| m.matches(c))
+        && q.is_empty()
+    {
+        lines.push(String::new());
+        lines.push(format!("Current model {} is not in OpenCode's list.", label_of(c)));
+    }
+    lines.push(String::new());
+    lines.push(footer.into());
+    lines.join("\n")
+}
+
+/// How many sessions `/sessions` lists.
+const SESSIONS_SHOWN: usize = 10;
+
+/// "5m ago" style age of a millisecond timestamp.
+fn ago(now_ms: f64, then_ms: f64) -> String {
+    let mins = ((now_ms - then_ms) / 60_000.0).max(0.0) as u64;
+    match mins {
+        0 => "just now".into(),
+        1..=59 => format!("{mins}m ago"),
+        60..=1439 => format!("{}h ago", mins / 60),
+        _ => format!("{}d ago", mins / 1440),
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+/// The `/sessions` reply: this project's bridge sessions, newest activity first, current one marked.
+pub(super) fn sessions_text(list: &[SessionSummary], current: &str, project: &str, now_ms: f64) -> String {
+    if list.is_empty() {
+        return format!("No Telegram sessions in {project} yet.");
+    }
+    let mut lines = vec![format!("Sessions in {project}:")];
+    for (i, s) in list.iter().take(SESSIONS_SHOWN).enumerate() {
+        let mark = if s.id == current { " ✅" } else { "" };
+        let title = s
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("(untitled)");
+        lines.push(format!(
+            "{}. {}{mark} · {}",
+            i + 1,
+            preview(title),
+            ago(now_ms, s.time.updated)
+        ));
+    }
+    if list.len() > SESSIONS_SHOWN {
+        lines.push(format!("…and {} older", list.len() - SESSIONS_SHOWN));
+    }
+    lines.push(String::new());
+    lines.push("Switch with /sessions <n>. /new starts another.".into());
+    lines.join("\n")
 }
 
 impl Bridge {
@@ -103,6 +241,83 @@ impl Bridge {
             n => format!("{n} prompts ahead of it."),
         };
         Ok(format!("Retrying: {}\n{place}", preview(&last.text)))
+    }
+
+    pub(super) async fn sessions_cmd(&self, arg: &str) -> String {
+        match self.sessions_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/sessions failed: {e:#}"),
+        }
+    }
+
+    async fn sessions_inner(&self, arg: &str) -> Result<String> {
+        let dir = self.current_dir()?;
+        let current = self.current_session()?;
+        let list = self.oc.list_sessions(&dir).await?;
+        let project = self
+            .cfg
+            .opencode
+            .projects
+            .iter()
+            .find(|(_, p)| p.to_string_lossy() == dir)
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| dir.clone());
+        if arg.is_empty() {
+            return Ok(sessions_text(&list, &current, &project, now_ms()));
+        }
+        let Some(target) = arg
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=list.len().min(SESSIONS_SHOWN)).contains(n))
+            .map(|n| &list[n - 1])
+        else {
+            return Ok(format!("There is no session {arg:?}. Send /sessions to see the list."));
+        };
+        if target.id == current {
+            return Ok("Already on that session.".into());
+        }
+        let counts = self.store.counts()?;
+        if counts.active || counts.waiting > 0 {
+            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
+        }
+        if self.oc.is_running(&current).await.unwrap_or(false) {
+            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
+        }
+        if !self.store.set_if_idle(&[
+            (store::KEY_SESSION, &target.id),
+            (&store::session_key(&dir), &target.id),
+        ])? {
+            return Ok("A prompt arrived meanwhile, so the session was not switched.".into());
+        }
+        if let Err(e) = self.apply_model(&target.id, &dir).await {
+            warn!("cannot apply the model to {}: {e:#}", target.id);
+        }
+        let title = target
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or("(untitled)");
+        Ok(format!("Switched to session: {}", preview(title)))
+    }
+
+    pub(super) async fn models_cmd(&self, arg: &str) -> String {
+        match self.models_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/models failed: {e:#}"),
+        }
+    }
+
+    async fn models_inner(&self, arg: &str) -> Result<String> {
+        let dir = self.current_dir()?;
+        let models = self.oc.list_models(&dir).await?;
+        let current = match self.current_session() {
+            Ok(session) => self.session_model(&session, &dir).await.unwrap_or_else(|e| {
+                warn!("cannot read the session's model: {e:#}");
+                None
+            }),
+            Err(_) => None,
+        };
+        Ok(models_text(&models, current.as_ref(), arg))
     }
 
     pub(super) async fn model_cmd(&self, arg: &str) -> String {
@@ -348,6 +563,67 @@ mod tests {
         assert_eq!(find_model(&models, "claude").unwrap_err().len(), 2);
         assert!(find_model(&models, "llama").unwrap_err().is_empty());
         assert_eq!(models[0].effort_levels(), ["low", "high"]);
+    }
+
+    #[test]
+    fn models_are_grouped_by_provider_with_the_current_one_marked() {
+        let models = vec![
+            model("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            model("openai", "gpt-6.2", "gpt-6.2"),
+            model("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5"),
+        ];
+        let current = ModelRef {
+            provider_id: "anthropic".into(),
+            id: "claude-sonnet-5-5".into(),
+            variant: None,
+        };
+        assert_eq!(
+            models_text(&models, Some(&current), ""),
+            "anthropic (API key, billed per token):\n✅ claude-sonnet-5-5 (Claude Sonnet 5.5)\n• claude-haiku-5-5 (Claude Haiku 5.5)\n\n\
+             openai:\n• gpt-6.2\n\nSwitch with /model <name>, for example /model haiku."
+        );
+        assert!(
+            models_text(&models, None, "HAIKU")
+                .starts_with("anthropic (API key, billed per token):\n• claude-haiku-5-5")
+        );
+        assert!(models_text(&models, None, "llama").starts_with("No available model matches"));
+
+        let many: Vec<_> = (0..70).map(|i| model("openrouter", &format!("m{i}"), "")).collect();
+        let text = models_text(&many, None, "");
+        assert!(
+            text.starts_with("70 models from 1 provider:\n• openrouter (70)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sessions_are_listed_newest_first_with_the_current_one_marked() {
+        let summary = |id: &str, title: Option<&str>, updated: f64| -> SessionSummary {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "title": title, "time": {"created": 0, "updated": updated},
+                "metadata": {"createdBy": "opencode-telegram"}
+            }))
+            .unwrap()
+        };
+        let now = 10.0 * 86_400_000.0;
+        let list = [
+            summary("ses_b", Some("Fix the login bug"), now - 5.0 * 60_000.0),
+            summary("ses_a", None, now - 3.0 * 86_400_000.0),
+        ];
+        assert_eq!(
+            sessions_text(&list, "ses_a", "rimeblood", now),
+            "Sessions in rimeblood:\n1. Fix the login bug · 5m ago\n2. (untitled) ✅ · 3d ago\n\n\
+             Switch with /sessions <n>. /new starts another."
+        );
+        assert_eq!(
+            sessions_text(&[], "x", "rimeblood", now),
+            "No Telegram sessions in rimeblood yet."
+        );
+        let other: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "ses_tui", "time": {"created": 0, "updated": 0}, "metadata": {}
+        }))
+        .unwrap();
+        assert!(!other.is_from_bridge() && list[0].is_from_bridge());
     }
 
     #[test]

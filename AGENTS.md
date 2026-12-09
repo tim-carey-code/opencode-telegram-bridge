@@ -29,7 +29,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, queue worker, /btw /status /stop /new |
-| `src/bridge/commands.rs` | /queue /cancel /retry /model /effort /compact /project |
+| `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
 | `examples/config.example.toml` | Example config (placeholders only; a test parses it) |
@@ -46,7 +46,11 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
   `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
   a way to switch to a write-capable agent without the owner's explicit decision.
-- **Only the owner.** Accept messages only from `telegram.allowed_user_id` in a private chat.
+- **Only the owner.** Accept messages only from `telegram.allowed_user_id`: in their private chat, or in a group
+  listed in `telegram.allowed_chat_ids`, and there only when meant for the bot (command not addressed to another
+  bot, @mention, or reply to the bot). See `intake` in `src/bridge.rs`. Groups share the one queue and session.
+- **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
+  `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
   OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.
