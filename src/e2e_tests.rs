@@ -2133,6 +2133,64 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
 }
 
 #[tokio::test]
+async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("us1.sqlite3"), "").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_mine", "time": {"created": 1, "updated": now}, "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}},
+        {"id": "ses_buddy", "time": {"created": 1, "updated": now}, "metadata": {"createdBy": "opencode-telegram", "telegramUser": 777}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .and(wiremock::matchers::query_param("archived", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .and(wiremock::matchers::query_param("archived", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": []})))
+        .mount(&oc)
+        .await;
+    for (id, cost) in [("ses_mine", 1.25), ("ses_buddy", 0.5)] {
+        let msg = json!({"cursor": {}, "data": [{
+            "id": "msg_1", "type": "assistant", "content": [],
+            "time": {"created": now},
+            "model": {"id": "sonnet", "providerID": "claude-agent"},
+            "cost": cost, "tokens": {"input": 2000, "output": 300, "reasoning": 0, "cache": {"read": 10, "write": 0}}
+        }]});
+        Mock::given(method("GET"))
+            .and(path(format!("/api/session/{id}/message")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(msg))
+            .with_priority(1)
+            .mount(&oc)
+            .await;
+    }
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/usage"))
+        .await
+        .unwrap();
+    let owner = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        owner.contains("Today: $1.75") && owner.contains("buddy: $0.50"),
+        "{owner}"
+    );
+    bridge
+        .handle_update(update(2, 777, 777, "private", "/usage"))
+        .await
+        .unwrap();
+    let admin = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        admin.contains("Today: $0.50") && !admin.contains("1.25") && !admin.contains("buddy"),
+        "{admin}"
+    );
+}
+
+#[tokio::test]
 async fn the_digest_is_sent_once_per_day_to_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dg1.sqlite3");
