@@ -26,8 +26,8 @@ poll_timeout_secs = 30
 # name = "buddy"
 # role = "admin"
 # project = "PROJECT-NAME"
-# # Providers whose models they may use. API-key providers bill you per token,
-# # so the default is only "claude-agent" (your Claude Code login).
+# # Providers whose models they may use (required, no default). API-key providers bill you per
+# # token; "claude-agent" is your own Claude Code login (your Claude plan).
 # providers = ["claude-agent"]
 # # Optional starting model, from one of those providers.
 # # model = "claude-agent/sonnet"

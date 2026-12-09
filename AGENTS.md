@@ -4,8 +4,10 @@ Guidance for AI coding agents (and humans) working on this repository.
 
 ## What this is
 
-A single Rust binary, `opencode-telegram`, that lets one Telegram user send prompts to a local
-OpenCode V2 service. See README.md for the user-facing behaviour and setup.
+A single Rust binary, `opencode-telegram`, that lets one Telegram user (the owner, plus any admins they list) send
+prompts to a local OpenCode V2 service. It is public, MIT-licensed software that anyone runs on their own machine with
+their own bot token, OpenCode and model plans: keep the code and examples free of any one person's paths, IDs, bot
+names or providers. See README.md for the user-facing behaviour and setup.
 
 ## Commands
 

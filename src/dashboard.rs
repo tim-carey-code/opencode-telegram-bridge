@@ -281,7 +281,7 @@ mod tests {
         );
         assert_eq!(
             scrub(
-                "failed at /home/tim/.config/opencode-telegram/credentials/token",
+                "failed at /home/alice/.config/opencode-telegram/credentials/token",
                 "/srv/p"
             ),
             "failed at <path>"
