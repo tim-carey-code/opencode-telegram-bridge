@@ -187,6 +187,9 @@ struct OpenCodeFile {
     /// Extra projects for `/project`, by name.
     #[serde(default)]
     projects: std::collections::BTreeMap<String, PathBuf>,
+    /// Per project name: the branch pull requests from the PR button go to (default: the repository's default branch).
+    #[serde(default)]
+    pr_base: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -411,6 +414,8 @@ pub struct OpenCodeConfig {
     pub permissions: Vec<PermissionRule>,
     /// Projects `/project` can switch between, `project_dir` first.
     pub projects: Vec<(String, PathBuf)>,
+    /// Project folder → the branch PRs from the button go to, where it isn't the repository's default branch.
+    pub pr_base: Vec<(PathBuf, String)>,
 }
 
 /// Where credentials come from. Abstracted so tests don't touch the real environment.
@@ -587,6 +592,17 @@ impl Config {
             } else {
                 projects.push((name.clone(), dir));
             }
+        }
+
+        let mut pr_base = Vec::new();
+        for (name, branch) in &file.opencode.pr_base {
+            let Some((_, dir)) = projects.iter().find(|(n, _)| n == name) else {
+                bail!("opencode.pr_base.{name}: no project by that name");
+            };
+            if !crate::github::valid_branch(branch) {
+                bail!("opencode.pr_base.{name}: {branch:?} is not a branch name");
+            }
+            pr_base.push((dir.clone(), branch.clone()));
         }
 
         let owners: Vec<i64> = file
@@ -811,6 +827,7 @@ impl Config {
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,
+                pr_base,
             },
             database,
             digest_minute_utc: digest_minute_utc(&file.digest)?,
@@ -1059,6 +1076,25 @@ mod tests {
         let text = include_str!("../examples/config.example.toml");
         let cfg = Config::parse(text, &env(&[(BOT_TOKEN_ENV, "1:a"), ("HOME", "/h")])).unwrap();
         assert_eq!(cfg.opencode.permissions, default_permissions());
+    }
+
+    #[test]
+    fn pr_base_names_a_known_project_and_a_plain_branch() {
+        let with = |extra: &str| {
+            MINIMAL.replace(
+                "project_dir = \"/srv/project\"",
+                &format!("project_dir = \"/srv/project\"\n[opencode.projects]\nother = \"/srv/other\"\n[opencode.pr_base]\n{extra}"),
+            )
+        };
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let cfg = Config::parse(&with("other = \"develop\""), &e).unwrap();
+        assert_eq!(
+            cfg.opencode.pr_base,
+            vec![(PathBuf::from("/srv/other"), "develop".to_string())]
+        );
+        assert!(Config::parse(&with("nope = \"develop\""), &e).is_err());
+        assert!(Config::parse(&with("other = \"--evil\""), &e).is_err());
+        assert!(Config::parse(MINIMAL, &e).unwrap().opencode.pr_base.is_empty());
     }
 
     #[test]

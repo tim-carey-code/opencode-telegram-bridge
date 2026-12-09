@@ -3013,6 +3013,7 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
         "{card}"
     );
     assert!(card.contains("look secret") && card.contains("newdir/.env"), "{card}");
+    assert!(card.contains("goes to main") && !card.contains("⚠️"), "{card}");
     let card_id = 1000
         + sent_texts(&tg)
             .await

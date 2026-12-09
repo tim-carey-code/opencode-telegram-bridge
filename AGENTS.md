@@ -132,7 +132,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   changed file (`src/bridge/pr.rs`, `github::changes`); files that look secret are never committed. The tap re-checks the
   folder against the card's fingerprint (paths and contents), refuses while any turn is queued or running, takes a
   per-folder lock, and is used once per card. The commit is built in a temporary index (`GIT_INDEX_FILE`) with
-  `commit-tree` and pushed by commit ID, so the working tree, index and checked-out branch are never touched. Admins never
+  `commit-tree` and pushed by commit ID, so the working tree, index and checked-out branch are never touched. The PR
+  targets the repository's default branch (asked of the remote with `ls-remote --symref`, else `gh repo view`; never
+  the local `origin/HEAD`, which goes stale) or the project's `opencode.pr_base`, never simply the checked-out branch;
+  the offer fetches that branch (only `refs/remotes/origin/<base>` moves) and the card warns when HEAD has commits the
+  base lacks or is behind it. The card stores the base and the HEAD commit; the tap uses that base and refuses if HEAD
+  moved. Admins never
   get the card. The PR's title and body are drafted by the session's own model through `generate` (using the repository's
   `.github/pull_request_template.md` when there is one), shown to the owner whole before the tap, and posted as the PR
   description at creation (no separate comment). `Closes #N` comes only from the bridge (the issue a session was
