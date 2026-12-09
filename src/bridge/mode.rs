@@ -288,6 +288,21 @@ impl Bridge {
         if agent_is_build && level != BuildLevel::None && info.permissions.as_ref() == Some(&build_rules) {
             return Ok(true);
         }
+        // Someone configured to start in build (their settings changed since the session began, say a new
+        // folder): give the session their current build rules rather than dropping it to plan, because they may
+        // never use /mode. Only ever the exact rules their configuration grants now.
+        if agent_is_build && level != BuildLevel::None && self.starts_in_build(who) {
+            info!(
+                session,
+                user = who.id,
+                "build session with old rules; applying the current build rules"
+            );
+            self.oc
+                .set_permissions(session, &build_rules)
+                .await
+                .context("cannot set the session's permission rules")?;
+            return Ok(true);
+        }
         if agent_is_build {
             warn!(
                 session,

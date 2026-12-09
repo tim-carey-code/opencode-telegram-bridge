@@ -28,6 +28,8 @@ struct FakeOpenCode {
     snapshot_files: Mutex<Vec<String>>,
     /// The project folder every session reports as its location.
     project_dir: Mutex<String>,
+    /// Sessions deleted in OpenCode: reading them answers 404.
+    gone: Mutex<std::collections::HashSet<String>>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -35,6 +37,9 @@ struct SessionState(Arc<FakeOpenCode>);
 impl Respond for SessionState {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let id = session_of(req);
+        if self.0.gone.lock().unwrap().contains(&id) {
+            return ResponseTemplate::new(404).set_body_json(json!({"error": "session not found"}));
+        }
         let mut sessions = self.0.sessions.lock().unwrap();
         let entry = sessions.entry(id.clone()).or_insert(("plan".into(), Value::Null));
         if req.method.as_str() == "PATCH" {
@@ -1627,6 +1632,75 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
             .iter()
             .any(|r| (r["action"] == "edit" || r["action"] == "shell") && r["effect"] == "allow"),
         "{rules}"
+    );
+}
+
+/// An admin can't use /new, so a session deleted in OpenCode must not trap them: their next message gets a new one.
+#[tokio::test]
+async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(
+        &dir.path().join("gone.sqlite3"),
+        "build = \"full\"\nstart_in_build = true",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "first"))
+        .await
+        .unwrap();
+    let old = bridge.current_session_for_test(777).unwrap();
+    fake.gone.lock().unwrap().insert(old.clone());
+    bridge
+        .handle_update(update(2, 777, 777, "private", "second"))
+        .await
+        .unwrap();
+    let new = bridge.current_session_for_test(777).unwrap();
+    assert_ne!(old, new, "a new session replaces the deleted one");
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
+    worker.abort();
+    assert!(
+        fake.prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _, t)| s == &new && t.starts_with("second"))
+    );
+}
+
+/// Someone configured to start in build keeps build when their folders change, with exactly the new rules.
+#[tokio::test]
+async fn a_start_in_build_session_gets_the_current_build_rules_instead_of_dropping_to_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = "owner_starts_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]";
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("keep.sqlite3"), extra).await;
+    bridge.startup_checks().await.unwrap();
+    // Made before the folder was added: build rules with no outside folders.
+    fake.sessions.lock().unwrap().insert(
+        "ses_test".into(),
+        (
+            "build".into(),
+            serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap(),
+        ),
+    );
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to hello"))).await;
+    worker.abort();
+    let (agent, rules) = fake.sessions.lock().unwrap()["ses_test"].clone();
+    assert_eq!(agent, "build");
+    assert_eq!(
+        rules,
+        serde_json::to_value(crate::config::build_permissions(
+            crate::config::BuildLevel::Full,
+            &[std::path::PathBuf::from("/srv/work/trees")]
+        ))
+        .unwrap()
     );
 }
 
