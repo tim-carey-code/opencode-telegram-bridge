@@ -462,6 +462,15 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect()
     };
+    let listed = send(118, "/models").await;
+    assert!(
+        listed.starts_with("anthropic:\n")
+            && listed.contains("claude-sonnet-5-5 (Claude Sonnet 5.5)")
+            && listed.contains("claude-haiku-5-5 (Claude Haiku 5.5)")
+            && listed.ends_with("Switch with /model <name>, for example /model haiku."),
+        "{listed}"
+    );
+    assert!(send(119, "/models gpt").await.starts_with("No available model matches"));
     assert!(send(120, "/model claude").await.starts_with("Several models match"));
     assert!(
         send(121, "/model haiku")

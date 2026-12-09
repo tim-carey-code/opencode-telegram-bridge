@@ -21,6 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("cancel", "Drop a waiting prompt: /cancel <n>"),
     ("stop", "Interrupt the current turn"),
     ("retry", "Run the last finished prompt again"),
+    ("models", "List the available models: /models [filter]"),
     ("model", "Show or switch the model: /model <name>"),
     ("effort", "Show or set reasoning effort: /effort <level>"),
     ("compact", "Summarise the session's history to keep it small"),
@@ -38,6 +39,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /cancel <n> - drop waiting prompt n from /queue\n\
 /stop - interrupt the current turn\n\
 /retry - run the last finished prompt again\n\
+/models [filter] - list the available models, by provider\n\
 /model [name|default] - show or switch the model\n\
 /effort [level|default] - show or set reasoning effort\n\
 /compact - summarise the session's history\n\
@@ -67,6 +69,7 @@ enum Command<'a> {
     Cancel(&'a str),
     Retry,
     Model(&'a str),
+    Models(&'a str),
     Effort(&'a str),
     Compact,
     Project(&'a str),
@@ -95,6 +98,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "cancel" => Command::Cancel(args),
         "retry" => Command::Retry,
         "model" => Command::Model(args),
+        "models" => Command::Models(args),
         "effort" => Command::Effort(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
@@ -573,6 +577,10 @@ impl Bridge {
             }
             Command::Model(arg) => {
                 let text = self.model_cmd(arg).await;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Models(arg) => {
+                let text = self.models_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Effort(arg) => {

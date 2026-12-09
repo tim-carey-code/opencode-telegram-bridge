@@ -1,4 +1,4 @@
-//! Queue and session management commands: /queue, /cancel, /retry, /model, /effort, /compact, /project.
+//! Queue and session management commands: /queue, /cancel, /retry, /model, /models, /effort, /compact, /project.
 
 use anyhow::Result;
 use tracing::warn;
@@ -42,6 +42,84 @@ pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a
         [one] => Ok(one),
         _ => Err(hits),
     }
+}
+
+/// Most model lines `/models` lists in one reply; past this it shows providers instead.
+const MODELS_MAX_LINES: usize = 60;
+
+/// The `/models [filter]` reply: available models grouped by provider, in OpenCode's order, with
+/// the session's current model marked. Too many to list shows a per-provider count instead.
+pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filter: &str) -> String {
+    let q = filter.trim().to_lowercase();
+    let hits: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.label().to_lowercase().contains(&q)
+                || m.name.as_deref().unwrap_or("").to_lowercase().contains(&q)
+        })
+        .collect();
+    if hits.is_empty() {
+        return if q.is_empty() {
+            "OpenCode reports no available models. Connect a provider in OpenCode first.".into()
+        } else {
+            format!("No available model matches {filter:?}. Send /models to see them all.")
+        };
+    }
+    // Group by provider, keeping the order providers first appear in.
+    let mut groups: Vec<(&str, Vec<&ModelInfo>)> = Vec::new();
+    for m in &hits {
+        match groups.iter_mut().find(|(p, _)| *p == m.provider_id) {
+            Some((_, list)) => list.push(m),
+            None => groups.push((&m.provider_id, vec![m])),
+        }
+    }
+    let footer = "Switch with /model <name>, for example /model haiku.";
+    if hits.len() > MODELS_MAX_LINES {
+        let providers = if groups.len() == 1 { "provider" } else { "providers" };
+        let mut lines = vec![format!("{} models from {} {providers}:", hits.len(), groups.len())];
+        for (provider, list) in &groups {
+            let mark = if current.is_some_and(|c| c.provider_id == *provider) {
+                " ✅"
+            } else {
+                ""
+            };
+            lines.push(format!("• {provider} ({}){mark}", list.len()));
+        }
+        lines.push(String::new());
+        lines.push("Too many to list here. Narrow it with /models <provider> or /models <part of a name>.".into());
+        lines.push(footer.into());
+        return lines.join("\n");
+    }
+    let mut lines = Vec::new();
+    for (provider, list) in &groups {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(format!("{provider}:"));
+        for m in list {
+            let mark = if current.is_some_and(|c| m.matches(c)) {
+                "✅"
+            } else {
+                "•"
+            };
+            let id = m.ref_id();
+            match m.name.as_deref().filter(|n| !n.is_empty() && *n != id) {
+                Some(name) => lines.push(format!("{mark} {id} ({name})")),
+                None => lines.push(format!("{mark} {id}")),
+            }
+        }
+    }
+    if let Some(c) = current
+        && !hits.iter().any(|m| m.matches(c))
+        && q.is_empty()
+    {
+        lines.push(String::new());
+        lines.push(format!("Current model {} is not in OpenCode's list.", label_of(c)));
+    }
+    lines.push(String::new());
+    lines.push(footer.into());
+    lines.join("\n")
 }
 
 impl Bridge {
@@ -103,6 +181,26 @@ impl Bridge {
             n => format!("{n} prompts ahead of it."),
         };
         Ok(format!("Retrying: {}\n{place}", preview(&last.text)))
+    }
+
+    pub(super) async fn models_cmd(&self, arg: &str) -> String {
+        match self.models_inner(arg.trim()).await {
+            Ok(t) => t,
+            Err(e) => format!("/models failed: {e:#}"),
+        }
+    }
+
+    async fn models_inner(&self, arg: &str) -> Result<String> {
+        let dir = self.current_dir()?;
+        let models = self.oc.list_models(&dir).await?;
+        let current = match self.current_session() {
+            Ok(session) => self.session_model(&session, &dir).await.unwrap_or_else(|e| {
+                warn!("cannot read the session's model: {e:#}");
+                None
+            }),
+            Err(_) => None,
+        };
+        Ok(models_text(&models, current.as_ref(), arg))
     }
 
     pub(super) async fn model_cmd(&self, arg: &str) -> String {
@@ -348,6 +446,34 @@ mod tests {
         assert_eq!(find_model(&models, "claude").unwrap_err().len(), 2);
         assert!(find_model(&models, "llama").unwrap_err().is_empty());
         assert_eq!(models[0].effort_levels(), ["low", "high"]);
+    }
+
+    #[test]
+    fn models_are_grouped_by_provider_with_the_current_one_marked() {
+        let models = vec![
+            model("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            model("openai", "gpt-6.2", "gpt-6.2"),
+            model("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5"),
+        ];
+        let current = ModelRef {
+            provider_id: "anthropic".into(),
+            id: "claude-sonnet-5-5".into(),
+            variant: None,
+        };
+        assert_eq!(
+            models_text(&models, Some(&current), ""),
+            "anthropic:\n✅ claude-sonnet-5-5 (Claude Sonnet 5.5)\n• claude-haiku-5-5 (Claude Haiku 5.5)\n\n\
+             openai:\n• gpt-6.2\n\nSwitch with /model <name>, for example /model haiku."
+        );
+        assert!(models_text(&models, None, "HAIKU").starts_with("anthropic:\n• claude-haiku-5-5"));
+        assert!(models_text(&models, None, "llama").starts_with("No available model matches"));
+
+        let many: Vec<_> = (0..70).map(|i| model("openrouter", &format!("m{i}"), "")).collect();
+        let text = models_text(&many, None, "");
+        assert!(
+            text.starts_with("70 models from 1 provider:\n• openrouter (70)"),
+            "{text}"
+        );
     }
 
     #[test]
