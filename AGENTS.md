@@ -31,6 +31,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
+| `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
+| `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
@@ -75,6 +77,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   (never an API-key provider unless the owner lists it), and `/project`, `/new` and `/spawn` are owner-only.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
+- **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
+  filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
+  Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
+  `dashboard::collect` or the same rules.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
   allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).

@@ -31,6 +31,8 @@ pub(super) enum Card {
     CloseList { items: Vec<String> },
     /// "Close this session?" for one session.
     CloseConfirm { session: String },
+    /// The dashboard; a tap refreshes it.
+    Dashboard,
     /// Plan or build for one session.
     Mode { session: String },
     /// "Switch to build?" for one session.
@@ -421,6 +423,7 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
+            (Card::Dashboard, 'd') => self.refresh_dashboard(who, chat, message).await,
             (Card::Sessions { items }, 'x') => {
                 let list = self.sessions_inner(who, "").await?;
                 let rows = close_list_buttons(&items);

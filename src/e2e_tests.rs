@@ -1645,3 +1645,93 @@ async fn an_admin_cannot_close_someone_elses_session() {
         .any(|r| r.method.as_str() == "PATCH" && r.url.path() == "/api/session/ses_owner");
     assert!(!patched);
 }
+
+/// Sessions of two people in the same project, and failed prompts of both.
+async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Store) {
+    let (bridge, tg, oc, _fake) = admin_setup(db, "").await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_owner", "title": "Owner secret plan", "time": {"created": 1, "updated": 3},
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}},
+        {"id": "ses_buddy", "title": "Buddy work", "time": {"created": 1, "updated": 2}, "agent": "build",
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": 777}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    let s = Store::open(db).unwrap();
+    let a = s.enqueue(90, USER, 900, "mine", "ses_owner", USER).unwrap().prompt;
+    s.finish(
+        a.id,
+        store::State::Failed,
+        Some("cannot read /home/tim/.secret/key and /srv/other/file"),
+    )
+    .unwrap();
+    let b = s.enqueue(91, 777, 910, "theirs", "ses_buddy", 777).unwrap().prompt;
+    s.finish(b.id, store::State::Failed, Some("buddy failure")).unwrap();
+    s.enqueue(92, 777, 920, "waiting", "ses_buddy", 777).unwrap();
+    (bridge, tg, oc, s)
+}
+
+#[tokio::test]
+async fn the_owner_dashboard_shows_everyone_and_scrubs_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d1.sqlite3")).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.starts_with("📊 Dashboard ·"), "{text}");
+    assert!(text.contains("Owner secret plan"), "{text}");
+    assert!(
+        text.contains("• you: 0 running, 0 waiting") && text.contains("• buddy: 0 running, 1 waiting"),
+        "{text}"
+    );
+    assert!(text.contains("buddy failure"), "owner sees admin errors: {text}");
+    assert!(text.contains("cannot read <path> and <path>"), "{text}");
+    assert!(!text.contains("/home/tim") && !text.contains("/srv/other"), "{text}");
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+}
+
+#[tokio::test]
+async fn an_admin_dashboard_shows_only_their_own_sessions_queue_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d2.sqlite3")).await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("Buddy work") && text.contains("🔨 build"), "{text}");
+    assert!(text.contains("waiting 1"), "{text}");
+    assert!(text.contains("buddy failure"), "{text}");
+    for hidden in ["Owner secret plan", "cannot read", "Queues:", "you:"] {
+        assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn refresh_edits_the_dashboard_in_place_and_only_for_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d3.sqlite3")).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/dashboard"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    // Someone else's tap changes nothing.
+    bridge.handle_update(tap(2, 777, USER, card_id, "c:d:0")).await.unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert!(bodies(&tg, "/editMessageText").await.is_empty());
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:d:0"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
+    let edit = bodies(&tg, "/editMessageText").await[0].clone();
+    assert!(edit["text"].as_str().unwrap().starts_with("📊 Dashboard"));
+    assert_eq!(edit["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+}
