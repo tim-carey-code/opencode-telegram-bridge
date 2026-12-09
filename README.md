@@ -162,6 +162,7 @@ session** shared between your private chat and your groups, so `/queue`, `/stop`
 conversation wherever you send them. Everyone in the group sees the bot's replies, which may quote your code.
 In a group, an answer longer than `opencode.group_reply_max_chars` (1500 characters by default, `0` turns it off) is
 sent as its first paragraphs plus the whole answer as a file, `answer.md`; replying to either continues the session.
+If the group doesn't let the bot send files, the whole answer follows as ordinary messages instead.
 
 Telegram's *privacy mode* (on by default) only shows bots commands and replies to their messages. If @-mentions
 don't reach the bridge, use `/ask` or reply to the bot, or turn privacy mode off in BotFather

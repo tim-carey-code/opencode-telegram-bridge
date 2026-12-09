@@ -73,7 +73,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   times ends the prompt as failed, so a dead chat can't stall its session; network failures and Telegram 5xx/429 are an
   outage and are retried with backoff (up to six hours) with the saved answer kept. Chunking (`Client::markdown_chunks`, and `deliver::pieces`,
   which in a group turns an answer over `opencode.group_reply_max_chars` into a head plus the whole answer as a file
-  named `answer.md`) must stay deterministic.
+  named `answer.md`, or when the chat refused the file (`answer_nofile:{id}`), the head plus the whole answer as messages)
+  must stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)

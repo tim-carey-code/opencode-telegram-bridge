@@ -35,6 +35,11 @@ pub(super) fn ack_key(prompt: i64) -> String {
     format!("ack:{prompt}")
 }
 
+/// Set when the chat refused the answer file, so the rest of the answer goes as messages (survives a restart).
+fn no_file_key(prompt: i64) -> String {
+    format!("answer_nofile:{prompt}")
+}
+
 fn sent_key(prompt: i64) -> String {
     format!("answer_sent:{prompt}")
 }
@@ -85,8 +90,9 @@ const ANSWER_FILE: &str = "answer.md";
 
 /// What delivering `text` to `chat` sends, in order. Deterministic, so delivery resumes at the same piece after a
 /// restart. In a group (negative chat ID) an answer over `cap` characters becomes its first paragraphs plus the
-/// whole answer as a file; private chats, and `cap` 0, get every piece in full.
-fn pieces(text: &str, chat: i64, cap: usize) -> Vec<Piece> {
+/// whole answer as a file; private chats, and `cap` 0, get every piece in full. When the chat refused the file
+/// (`no_file`: the bot may not send files there), the head is followed by the whole answer as messages instead.
+fn pieces(text: &str, chat: i64, cap: usize, no_file: bool) -> Vec<Piece> {
     let len = text.chars().count();
     if chat >= 0 || cap == 0 || len <= cap {
         return telegram::Client::markdown_chunks(text)
@@ -103,12 +109,15 @@ fn pieces(text: &str, chat: i64, cap: usize) -> Vec<Piece> {
         .or_else(|| cut.rfind('\n').filter(|&i| i > half))
         .unwrap_or(cut.len());
     let head = crate::markdown::balance_fences(vec![cut[..at].trim_end().to_string()]).remove(0);
-    vec![
-        Piece::Text(format!(
-            "{head}\n\n_…cut short for the group: the whole answer ({len} characters) is in the file below._"
-        )),
-        Piece::File(text.to_string()),
-    ]
+    let mut out = vec![Piece::Text(format!(
+        "{head}\n\n_…cut short for the group: the whole answer ({len} characters) follows below._"
+    ))];
+    if no_file {
+        out.extend(telegram::Client::markdown_chunks(text).into_iter().map(Piece::Text));
+    } else {
+        out.push(Piece::File(text.to_string()));
+    }
+    out
 }
 
 impl Bridge {
@@ -138,7 +147,9 @@ impl Bridge {
     /// Send every piece not yet sent, then finish the prompt. A piece that keeps failing ends the prompt as
     /// failed (the answer is dropped, with the error recorded) so a dead chat can't stall its session.
     pub(super) async fn deliver(&self, p: &Prompt, saved: &Saved) -> Result<()> {
-        let chunks = pieces(&saved.text, p.chat_id, self.cfg.opencode.group_reply_max_chars);
+        let cap = self.cfg.opencode.group_reply_max_chars;
+        let no_file = self.store.get(&no_file_key(p.id))?.is_some();
+        let mut chunks = pieces(&saved.text, p.chat_id, cap, no_file);
         let mut done: usize = self
             .store
             .get(&sent_key(p.id))?
@@ -156,6 +167,7 @@ impl Bridge {
         let mut gave_up: Option<String> = None;
         while done < chunks.len() {
             let reply_to = (done == 0).then_some(p.tg_message_id);
+            let mut file_refused = false;
             let mut attempt = 0;
             let mut outage_tries = 0;
             let outage_since = std::time::Instant::now();
@@ -184,6 +196,15 @@ impl Bridge {
                         }
                         tokio::time::sleep(outage_pause(outage_tries)).await;
                     }
+                    // The chat won't take files (no rights to send documents): send the answer as messages.
+                    Err(e) if matches!(chunks[done], Piece::File(_)) && !is_outage(&e) => {
+                        warn!(
+                            prompt = p.id,
+                            "the chat refused the answer file, sending it as messages: {e}"
+                        );
+                        file_refused = true;
+                        break None;
+                    }
                     Err(e) if attempt < ATTEMPTS => {
                         warn!(
                             prompt = p.id,
@@ -199,6 +220,11 @@ impl Bridge {
                     }
                 }
             };
+            if file_refused {
+                self.store.set(&no_file_key(p.id), "1")?;
+                chunks = pieces(&saved.text, p.chat_id, cap, true);
+                continue;
+            }
             let Some(ids) = ids else { break };
             self.store.record_replies(p.chat_id, &ids, &saved.session, saved.user)?;
             done += 1;
@@ -212,6 +238,7 @@ impl Bridge {
         self.store.finish(p.id, state, error)?;
         self.store.delete(&answer_key(p.id))?;
         self.store.delete(&sent_key(p.id))?;
+        self.store.delete(&no_file_key(p.id))?;
         self.forget_acks(p).await;
         info!(prompt = p.id, failed = saved.failed, "prompt finished");
         Ok(())
@@ -227,12 +254,16 @@ mod tests {
         let para = "word ".repeat(60);
         let long = format!("{para}\n\n{para}\n\n```\n{}\n```\n\n{para}", "code\n".repeat(200));
         // Private chat: unchanged.
-        assert!(pieces(&long, 5, 1500).iter().all(|p| matches!(p, Piece::Text(_))));
+        assert!(
+            pieces(&long, 5, 1500, false)
+                .iter()
+                .all(|p| matches!(p, Piece::Text(_)))
+        );
         // Group, off: unchanged.
-        assert!(pieces(&long, -5, 0).iter().all(|p| matches!(p, Piece::Text(_))));
+        assert!(pieces(&long, -5, 0, false).iter().all(|p| matches!(p, Piece::Text(_))));
         // Group, short: unchanged.
-        assert_eq!(pieces("hi", -5, 1500), vec![Piece::Text("hi".into())]);
-        let p = pieces(&long, -5, 1500);
+        assert_eq!(pieces("hi", -5, 1500, false), vec![Piece::Text("hi".into())]);
+        let p = pieces(&long, -5, 1500, false);
         assert_eq!(p.len(), 2);
         let Piece::Text(head) = &p[0] else { panic!() };
         assert!(head.chars().count() < 1700, "{}", head.len());
@@ -243,7 +274,17 @@ mod tests {
             "a fence cut in the head is closed: {head}"
         );
         assert_eq!(p[1], Piece::File(long.clone()), "the file is exactly the answer");
-        assert_eq!(pieces(&long, -5, 1500), p, "deterministic");
+        assert_eq!(pieces(&long, -5, 1500, false), p, "deterministic");
+        // The chat refused the file: same head, then the whole answer as messages.
+        let q = pieces(&long, -5, 1500, true);
+        assert_eq!(q[0], p[0]);
+        assert_eq!(
+            q[1..],
+            telegram::Client::markdown_chunks(&long)
+                .into_iter()
+                .map(Piece::Text)
+                .collect::<Vec<_>>()[..]
+        );
     }
 
     #[test]

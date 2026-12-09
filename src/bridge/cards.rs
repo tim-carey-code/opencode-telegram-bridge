@@ -578,9 +578,13 @@ impl Bridge {
                 'p',
             ) if n == 2 => {
                 // Exactly the text a tap would post; the card stays usable.
-                let _ = (session, since_ms, fingerprint, files);
+                let _ = (session, since_ms, fingerprint);
                 self.reply_only(chat, Some(message), &super::pr::full_pr_text(&title, &body))
                     .await;
+                if super::pr::files_shown(&files) < files.len() {
+                    self.reply_only(chat, Some(message), &super::pr::all_files_text(&files))
+                        .await;
+                }
                 Ok(())
             }
             (

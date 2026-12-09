@@ -744,6 +744,46 @@ async fn a_long_answer_in_a_group_is_a_short_head_plus_the_whole_answer_as_a_fil
 }
 
 #[tokio::test]
+async fn a_group_that_refuses_files_still_gets_the_whole_answer_as_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    const GROUP: i64 = -1001234;
+    let db = dir.path().join("gn.sqlite3");
+    let (bridge, tg, _oc, _fake) =
+        setup_full(&db, "allowed_chat_ids = [-1001234]", "group_reply_max_chars = 300").await;
+    Mock::given(path("/bot123:test-token/sendDocument"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "ok": false, "error_code": 400, "description": "Bad Request: not enough rights to send documents to the chat"})))
+        .mount(&tg)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    let long = "lots of words here\n\n".repeat(60);
+    bridge
+        .handle_update(update(1, USER, GROUP, "supergroup", &format!("@example_bot {long}")))
+        .await
+        .unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || Store::open(&db).unwrap().pending().unwrap().is_empty()).await;
+    worker.abort();
+    let s = Store::open(&db).unwrap();
+    assert_eq!(s.last_finished(USER, true).unwrap().unwrap().state, store::State::Done);
+    let texts = sent_texts(&tg).await;
+    let head = texts
+        .iter()
+        .position(|t| t.contains("follows below"))
+        .expect("the head was sent");
+    let rest: String = texts[head + 1..].concat();
+    assert!(rest.contains("answer to lots of words here"), "{rest}");
+    assert_eq!(
+        rest.matches("lots of words here").count(),
+        60,
+        "the whole answer follows as messages"
+    );
+}
+
+#[tokio::test]
 async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     let dir = tempfile::tempdir().unwrap();
     const GROUP: i64 = -1001234;

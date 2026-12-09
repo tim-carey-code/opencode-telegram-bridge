@@ -108,11 +108,57 @@ fn build_body(issue: Option<i64>, sections: &str) -> String {
 /// Most summary lines the PR card shows; the whole text is one tap away ("Show full text").
 const SUMMARY_LINES: usize = 5;
 
+/// Characters of the card the changed-file list may take; past it the list is cut and "Show full text" sends it all.
+const FILE_LIST_BUDGET: usize = 1800;
+/// The same for the files left out because they look secret.
+const LEFT_OUT_BUDGET: usize = 500;
+/// Telegram refuses a message over 4096 characters; the card is cut short of that as a last resort.
+const CARD_MAX: usize = 3900;
+
+fn file_line(f: &Entry) -> String {
+    format!("{} {}\n", status_word(&f.status), f.path)
+}
+
+/// How many of `files` fit on the card (all of them when they fit the budget).
+pub(super) fn files_shown(files: &[Entry]) -> usize {
+    let mut used = 0;
+    for (i, f) in files.iter().enumerate() {
+        used += file_line(f).chars().count();
+        if used > FILE_LIST_BUDGET {
+            return i;
+        }
+    }
+    files.len()
+}
+
+/// The card's file list, cut to the budget with a note saying how many more there are.
+fn file_list(files: &[Entry]) -> String {
+    let shown = files_shown(files);
+    let mut out: String = files[..shown].iter().map(file_line).collect();
+    if shown < files.len() {
+        out.push_str(&format!(
+            "…and {} more (Show full text lists every file)\n",
+            files.len() - shown
+        ));
+    }
+    out
+}
+
+/// Every file the tap would commit, for "Show full text" when the card's list was cut.
+pub(super) fn all_files_text(files: &[Entry]) -> String {
+    format!(
+        "All {} files that would be committed:\n{}",
+        files.len(),
+        files.iter().map(file_line).collect::<String>()
+    )
+}
+
 /// A short preview of the PR text for the card: the title, the `Closes` line and the first few lines of the body
 /// (headings, blank lines and the footer skipped). The exact text is sent only when asked for.
 fn compact_preview(title: &str, body: &str) -> String {
     let mut out = format!("Pull request (draft): {title}\n");
     let mut summary = Vec::new();
+    let mut hidden = 0;
     for line in body.lines() {
         let line = line.trim();
         if line == "---" {
@@ -121,18 +167,25 @@ fn compact_preview(title: &str, body: &str) -> String {
         if line.starts_with("Closes #") {
             out.push_str(line);
             out.push('\n');
-        } else if !line.is_empty() && !line.starts_with('#') && summary.len() < SUMMARY_LINES {
-            let short: String = line.chars().take(160).collect();
-            summary.push(if short.len() < line.len() {
-                format!("{short}…")
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if summary.len() < SUMMARY_LINES {
+                let short: String = line.chars().take(160).collect();
+                summary.push(if short.len() < line.len() {
+                    format!("{short}…")
+                } else {
+                    short
+                });
             } else {
-                short
-            });
+                hidden += 1;
+            }
         }
     }
     for l in summary {
         out.push_str(&l);
         out.push('\n');
+    }
+    if hidden > 0 {
+        out.push_str(&format!("(+{hidden} more lines: tap Show full text)\n"));
     }
     out
 }
@@ -264,9 +317,7 @@ impl Bridge {
                 "These {} file(s) would be committed on a new branch and opened as a pull request:\n",
                 changes.files.len()
             ));
-            for f in &changes.files {
-                text.push_str(&format!("{} {}\n", status_word(&f.status), f.path));
-            }
+            text.push_str(&file_list(&changes.files));
         }
         if !older.is_empty() {
             text.push_str(&format!(
@@ -282,7 +333,13 @@ impl Bridge {
         }
         if !changes.left_out.is_empty() {
             text.push_str("\nLeft out because they look secret (never committed):\n");
-            for f in changes.left_out.iter().take(MAX_FILES) {
+            let mut used = 0;
+            for (i, f) in changes.left_out.iter().enumerate() {
+                used += f.chars().count() + 1;
+                if used > LEFT_OUT_BUDGET {
+                    text.push_str(&format!("…and {} more\n", changes.left_out.len() - i));
+                    break;
+                }
                 text.push_str(&format!("{f}\n"));
             }
         }
@@ -305,6 +362,9 @@ impl Bridge {
             preview.push_str("(I could not draft this from the session, so it is generic. Cancel and ask the session to describe its work, or edit the PR on GitHub afterwards.)\n");
         }
         text = format!("{preview}\n{text}");
+        if text.chars().count() > CARD_MAX {
+            text = text.chars().take(CARD_MAX).collect::<String>() + "…";
+        }
         if let Some(w) = generated_warning(&changes.files) {
             text.push_str(&format!("\n{w}\n"));
         }
@@ -546,12 +606,28 @@ mod tests {
         );
         let p = compact_preview("Fix it", &body);
         assert!(p.starts_with("Pull request (draft): Fix it\nCloses #7\n"), "{p}");
-        assert_eq!(p.lines().count(), 2 + SUMMARY_LINES, "{p}");
+        assert_eq!(p.lines().count(), 3 + SUMMARY_LINES, "{p}");
+        assert!(p.ends_with("(+2 more lines: tap Show full text)\n"), "{p}");
         assert!(
             !p.contains("##") && !p.contains("Opened from Telegram") && !p.contains("- f"),
             "{p}"
         );
         assert!(full_pr_text("Fix it", &body).ends_with(&body));
+    }
+
+    #[test]
+    fn a_long_file_list_is_cut_on_the_card_and_sent_whole_on_request() {
+        let files: Vec<Entry> = (0..60)
+            .map(|i| e(&format!("src/some/deep/folder/file_{i:02}.rs"), "M"))
+            .collect();
+        let shown = files_shown(&files);
+        assert!(shown > 0 && shown < 60);
+        let list = file_list(&files);
+        assert!(list.chars().count() < FILE_LIST_BUDGET + 100, "{}", list.len());
+        assert!(list.ends_with(&format!("…and {} more (Show full text lists every file)\n", 60 - shown)));
+        let all = all_files_text(&files);
+        assert!(all.contains("file_00.rs") && all.contains("file_59.rs"));
+        assert_eq!(files_shown(&files[..3]), 3, "a short list is shown whole");
     }
 
     #[test]
