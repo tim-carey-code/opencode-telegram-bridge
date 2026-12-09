@@ -30,6 +30,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("spawn", "Run a prompt in a new session, alongside the others"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
+    ("dashboard", "Sessions, queue and recent errors in one message"),
     ("help", "What this bot can do"),
 ];
 
@@ -50,13 +51,19 @@ mention the bot, or reply to one of its messages.\n\n\
 /project [name] - show or switch the project (only when idle)\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
-/sessions [n] - list this project's sessions, or switch to session n\n\n\
+/sessions [n] - list this project's sessions, or switch to session n\n\
+/dashboard - sessions, what each is doing, the queue and recent errors, with a Refresh button\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
 mod cards;
 mod close;
 mod commands;
+mod dash;
+
+mod deliver;
 mod mode;
+mod progress;
+mod silence;
 
 pub struct Bridge {
     cfg: Config,
@@ -86,6 +93,7 @@ enum Command<'a> {
     Models(&'a str),
     Sessions(&'a str),
     Effort(&'a str),
+    Dashboard,
     Mode(&'a str),
     Compact,
     Project(&'a str),
@@ -118,6 +126,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "models" => Command::Models(args),
         "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
+        "dashboard" | "dash" => Command::Dashboard,
         "mode" => Command::Mode(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
@@ -869,6 +878,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
+            Command::Dashboard => self.dashboard_card(who, chat, mid).await?,
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
@@ -1104,6 +1114,10 @@ impl Bridge {
                 .finish(p.id, State::Cancelled, Some("sender no longer allowed"))?;
             return Ok(());
         };
+        if let Some(saved) = self.saved_answer(&p) {
+            // The turn finished before a restart; only delivery is left.
+            return self.deliver(&p, &saved).await;
+        }
         if !who.is_owner() && p.state == State::Queued {
             // The owner may have narrowed this admin's providers since the session got its model.
             let dir = self.current_dir(&who)?;
@@ -1182,21 +1196,17 @@ impl Bridge {
         if others_busy || current != session {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
-        let sent = self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
-        self.store.record_replies(
-            p.chat_id,
-            &sent,
-            &session,
-            p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
-        )?;
-        let state = if result.outcome == "failed" {
-            State::Failed
-        } else {
-            State::Done
+        let saved = deliver::Saved {
+            text,
+            failed: result.outcome == "failed",
+            error: result.error.clone(),
+            session: session.clone(),
+            user: p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
         };
-        self.store.finish(p.id, state, result.error.as_deref())?;
-        info!(prompt = p.id, outcome = %result.outcome, "prompt finished");
-        Ok(())
+        // Save before sending, so a restart resumes delivery instead of running or sending it again.
+        self.save_answer(&p, &saved)?;
+        info!(prompt = p.id, outcome = %result.outcome, "turn finished");
+        self.deliver(&p, &saved).await
     }
 
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
@@ -1231,17 +1241,55 @@ impl Bridge {
     async fn wait_for_turn(&self, p: &Prompt, session: &str) -> TurnResult {
         let mut attempt = 0;
         let mut idle_polls = 0u32;
-        loop {
+        let secs = self.cfg.opencode.progress_after_secs;
+        let mut progress = progress::Progress::new(
+            (secs > 0).then(|| Duration::from_secs(secs)),
+            p.chat_id,
+            p.tg_message_id,
+        );
+        let limit = self.cfg.opencode.silence_alert_secs;
+        let mut silence = silence::Silence::new(
+            (limit > 0).then(|| Duration::from_secs(limit)),
+            std::time::Instant::now(),
+        );
+        let mut alert: Option<i64> = None;
+        // Wake often enough to refresh progress and to notice a stall; otherwise wait long.
+        let mut poll = Duration::from_secs(300);
+        if secs > 0 {
+            poll = poll.min(Duration::from_secs(4));
+        }
+        if limit > 0 {
+            poll = poll.min(Duration::from_secs((limit / 3).clamp(1, 20)));
+        }
+        let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
-                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await?
-                    && let Some(r) = opencode::turn_result(&after)
-                {
-                    return Ok(Some(r));
+                let after = self.oc.messages_after(session, &p.oc_message_id).await?;
+                if let Some(after) = &after {
+                    if let Some(r) = opencode::turn_result(after) {
+                        return Ok(Some(r));
+                    }
+                    progress.update(&self.tg, after).await;
+                }
+                let print = after.as_deref().map_or(0, silence::fingerprint);
+                match silence.observe(print, std::time::Instant::now()) {
+                    silence::Step::Alert(quiet) => {
+                        alert = self
+                            .tg
+                            .send_plain(p.chat_id, &silence::alert_text(quiet), Some(p.tg_message_id))
+                            .await
+                            .ok();
+                    }
+                    silence::Step::Resumed => {
+                        if let Some(id) = alert.take() {
+                            let _ = self.tg.delete_message(p.chat_id, id).await;
+                        }
+                    }
+                    silence::Step::Nothing => {}
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
-                    // Long wait; a timeout just means "still running".
-                    match self.oc.wait_idle(session, Duration::from_secs(300)).await {
+                    // A timeout just means "still running".
+                    match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
                         Err(opencode::Error::Transport(_)) => {}
                         Err(e) => return Err(e),
@@ -1259,10 +1307,10 @@ impl Bridge {
             }
             .await;
             match step {
-                Ok(Some(r)) => return r,
+                Ok(Some(r)) => break r,
                 Ok(None) => attempt = 0,
                 Err(e) if e.is_not_found() => {
-                    return TurnResult {
+                    break TurnResult {
                         outcome: "failed".into(),
                         text: String::new(),
                         error: Some(format!("the session or prompt disappeared from OpenCode ({e})")),
@@ -1273,7 +1321,13 @@ impl Bridge {
                     backoff(&mut attempt).await;
                 }
             }
+        };
+        progress.finish(&self.tg).await;
+        // The turn is over, so a stall warning is out of date.
+        if let Some(id) = alert.take() {
+            let _ = self.tg.delete_message(p.chat_id, id).await;
         }
+        result
     }
 }
 

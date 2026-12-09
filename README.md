@@ -31,6 +31,7 @@ dedicated, persistent session pinned to a configured project directory.
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Without a level, a card with a button per level. Otherwise sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/mode [plan\|build]` | Switches the current session between read-only **plan** (the default, and what every new session starts in) and **build**. Build asks for a confirmation tap first. `/mode` shows buttons, `/mode build` goes straight to the confirmation, and `/status` and `/sessions` show which sessions are in build. See [Build mode](#build-mode). |
+| `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. **🔄 Refresh** updates it in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 
@@ -45,6 +46,29 @@ Each running session uses your model quota at the same time.
 
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
+
+## Silence alert
+
+If a running turn shows no sign of progress (no new text, no tool starting or finishing) for
+`opencode.silence_alert_secs` (default 300, 0 turns it off), the bot sends one "⚠️ No progress for N minutes"
+message in that prompt's chat and suggests `/stop`. It never interrupts anything itself, because a long tool can
+legitimately go quiet. The warning is deleted when progress resumes or the turn ends, and a later stall
+alerts again. It goes only to the chat that sent the prompt, so an admin's stalls are not sent to the owner.
+
+## Long answers and restarts
+
+A long answer goes out as several messages. The bot saves the finished answer before sending the first one and counts
+the pieces it has sent, so if it restarts partway through it carries on with the next piece instead of running the
+prompt again or repeating what you already got (at most the one piece being sent at that moment can appear twice).
+If Telegram keeps refusing a piece, the prompt is marked failed after four tries and the queue moves on.
+
+## Live progress
+
+While a turn runs, Telegram shows "typing…". After `opencode.progress_after_secs` (default 10, 0 turns it off) the
+bot also sends one "⏳ Working…" message and edits it, at most every few seconds, with the time, the newest tool
+(`🔧 read lib.rs`, a file name or search pattern only, never a command line or a directory) and how many tool calls
+have run. It is deleted when the answer arrives, so quick turns never show it. In a shared group it is visible to
+everyone there, like the answer itself.
 
 ## Sharing the bot
 

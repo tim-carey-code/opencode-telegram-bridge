@@ -2,6 +2,7 @@
 
 mod bridge;
 mod config;
+mod dashboard;
 mod markdown;
 mod opencode;
 mod snapshot;
