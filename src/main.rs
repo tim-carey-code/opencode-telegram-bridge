@@ -4,6 +4,7 @@ mod attachments;
 mod bridge;
 mod config;
 mod dashboard;
+mod github;
 mod markdown;
 mod opencode;
 mod schedule;

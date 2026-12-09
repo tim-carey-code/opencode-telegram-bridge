@@ -2109,6 +2109,30 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
 }
 
 #[tokio::test]
+async fn only_the_owner_can_start_a_session_from_an_issue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("is1.sqlite3"), "").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/issue 3"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
+    assert!(
+        Store::open(&dir.path().join("is1.sqlite3"))
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    );
+    // Bad input gets usage text, and nothing is queued.
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/issue abc"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /spawn #"));
+}
+
+#[tokio::test]
 async fn the_digest_is_sent_once_per_day_to_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("dg1.sqlite3");
@@ -2136,4 +2160,40 @@ async fn no_digest_without_a_configured_time() {
     let (bridge, tg, _oc, _fake) = setup(&dir.path().join("dg2.sqlite3")).await;
     bridge.maybe_send_digest(crate::store::now_ms()).await.unwrap();
     assert!(sent_texts(&tg).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_digest_that_could_not_be_sent_is_retried_and_not_counted_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("dg3.sqlite3");
+    let (bridge, tg, _oc, _fake) = setup_with(&db, "\n[digest]\ntime = \"00:00\"").await;
+    let now = crate::store::now_ms();
+    let slot = now - now.rem_euclid(86_400_000);
+    bridge.maybe_send_digest(now).await.unwrap(); // starts the clock
+    let store = Store::open(&db).unwrap();
+    store.set("digest_last", &(slot - 86_400_000).to_string()).unwrap();
+    // Telegram refuses the send.
+    Mock::given(method("POST"))
+        .and(path("/bot123:test-token/sendMessage"))
+        .respond_with(ResponseTemplate::new(400))
+        .up_to_n_times(5) // one send_text makes five attempts
+        .with_priority(1)
+        .mount(&tg)
+        .await;
+    bridge.maybe_send_digest(now).await.unwrap();
+    assert_ne!(
+        store.get("digest_last").unwrap(),
+        Some(slot.to_string()),
+        "not marked as sent"
+    );
+    let attempts = bodies(&tg, "/sendMessage").await.len();
+    // Not tried again straight away.
+    bridge.maybe_send_digest(now + 1000).await.unwrap();
+    assert_eq!(bodies(&tg, "/sendMessage").await.len(), attempts);
+    // Telegram recovers; a few minutes later the digest goes out and is marked as sent, counting from now.
+    let later = now + 6 * 60_000;
+    bridge.maybe_send_digest(later).await.unwrap();
+    assert_eq!(store.get("digest_last").unwrap(), Some(slot.to_string()));
+    assert_eq!(store.get("digest_cover").unwrap(), Some(later.to_string()));
+    assert!(sent_texts(&tg).await.last().unwrap().starts_with("☀️ Morning digest"));
 }

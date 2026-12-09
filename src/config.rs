@@ -65,7 +65,7 @@ struct FileConfig {
 struct DigestFile {
     /// `HH:MM` local to `utc_offset_minutes`. Absent: no digest.
     time: Option<String>,
-    /// Minutes east of UTC, for example 60 for UTC+1 or -300 for UTC-5.
+    /// Minutes east of UTC, for example 60 for UTC+1 or -300 for UTC-5. A fixed offset: it does not follow daylight saving.
     #[serde(default)]
     utc_offset_minutes: i32,
 }
@@ -652,7 +652,7 @@ fn digest_minute_utc(d: &DigestFile) -> Result<Option<u32>> {
     let Some((h, m)) = parsed.filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m)) else {
         bail!("digest.time must look like 08:00");
     };
-    if d.utc_offset_minutes.abs() > 14 * 60 {
+    if !(-14 * 60..=14 * 60).contains(&d.utc_offset_minutes) {
         bail!("digest.utc_offset_minutes must be between -840 and 840");
     }
     Ok(Some((h * 60 + m - d.utc_offset_minutes).rem_euclid(1440) as u32))
@@ -800,6 +800,10 @@ mod tests {
         assert_eq!(t("[digest]\ntime = \"01:00\"\nutc_offset_minutes = 120"), Some(1380));
         assert!(with("[digest]\ntime = \"25:00\"").is_err());
         assert!(with("[digest]\ntime = \"nine\"").is_err());
+        for off in ["841", "-841", "-2147483648", "2147483647"] {
+            let e = with(&format!("[digest]\ntime = \"08:00\"\nutc_offset_minutes = {off}"));
+            assert!(e.unwrap_err().to_string().contains("utc_offset_minutes"), "{off}");
+        }
     }
 
     #[test]

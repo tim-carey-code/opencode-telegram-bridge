@@ -10,6 +10,11 @@ use super::Bridge;
 use crate::store::{self, Finished};
 
 const KEY_LAST: &str = "digest_last";
+/// When the previous digest was actually sent; the next one starts counting there, so a late send is not counted twice.
+const KEY_COVER: &str = "digest_cover";
+/// When the last failed attempt was, so a down Telegram is retried every few minutes, not every loop.
+const KEY_TRY: &str = "digest_try";
+const RETRY_MS: i64 = 5 * 60_000;
 const DAY_MS: i64 = 86_400_000;
 /// Longest look-back for a digest, so the first one after a long gap stays about a day.
 const MAX_LOOKBACK_MS: i64 = 2 * DAY_MS;
@@ -71,9 +76,16 @@ impl Bridge {
         // The very first run only starts the clock; nobody wants a digest of the whole database.
         if last == 0 {
             self.store.set(KEY_LAST, &slot.to_string())?;
+            self.store.set(KEY_COVER, &now_ms.to_string())?;
             return Ok(());
         }
-        let rows = self.store.finished_since((slot - MAX_LOOKBACK_MS).max(last))?;
+        let tried: i64 = self.store.get(KEY_TRY)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if now_ms - tried < RETRY_MS {
+            return Ok(());
+        }
+        // From when the last digest was sent (not when it was due), at most two days back.
+        let cover: i64 = self.store.get(KEY_COVER)?.and_then(|v| v.parse().ok()).unwrap_or(last);
+        let rows = self.store.finished_since(cover.max(now_ms - MAX_LOOKBACK_MS))?;
         let pending = self.store.pending()?;
         let running = pending.iter().filter(|p| p.state == store::State::Active).count();
         let waiting = pending.len() - running;
@@ -88,10 +100,16 @@ impl Bridge {
                 .map_or_else(|| id.to_string(), |g| g.name.clone()),
         };
         let text = render(&rows, waiting, running, &name);
-        // Recorded first: a failed send is not retried every few seconds, it waits for tomorrow.
-        self.store.set(KEY_LAST, &slot.to_string())?;
-        if self.tg.send_text(owner, &text, None).await.is_err() {
-            warn!("could not send the morning digest");
+        // Marked as sent only once Telegram took it; a failure is tried again in a few minutes.
+        match self.tg.send_text(owner, &text, None).await {
+            Ok(ids) if !ids.is_empty() => {
+                self.store.set(KEY_LAST, &slot.to_string())?;
+                self.store.set(KEY_COVER, &now_ms.to_string())?;
+            }
+            _ => {
+                warn!("could not send the morning digest; will try again");
+                self.store.set(KEY_TRY, &now_ms.to_string())?;
+            }
         }
         Ok(())
     }
