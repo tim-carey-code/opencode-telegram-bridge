@@ -95,6 +95,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't
   be confined to a folder, so never give it to an admin without the owner's explicit decision. Don't add other ways
   to a write-capable agent.
+- **Trusted people are configured, never hard-coded.** `opencode.owner_starts_in_build`, and per admin `start_in_build`,
+  make new sessions start with the build agent and exactly the build rules; `opencode.external_dirs`, and per admin
+  `external_dirs` (admins need `build = "full"`), add `external_directory` allow rules for those folders after the
+  blanket deny (`build_permissions(level, dirs)`), so `reconcile_mode` keeps comparing against the same rules. Folders
+  must be plain absolute paths (no wildcards, no `..`, not a top-level folder) and may not contain the bridge's
+  credentials. Schedules and sessions seeded from a GitHub issue always start in plan (`create_plan_session_with_id`),
+  and the defaults stay off: a public install is plan-only with no outside folders.
 - **Schedules are owner-only and plan-only.** `/schedule`, `/schedules` and `/unschedule` are owner-only (checked in
   `dispatch` next to `/project`). A schedule runs in its own session, ID prefix `SCHEDULE_SESSION_PREFIX`, which
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued

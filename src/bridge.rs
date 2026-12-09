@@ -621,11 +621,26 @@ impl Bridge {
     }
 
     async fn create_session_with_id(&self, who: &Who, dir: &str, id: &str) -> Result<String> {
+        self.create_session_inner(who, dir, id, self.starts_in_build(who)).await
+    }
+
+    /// A session that starts read-only whatever the person's settings: schedules and sessions seeded with text
+    /// written by others (a GitHub issue).
+    async fn create_plan_session_with_id(&self, who: &Who, dir: &str, id: &str) -> Result<String> {
+        self.create_session_inner(who, dir, id, false).await
+    }
+
+    async fn create_session_inner(&self, who: &Who, dir: &str, id: &str, build: bool) -> Result<String> {
         let o = &self.cfg.opencode;
         let model = self.wanted_model(who, dir).await?;
+        let (agent, rules) = if build {
+            (mode::BUILD_AGENT, self.build_rules(who, who.build_level()))
+        } else {
+            (o.agent.as_str(), o.permissions.clone())
+        };
         let info = self
             .oc
-            .create_session(dir, id, &o.agent, model.as_ref(), &o.permissions, who.id)
+            .create_session(dir, id, agent, model.as_ref(), &rules, who.id)
             .await
             .context("cannot create OpenCode session")?;
         info!(session = %info.id, user = who.id, "created OpenCode session");

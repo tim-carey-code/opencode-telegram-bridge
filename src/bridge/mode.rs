@@ -33,6 +33,26 @@ impl Who {
     }
 }
 
+impl Bridge {
+    /// The session rules for build mode for this person: their level, plus the extra folders the config gives them.
+    pub(super) fn build_rules(&self, who: &Who, level: BuildLevel) -> Vec<crate::opencode::PermissionRule> {
+        let dirs = match &who.guest {
+            Some(g) => &g.external_dirs,
+            None => &self.cfg.opencode.external_dirs,
+        };
+        build_permissions(level, dirs)
+    }
+
+    /// Whether a new session of this person starts in build mode (the config says so, and they may build).
+    pub(super) fn starts_in_build(&self, who: &Who) -> bool {
+        let wanted = match &who.guest {
+            Some(g) => g.start_in_build,
+            None => self.cfg.opencode.owner_starts_in_build,
+        };
+        wanted && who.build_level() != BuildLevel::None
+    }
+}
+
 /// Whether a plan-mode answer asks to switch to a write-capable agent.
 pub(super) fn asks_for_build(reply: &str) -> bool {
     let text = reply.to_lowercase();
@@ -185,7 +205,7 @@ impl Bridge {
                 .await
                 .context("cannot switch the agent")?;
             self.oc
-                .set_permissions(session, &build_permissions(level))
+                .set_permissions(session, &self.build_rules(who, level))
                 .await
                 .context("cannot set build permissions")?;
             info!(session, user = who.id, ?level, "session switched to build");
@@ -224,7 +244,7 @@ impl Bridge {
         } else {
             who.build_level()
         };
-        let build_rules = build_permissions(level);
+        let build_rules = self.build_rules(who, level);
         let plan_rules = &self.cfg.opencode.permissions;
         let agent_is_build = info.agent.as_deref() == Some(BUILD_AGENT);
         if agent_is_build && level != BuildLevel::None && info.permissions.as_ref() == Some(&build_rules) {

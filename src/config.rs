@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -112,6 +112,13 @@ struct UserFile {
     /// What `/mode build` may do in the guest's sessions. Off unless the owner opts in.
     #[serde(default)]
     build: BuildLevel,
+    /// Start this person's new sessions in build mode instead of plan (needs `build` other than `none`).
+    #[serde(default)]
+    start_in_build: bool,
+    /// Extra folders this person's build sessions may use besides the project (a worktree folder, say). Needs
+    /// `build = "full"`: the dot-path protections of `edits` can't be applied outside the project.
+    #[serde(default)]
+    external_dirs: Vec<PathBuf>,
 }
 
 /// What a session in build mode may do. The owner's sessions always get [`BuildLevel::Full`].
@@ -154,6 +161,12 @@ struct OpenCodeFile {
     /// Seconds a running turn may show no progress before the bot says so (0 turns it off).
     #[serde(default = "default_silence_alert")]
     silence_alert_secs: u64,
+    /// The owner's new sessions start in build mode (edit and shell) instead of plan. Off by default.
+    #[serde(default)]
+    owner_starts_in_build: bool,
+    /// Extra folders the owner's build sessions may use besides the project folder, such as a git worktree folder.
+    #[serde(default)]
+    external_dirs: Vec<PathBuf>,
     /// Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
     #[serde(default = "default_stuck_after")]
     stuck_after_secs: u64,
@@ -291,7 +304,7 @@ const PROTECTED: &[&str] = &[
 /// The session rules for build mode. OpenCode evaluates the agent's rules and then these, last match
 /// wins, so they decide every action they name. Nothing outside the project folder (`external_directory`)
 /// and no `question` either way: nobody can answer an `ask` from Telegram.
-pub fn build_permissions(level: BuildLevel) -> Vec<PermissionRule> {
+pub fn build_permissions(level: BuildLevel, external_dirs: &[PathBuf]) -> Vec<PermissionRule> {
     if level == BuildLevel::None {
         return default_permissions();
     }
@@ -309,6 +322,12 @@ pub fn build_permissions(level: BuildLevel) -> Vec<PermissionRule> {
     }
     for action in ["external_directory", "question", "subagent"] {
         rules.push(rule(action, "*", "deny"));
+    }
+    // Folders the owner named in the config (a worktree folder, say), allowed back after the blanket deny.
+    for dir in external_dirs {
+        let dir = dir.to_string_lossy();
+        rules.push(rule("external_directory", &dir, "allow"));
+        rules.push(rule("external_directory", &format!("{dir}/*"), "allow"));
     }
     rules
 }
@@ -353,6 +372,8 @@ pub struct Guest {
     pub model: Option<String>,
     /// What build mode may do in this guest's sessions.
     pub build: BuildLevel,
+    pub start_in_build: bool,
+    pub external_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +388,8 @@ pub struct OpenCodeConfig {
     /// Seconds of silence before an alert; 0 means never.
     pub silence_alert_secs: u64,
     pub stuck_after_secs: u64,
+    pub owner_starts_in_build: bool,
+    pub external_dirs: Vec<PathBuf>,
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
     /// How many sessions may run a turn at once, at least 1.
@@ -604,8 +627,43 @@ impl Config {
                 providers,
                 model: g.model,
                 build: g.build,
+                start_in_build: g.start_in_build,
+                external_dirs: g.external_dirs,
             });
         }
+
+        // Trusted-user settings: starting in build needs a build level, extra folders need `full`, and every folder
+        // must be a plain absolute path (a glob character would widen the rule).
+        let check_dirs = |who: &str, dirs: &[PathBuf]| -> Result<()> {
+            for d in dirs {
+                let text = d.to_string_lossy();
+                let plain = d.is_absolute()
+                    && d.components()
+                        .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
+                    && d.components().count() > 3
+                    && !text.contains(['*', '?', '[', ']', '{', '}']);
+                if !plain {
+                    bail!(
+                        "{who}: external_dirs entry {text:?} must be an absolute folder (not / or a top-level folder), without .. or wildcards"
+                    );
+                }
+            }
+            Ok(())
+        };
+        for g in &guests {
+            if g.start_in_build && g.build == BuildLevel::None {
+                bail!("telegram.users: {} has start_in_build but no build level", g.name);
+            }
+            if !g.external_dirs.is_empty() && g.build != BuildLevel::Full {
+                bail!(
+                    "telegram.users: {} has external_dirs, which needs build = \"full\"",
+                    g.name
+                );
+            }
+            check_dirs(&g.name, &g.external_dirs)?;
+        }
+        let owner_external_dirs = file.opencode.external_dirs.clone();
+        check_dirs("opencode", &owner_external_dirs)?;
 
         let token = if need_token {
             let token = resolve_secret(
@@ -682,6 +740,18 @@ impl Config {
             }
         }
 
+        let extra_dirs = owner_external_dirs
+            .iter()
+            .chain(guests.iter().flat_map(|g| g.external_dirs.iter()));
+        for dir in extra_dirs {
+            let dir = resolved(dir);
+            if secret_places.iter().any(|f| resolved(f).starts_with(&dir)) {
+                bail!(
+                    "an external_dirs folder contains the bridge's config or credential files; choose a narrower folder"
+                );
+            }
+        }
+
         Ok(Config {
             telegram: TelegramConfig {
                 token,
@@ -705,6 +775,8 @@ impl Config {
                 btw_during_turn: file.opencode.btw_during_turn,
                 silence_alert_secs: file.opencode.silence_alert_secs,
                 stuck_after_secs: file.opencode.stuck_after_secs,
+                owner_starts_in_build: file.opencode.owner_starts_in_build,
+                external_dirs: owner_external_dirs,
                 progress_after_secs: file.opencode.progress_after_secs,
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
@@ -1049,5 +1121,60 @@ mod tests {
         std::fs::create_dir(dir.path().join("proj")).unwrap();
         std::fs::write(&cfg_path, text(&dir.path().join("proj"))).unwrap();
         Config::load(&cfg_path, &env(&[])).unwrap();
+    }
+
+    #[test]
+    fn extra_folders_are_allowed_after_the_blanket_deny_and_only_when_listed() {
+        let none = build_permissions(BuildLevel::Full, &[]);
+        assert_eq!(effect(&none, "external_directory", "/srv/trees/a/x.rs"), "deny");
+        let dirs = vec![PathBuf::from("/srv/work/trees")];
+        let rules = build_permissions(BuildLevel::Full, &dirs);
+        assert_eq!(effect(&rules, "external_directory", "/srv/work/trees/a/x.rs"), "allow");
+        assert_eq!(effect(&rules, "external_directory", "/srv/work/trees"), "allow");
+        assert_eq!(effect(&rules, "external_directory", "/srv/work/other/x.rs"), "deny");
+        assert_eq!(effect(&rules, "external_directory", "/etc/passwd"), "deny");
+        assert_eq!(effect(&rules, "subagent", "x"), "deny");
+        // The read denies for credential files still hold inside it.
+        assert_eq!(effect(&rules, "read", "/srv/work/trees/a/.env"), "deny");
+    }
+
+    #[test]
+    fn trusted_user_settings_are_validated() {
+        let user = |extra: &str| {
+            format!(
+                "{MINIMAL}\n[[telegram.users]]\nid = 5\nname = \"x\"\nrole = \"admin\"\nproject = \"project\"\nproviders = [\"p\"]\n{extra}\n"
+            )
+        };
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        // OK: full build, start in build, a plain worktree folder.
+        let ok = user("build = \"full\"\nstart_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]");
+        let cfg = Config::parse(&ok, &e).unwrap();
+        assert!(cfg.telegram.guests[0].start_in_build);
+        // start_in_build without a build level; folders without `full`; wildcards, relative, .., top-level folders.
+        assert!(Config::parse(&user("start_in_build = true"), &e).is_err());
+        assert!(Config::parse(&user("build = \"edits\"\nexternal_dirs = [\"/srv/work/trees\"]"), &e).is_err());
+        for bad in [
+            "/srv/work/*",
+            "relative/dir",
+            "/srv/work/../etc",
+            "/",
+            "/home",
+            "/home/me",
+        ] {
+            let t = user(&format!("build = \"full\"\nexternal_dirs = [\"{bad}\"]"));
+            assert!(Config::parse(&t, &e).is_err(), "{bad}");
+        }
+        // The owner's own settings are checked the same way.
+        let owner = MINIMAL.replace(
+            "project_dir = \"/srv/project\"",
+            "project_dir = \"/srv/project\"\nexternal_dirs = [\"/srv/*/x\"]",
+        );
+        let err = Config::parse(&owner, &e).unwrap_err();
+        assert!(err.to_string().contains("external_dirs"), "{err}");
+        let fine = MINIMAL.replace(
+            "project_dir = \"/srv/project\"",
+            "project_dir = \"/srv/project\"\nexternal_dirs = [\"/srv/work/trees\"]",
+        );
+        assert!(Config::parse(&fine, &e).is_ok());
     }
 }
