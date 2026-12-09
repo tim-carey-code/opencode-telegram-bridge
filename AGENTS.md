@@ -33,6 +33,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
+| `src/github.rs` | Reads GitHub through the logged-in `gh` CLI (no token held by the bridge); issue text is untrusted data |
+| `src/bridge/issue.rs` | `/issue <n>`: a new plan session seeded from a GitHub issue (owner only) |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
@@ -87,6 +89,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
   through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
   crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
+- **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
+  logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
+  (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.
+  `/issue` is owner-only like `/spawn`.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
