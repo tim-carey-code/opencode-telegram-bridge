@@ -1245,6 +1245,49 @@ async fn agent_and_rules(fake: &FakeOpenCode, id: &str) -> (String, Vec<(String,
 }
 
 #[tokio::test]
+async fn mode_sent_as_a_reply_switches_that_messages_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, fake) = setup(&dir.path().join("mr.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // A spawned session; its acknowledgement is recorded as one of that session's messages.
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/spawn look around"))
+        .await
+        .unwrap();
+    let ack_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let spawned = created_session(&oc).await["id"].as_str().unwrap().to_string();
+    assert_ne!(spawned, "ses_test");
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": spawned, "time": {"created": 1, "updated": 3}, "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "time": {"created": 1, "updated": 2}, "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    let reply: Update = serde_json::from_value(json!({
+        "update_id": 2,
+        "message": {"message_id": 20, "from": {"id": USER, "is_bot": false}, "chat": {"id": USER, "type": "private"},
+            "date": 0, "text": "/mode build",
+            "reply_to_message": {"message_id": ack_id, "from": {"id": 1, "is_bot": true}}}
+    }))
+    .unwrap();
+    bridge.handle_update(reply).await.unwrap();
+    let confirm_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(3, USER, USER, confirm_id, "c:o:2"))
+        .await
+        .unwrap();
+    until(async || agent_and_rules(&fake, &spawned).await.0 == "build").await;
+    assert_eq!(
+        agent_and_rules(&fake, "ses_test").await.0,
+        "plan",
+        "the current session is untouched"
+    );
+}
+
+#[tokio::test]
 async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, _oc, fake) = setup(&dir.path().join("m.sqlite3")).await;
@@ -1534,7 +1577,7 @@ async fn plan_answers_that_ask_to_switch_get_a_mode_hint_only_for_people_who_can
         .into_iter()
         .find(|t| t.contains("answer to switch to a build agent first"))
         .unwrap();
-    assert!(hinted.contains("Send /mode to switch"), "{hinted}");
+    assert!(hinted.contains("Reply /mode to this answer"), "{hinted}");
     worker.abort();
     let _ = fake;
 }
