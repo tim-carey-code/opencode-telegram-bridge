@@ -113,6 +113,14 @@ bot also sends one "⏳ Working…" message and edits it, at most every few seco
 have run. It is deleted when the answer arrives, so quick turns never show it. In a shared group it is visible to
 everyone there, like the answer itself.
 
+## Morning digest
+
+Set `[digest] time = "08:00"` (and `utc_offset_minutes` for your time zone) and the owner gets one message a day with
+how many prompts finished since the last digest (ok and failed, how many were scheduled runs, who sent them), up to three
+recent errors with file paths cut down, and what is running or waiting now. It goes only to the owner's private chat.
+The offset is a fixed number of minutes and does not follow daylight saving, so adjust it when your clocks change. The last send is kept in the database, so a restart doesn't repeat it, and after downtime you get one digest for the
+gap. If Telegram refuses it, it is tried again every few minutes until it goes through; each digest counts from when the previous one was actually sent. The first start only starts the clock. It is off unless `time` is set.
+
 ## Sharing the bot
 
 The owner (`telegram.allowed_user_id`) can let other people in as **admins**, each listed under
