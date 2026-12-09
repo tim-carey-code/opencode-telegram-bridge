@@ -20,7 +20,7 @@ poll_timeout_secs = 30
 
 # Other people who may use the bot. Each admin gets their own queue, sessions,
 # model and effort, works only in one project (a name from [opencode.projects]),
-# and can't use /project, /new or /spawn. Sessions start on the read-only agent; /mode build
+# and can't use /project or /spawn (/new starts them a fresh session in their project). Sessions start on the read-only agent; /mode build
 # is off for admins unless you set `build` below.
 # A private message from someone not listed is ignored, and their user_id is logged.
 # [[telegram.users]]

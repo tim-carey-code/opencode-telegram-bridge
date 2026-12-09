@@ -87,7 +87,9 @@ pub(super) fn alert_text(quiet: Duration, owner: bool) -> String {
             "⚠️ No progress for {minutes} minutes. It may be on a slow step or stuck. /stop interrupts it; the queue goes on after."
         )
     } else {
-        format!("⚠️ No progress for {minutes} minutes. It may be on a slow step or stuck.")
+        format!(
+            "⚠️ No progress for {minutes} minutes. It may be on a slow step or stuck. Say \"stop\" to interrupt it."
+        )
     }
 }
 

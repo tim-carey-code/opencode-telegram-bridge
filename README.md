@@ -138,12 +138,13 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
   the owner's buttons;
 - can pick only models from their `providers`, which you must list for each admin (for example
   `["claude-agent"]`, the owner's Claude plan through Claude Code). API-key providers stay the owner's unless you list them;
-- can't use `/project`, `/projects`, `/new` or `/spawn`;
+- can't use `/project`, `/projects` or `/spawn` (`/new` gives them a fresh session in their own project);
 - starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
 - doesn't need any commands: they just mention the bot and say what they want. The agent is told not to send them
   to commands, and to say plainly when something is blocked and that you can allow it (`telegram.owner_name` sets how
-  you are named; default "the owner"). Asking again or insisting doesn't change the rules.
+  you are named; default "the owner"). Asking again or insisting doesn't change the rules. A message that is only
+  "stop", "status" or "start over" interrupts their turn, shows their status or starts them a fresh session.
 
 In a shared group, the bot answers in the group, so everyone there sees both the owner's and the admins' answers
 (queues, sessions and buttons stay separate). Keep prompts you want private to your own chat with the bot.
