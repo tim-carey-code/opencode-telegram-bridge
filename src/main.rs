@@ -4,6 +4,7 @@ mod attachments;
 mod bridge;
 mod config;
 mod dashboard;
+mod doctor;
 mod github;
 mod markdown;
 mod opencode;
@@ -23,10 +24,11 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use tracing::{error, info};
 
-const USAGE: &str = "usage: opencode-telegram <run|check|watch> [--config PATH]
+const USAGE: &str = "usage: opencode-telegram <run|check|doctor|watch> [--config PATH]
 
   run     start the bridge in the foreground
   check   verify the config, the bot token and the OpenCode connection, then exit
+  doctor  check everything the bridge needs and say how to fix what is wrong (changes nothing)
   watch   live read-only terminal dashboard (add --once to print one snapshot and exit)
 
 The config defaults to $XDG_CONFIG_HOME/opencode-telegram/config.toml.
@@ -104,11 +106,21 @@ fn password_from_opencode_cli() -> Option<config::Secret> {
 
 async fn real_main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
-    if !["run", "check", "watch"].contains(&args.command.as_str()) {
+    if !["run", "check", "doctor", "watch"].contains(&args.command.as_str()) {
         bail!("{USAGE}");
     }
     if args.once && args.command != "watch" {
         bail!("--once only applies to watch\n\n{USAGE}");
+    }
+    if args.command == "doctor" {
+        let env = config::ProcessEnv;
+        let path = args.config.unwrap_or_else(|| config::default_config_path(&env));
+        let findings = doctor::diagnose(&path, &env).await;
+        print!("{}", doctor::render(&findings));
+        if !doctor::healthy(&findings) {
+            bail!("doctor found problems");
+        }
+        return Ok(());
     }
     if args.command == "watch" {
         // Read-only: it never talks to Telegram, so it must not need the bot token.
