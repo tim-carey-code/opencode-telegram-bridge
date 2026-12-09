@@ -131,6 +131,11 @@ pub struct SessionTimes {
 impl SessionSummary {
     /// Sessions this bridge created carry `metadata.createdBy`. Others (from the TUI, say) may use a
     /// write-capable agent, so the bridge never switches to them.
+    /// The Telegram user the session was created for (absent on sessions from before multiple users).
+    pub fn telegram_user(&self) -> Option<i64> {
+        self.metadata.as_ref()?.get("telegramUser")?.as_i64()
+    }
+
     pub fn is_from_bridge(&self) -> bool {
         self.metadata
             .as_ref()
@@ -302,13 +307,14 @@ impl Client {
         agent: &str,
         model: Option<&ModelRef>,
         permissions: &[PermissionRule],
+        user: i64,
     ) -> Result<SessionInfo, Error> {
         let mut body = json!({
             "id": id,
             "agent": agent,
             "location": { "directory": dir },
             "permissions": permissions,
-            "metadata": { "createdBy": "opencode-telegram" },
+            "metadata": { "createdBy": "opencode-telegram", "telegramUser": user },
         });
         if let Some(m) = model {
             body["model"] = model_json(m);

@@ -51,9 +51,14 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
   `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
   a way to switch to a write-capable agent without the owner's explicit decision.
-- **Only the owner.** Accept messages only from `telegram.allowed_user_id`: in their private chat, or in a group
-  listed in `telegram.allowed_chat_ids`, and there only when meant for the bot (command not addressed to another
-  bot, @mention, or reply to the bot). See `intake` in `src/bridge.rs`. Groups share the queue and the current session.
+- **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
+  (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
+  only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
+  in `src/bridge.rs`.
+- **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
+  replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
+  project, they see only their own prompts, sessions and cards, their models come only from their `providers`
+  (never an API-key provider unless the owner lists it), and `/project`, `/new` and `/spawn` are owner-only.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the

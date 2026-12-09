@@ -6,8 +6,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use super::Bridge;
 use super::commands::{label_of, provider_heading};
+use super::{Bridge, Who};
 use crate::config::ModelRef;
 use crate::opencode::ModelInfo;
 use crate::telegram::{Button, CallbackQuery};
@@ -29,8 +29,24 @@ pub(super) enum Card {
     Sessions { items: Vec<String> },
 }
 
+/// A card as stored: who asked for it, and what it offers. Only that person may tap it.
+#[derive(Debug, Serialize, Deserialize)]
+struct Stored {
+    user: i64,
+    #[serde(flatten)]
+    card: Card,
+}
+
 fn card_key(chat: i64, message: i64) -> String {
     format!("card:{chat}:{message}")
+}
+
+fn stored(who: &Who, card: &Card) -> String {
+    serde_json::to_string(&Stored {
+        user: who.id,
+        card: card.clone(),
+    })
+    .unwrap_or_default()
 }
 
 fn button(text: impl Into<String>, data: String) -> Button {
@@ -189,13 +205,18 @@ fn parse_data(data: &str) -> Option<(char, usize)> {
 
 impl Bridge {
     /// Send a card and remember what it offers.
-    async fn send_card(&self, chat: i64, reply_to: Option<i64>, text: &str, rows: &[Vec<Button>], card: &Card) {
+    async fn send_card(
+        &self,
+        who: &Who,
+        chat: i64,
+        reply_to: Option<i64>,
+        text: &str,
+        rows: &[Vec<Button>],
+        card: &Card,
+    ) {
         match self.tg.send_card(chat, text, rows, reply_to).await {
             Ok(id) => {
-                if let Err(e) = self
-                    .store
-                    .set(&card_key(chat, id), &serde_json::to_string(card).unwrap_or_default())
-                {
+                if let Err(e) = self.store.set(&card_key(chat, id), &stored(who, card)) {
                     error!("cannot store a card: {e:#}");
                 }
             }
@@ -203,13 +224,13 @@ impl Bridge {
         }
     }
 
-    async fn edit(&self, chat: i64, message: i64, text: &str, rows: &[Vec<Button>], card: Option<&Card>) {
+    async fn edit(&self, who: &Who, chat: i64, message: i64, text: &str, rows: &[Vec<Button>], card: Option<&Card>) {
         if let Err(e) = self.tg.edit_card(chat, message, text, rows).await {
             warn!("editing a card failed: {e}");
         }
         let key = card_key(chat, message);
         let res = match card {
-            Some(c) => self.store.set(&key, &serde_json::to_string(c).unwrap_or_default()),
+            Some(c) => self.store.set(&key, &stored(who, c)),
             None => self.store.delete(&key),
         };
         if let Err(e) = res {
@@ -217,9 +238,9 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn models_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
-        let dir = self.current_dir()?;
-        let models = self.oc.list_models(&dir).await?;
+    pub(super) async fn models_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let dir = self.current_dir(who)?;
+        let models = self.usable_models(who, &dir).await?;
         if models.is_empty() {
             self.reply(
                 chat,
@@ -229,15 +250,18 @@ impl Bridge {
             .await;
             return Ok(());
         }
-        let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+        let current = self
+            .session_model(&self.current_session(who)?, &dir)
+            .await
+            .unwrap_or(None);
         let (text, rows, card) = provider_card(&models, current.as_ref());
-        self.send_card(chat, reply_to, &text, &rows, &card).await;
+        self.send_card(who, chat, reply_to, &text, &rows, &card).await;
         Ok(())
     }
 
-    pub(super) async fn effort_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
-        let dir = self.current_dir()?;
-        let current = self.session_model(&self.current_session()?, &dir).await?;
+    pub(super) async fn effort_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let dir = self.current_dir(who)?;
+        let current = self.session_model(&self.current_session(who)?, &dir).await?;
         let models = self.oc.list_models(&dir).await?;
         let levels = current
             .as_ref()
@@ -247,22 +271,21 @@ impl Bridge {
         match current {
             Some(c) if !levels.is_empty() => {
                 let (text, rows, card) = effort_card(&c, &levels);
-                self.send_card(chat, reply_to, &text, &rows, &card).await;
+                self.send_card(who, chat, reply_to, &text, &rows, &card).await;
             }
             _ => {
-                let text = self.effort_inner("").await?;
+                let text = self.effort_inner(who, "").await?;
                 self.reply(chat, reply_to, &text).await;
             }
         }
         Ok(())
     }
 
-    pub(super) async fn sessions_card(&self, chat: i64, reply_to: Option<i64>) -> Result<()> {
-        let text = self.sessions_inner("").await?;
-        let dir = self.current_dir()?;
+    pub(super) async fn sessions_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
+        let text = self.sessions_inner(who, "").await?;
+        let dir = self.current_dir(who)?;
         let ids: Vec<String> = self
-            .oc
-            .list_sessions(&dir)
+            .user_sessions(who, &dir)
             .await?
             .into_iter()
             .take(super::commands::SESSIONS_SHOWN)
@@ -272,12 +295,12 @@ impl Bridge {
             self.reply(chat, reply_to, &text).await;
             return Ok(());
         }
-        let (rows, card) = session_buttons(&ids, &self.current_session()?);
-        self.send_card(chat, reply_to, &text, &rows, &card).await;
+        let (rows, card) = session_buttons(&ids, &self.current_session(who)?);
+        self.send_card(who, chat, reply_to, &text, &rows, &card).await;
         Ok(())
     }
 
-    /// A button tap. Only the owner, in an allowed chat, may use the cards.
+    /// A button tap. Only the person who asked for the card, in an allowed chat, may use it.
     pub(super) async fn handle_callback(&self, cq: CallbackQuery) {
         let answer = |text: Option<&'static str>| {
             let id = cq.id.clone();
@@ -292,90 +315,109 @@ impl Bridge {
             return answer(Some("This card is too old. Send the command again.")).await;
         };
         let chat = msg.chat.id;
-        let chat_ok = (msg.chat.kind == "private" && chat == t.allowed_user_id) || t.allowed_chat_ids.contains(&chat);
-        if cq.from.id != t.allowed_user_id || !chat_ok {
-            return answer(Some("Only the bot's owner can use these buttons.")).await;
-        }
-        let card: Option<Card> = self
+        let who = self.who(cq.from.id);
+        let chat_ok = (msg.chat.kind == "private" && chat == cq.from.id) || t.allowed_chat_ids.contains(&chat);
+        let (Some(who), true) = (who, chat_ok) else {
+            return answer(Some("Only people allowed to use this bot can use these buttons.")).await;
+        };
+        let stored: Option<Stored> = self
             .store
             .get(&card_key(chat, msg.message_id))
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok());
-        let (Some(card), Some((action, n))) = (card, cq.data.as_deref().and_then(parse_data)) else {
+        let (Some(stored), Some((action, n))) = (stored, cq.data.as_deref().and_then(parse_data)) else {
             return answer(Some("This card is no longer valid. Send the command again.")).await;
         };
+        if stored.user != who.id {
+            return answer(Some("This card belongs to someone else. Send the command yourself.")).await;
+        }
+        let card = stored.card;
+        let who = &who;
         // Stop the client's spinner first; the work below may take a moment.
         answer(None).await;
-        if let Err(e) = self.tap(chat, msg.message_id, card, action, n).await {
-            self.edit(chat, msg.message_id, &format!("That didn't work: {e:#}"), &[], None)
-                .await;
+        if let Err(e) = self.tap(who, chat, msg.message_id, card, action, n).await {
+            self.edit(
+                who,
+                chat,
+                msg.message_id,
+                &format!("That didn't work: {e:#}"),
+                &[],
+                None,
+            )
+            .await;
         }
     }
 
-    async fn tap(&self, chat: i64, message: i64, card: Card, action: char, n: usize) -> Result<()> {
+    async fn tap(&self, who: &Who, chat: i64, message: i64, card: Card, action: char, n: usize) -> Result<()> {
         let stale = "This card is out of date. Send the command again.";
         match (card, action) {
             (Card::Providers { items }, 'p') => {
                 let Some(provider) = items.get(n) else {
-                    return self.stale(chat, message, stale).await;
+                    return self.stale(who, chat, message, stale).await;
                 };
-                self.show_models(chat, message, provider, 0).await
+                self.show_models(who, chat, message, provider, 0).await
             }
-            (Card::Models { provider, .. }, 'g') => self.show_models(chat, message, &provider, n).await,
+            (Card::Models { provider, .. }, 'g') => self.show_models(who, chat, message, &provider, n).await,
             (Card::Models { .. }, 'b') => {
-                let dir = self.current_dir()?;
-                let models = self.oc.list_models(&dir).await?;
-                let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+                let dir = self.current_dir(who)?;
+                let models = self.usable_models(who, &dir).await?;
+                let current = self
+                    .session_model(&self.current_session(who)?, &dir)
+                    .await
+                    .unwrap_or(None);
                 let (text, rows, card) = provider_card(&models, current.as_ref());
-                self.edit(chat, message, &text, &rows, Some(&card)).await;
+                self.edit(who, chat, message, &text, &rows, Some(&card)).await;
                 Ok(())
             }
             (Card::Models { items, .. }, 'm') => {
                 let Some(label) = items.get(n) else {
-                    return self.stale(chat, message, stale).await;
+                    return self.stale(who, chat, message, stale).await;
                 };
-                let text = self.model_inner(label).await?;
-                self.edit(chat, message, &text, &[], None).await;
+                let text = self.model_inner(who, label).await?;
+                self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
             (Card::Effort { items }, 'e') => {
                 let Some(level) = items.get(n) else {
-                    return self.stale(chat, message, stale).await;
+                    return self.stale(who, chat, message, stale).await;
                 };
-                let text = self.effort_inner(level).await?;
-                self.edit(chat, message, &text, &[], None).await;
+                let text = self.effort_inner(who, level).await?;
+                self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
             (Card::Sessions { items }, 's') => {
                 let Some(id) = items.get(n) else {
-                    return self.stale(chat, message, stale).await;
+                    return self.stale(who, chat, message, stale).await;
                 };
                 // Switch by position in today's list, so a session that disappeared isn't picked by mistake.
-                let dir = self.current_dir()?;
-                let list = self.oc.list_sessions(&dir).await?;
+                let dir = self.current_dir(who)?;
+                let list = self.user_sessions(who, &dir).await?;
                 let text = match list.iter().position(|s| s.id == *id) {
-                    Some(i) => self.sessions_inner(&(i + 1).to_string()).await?,
+                    Some(i) => self.sessions_inner(who, &(i + 1).to_string()).await?,
                     None => "That session no longer exists. Send /sessions again.".into(),
                 };
-                self.edit(chat, message, &text, &[], None).await;
+                self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
-            _ => self.stale(chat, message, stale).await,
+            _ => self.stale(who, chat, message, stale).await,
         }
     }
 
-    async fn stale(&self, chat: i64, message: i64, text: &str) -> Result<()> {
-        self.edit(chat, message, text, &[], None).await;
+    async fn stale(&self, who: &Who, chat: i64, message: i64, text: &str) -> Result<()> {
+        self.edit(who, chat, message, text, &[], None).await;
         Ok(())
     }
 
-    async fn show_models(&self, chat: i64, message: i64, provider: &str, page: usize) -> Result<()> {
-        let dir = self.current_dir()?;
-        let models = self.oc.list_models(&dir).await?;
-        let current = self.session_model(&self.current_session()?, &dir).await.unwrap_or(None);
+    async fn show_models(&self, who: &Who, chat: i64, message: i64, provider: &str, page: usize) -> Result<()> {
+        let dir = self.current_dir(who)?;
+        let models = self.usable_models(who, &dir).await?;
+        let current = self
+            .session_model(&self.current_session(who)?, &dir)
+            .await
+            .unwrap_or(None);
         let (text, rows, card) = model_page(&models, provider, current.as_ref(), page);
-        self.edit(chat, message, &text, &rows, Some(&card)).await;
+        self.edit(who, chat, message, &text, &rows, Some(&card)).await;
         Ok(())
     }
 }

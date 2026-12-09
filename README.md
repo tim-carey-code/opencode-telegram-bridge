@@ -45,6 +45,23 @@ Each running session uses your model quota at the same time.
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
 
+## Sharing the bot
+
+The owner (`telegram.allowed_user_id`) can let other people in as **admins**, each listed under
+`[[telegram.users]]` with `role = "admin"` and one `project`. An admin:
+
+- has their own queue, sessions, `/model` and `/effort`, in their project only, and can't see or continue the
+  owner's sessions (a reply to someone else's answer starts nothing), cancel or stop the owner's prompts, or tap
+  the owner's buttons;
+- can pick only models from their `providers` (default `["claude-agent"]`, the owner's Claude plan through Claude
+  Code). API-key providers stay the owner's;
+- can't use `/project`, `/new` or `/spawn`;
+- uses the same read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
+  an admin a project that holds secrets.
+
+The owner sees everyone's prompts in `/queue` and `/status` and can cancel or stop them. To find someone's user ID,
+have them message the bot: the log shows `user_id` for messages from people who aren't allowed (never the text).
+
 ## Group chats
 
 You can also use the bot in group chats you list under `telegram.allowed_chat_ids`. Even there, it only accepts

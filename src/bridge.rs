@@ -126,7 +126,41 @@ enum Intake {
     NotText,
     /// From the allowed user in a group that isn't configured.
     UnknownGroup,
+    /// A private message from someone who isn't allowed (their ID is logged, so the owner can add them).
+    Stranger,
     Ignore,
+}
+
+/// A person allowed to use the bot: the owner, or an admin (`guest`) limited to one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Who {
+    pub id: i64,
+    pub guest: Option<crate::config::Guest>,
+}
+
+impl Who {
+    pub fn is_owner(&self) -> bool {
+        self.guest.is_none()
+    }
+
+    /// A kv key for this person's state. The owner keeps the plain keys, as before multiple users.
+    pub fn key(&self, base: &str) -> String {
+        match self.guest {
+            None => base.to_string(),
+            Some(_) => format!("user:{}:{base}", self.id),
+        }
+    }
+
+    /// Whether a prompt or reply row belongs to this person (rows without a user are the owner's).
+    pub fn owns(&self, user_id: Option<i64>) -> bool {
+        user_id.map_or(self.is_owner(), |u| u == self.id)
+    }
+
+    pub fn may_use(&self, provider: &str) -> bool {
+        self.guest
+            .as_ref()
+            .is_none_or(|g| g.providers.iter().any(|p| p == provider))
+    }
 }
 
 /// Who the bot is, from getMe.
@@ -142,11 +176,18 @@ struct BotIdentity {
 /// another bot), a message mentioning it, or a reply to one of its messages.
 fn intake(msg: &telegram::Message, cfg: &crate::config::TelegramConfig, bot: Option<&BotIdentity>) -> Intake {
     let Some(from) = &msg.from else { return Intake::Ignore };
-    if from.is_bot || from.id != cfg.allowed_user_id {
+    if from.is_bot {
         return Intake::Ignore;
     }
+    if from.id != cfg.allowed_user_id && !cfg.guests.iter().any(|g| g.id == from.id) {
+        return if msg.chat.kind == "private" {
+            Intake::Stranger
+        } else {
+            Intake::Ignore
+        };
+    }
     match msg.chat.kind.as_str() {
-        "private" if msg.chat.id == cfg.allowed_user_id => match &msg.text {
+        "private" if msg.chat.id == from.id => match &msg.text {
             Some(t) => Intake::Accept(t.clone()),
             None => Intake::NotText,
         },
@@ -289,7 +330,7 @@ impl Bridge {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            agents = self.list_agents_checked(&self.current_dir()?).await?;
+            agents = self.list_agents_checked(&self.current_dir(&self.owner())?).await?;
             if !agents.is_empty() {
                 break;
             }
@@ -302,13 +343,17 @@ impl Bridge {
                 names.join(", ")
             );
         }
-        let dir = self.current_dir()?;
+        let owner = self.owner();
+        let dir = self.current_dir(&owner)?;
         info!(url = %self.cfg.opencode.url, dir = %dir, "OpenCode connection OK");
 
-        let session = self.ensure_session().await?;
+        let session = self.ensure_session(&owner).await?;
         // Prompts queued by a version without parallel sessions belong to the current session.
         self.store.bind_unbound(&session)?;
-        self.apply_model(&session, &dir).await?;
+        self.apply_model(&owner, &session, &dir).await?;
+        for g in &self.cfg.telegram.guests {
+            info!(user = g.id, name = %g.name, project = %g.project.0, "admin allowed");
+        }
         Ok(())
     }
 
@@ -326,15 +371,65 @@ impl Bridge {
         })
     }
 
-    /// The model the session should use: a `/model` override, else the configured model,
-    /// with a `/effort` override as its variant.
-    fn wanted_model(&self) -> Result<Option<ModelRef>> {
-        let mut want = match self.store.get(store::KEY_MODEL)? {
+    /// The person behind a Telegram user ID, if they may use the bot.
+    pub(crate) fn who(&self, id: i64) -> Option<Who> {
+        let t = &self.cfg.telegram;
+        if id == t.allowed_user_id {
+            return Some(Who { id, guest: None });
+        }
+        t.guests.iter().find(|g| g.id == id).map(|g| Who {
+            id,
+            guest: Some(g.clone()),
+        })
+    }
+
+    /// The owner, for work that belongs to nobody in particular (startup, old queued prompts).
+    pub(crate) fn owner(&self) -> Who {
+        Who {
+            id: self.cfg.telegram.allowed_user_id,
+            guest: None,
+        }
+    }
+
+    /// The model `who`'s sessions should use: their `/model` override, else (for an admin) their configured
+    /// model or the owner's when its provider is allowed, else the configured model; plus their `/effort`.
+    /// For an admin this never returns a model outside their providers.
+    async fn wanted_model(&self, who: &Who, dir: &str) -> Result<Option<ModelRef>> {
+        let chosen = match self.store.get(&who.key(store::KEY_MODEL))? {
             Some(label) => parse_model_label(&label),
             None => None,
-        }
-        .or_else(|| self.cfg.opencode.model.clone());
-        if let (Some(m), Some(effort)) = (want.as_mut(), self.store.get(store::KEY_EFFORT)?) {
+        };
+        let mut want = match &who.guest {
+            None => chosen.or_else(|| self.cfg.opencode.model.clone()),
+            Some(g) => {
+                let allowed = |m: &ModelRef| g.providers.contains(&m.provider_id);
+                let owner = Box::pin(self.wanted_model(&self.owner(), dir)).await?;
+                let fallback = match chosen
+                    .filter(allowed)
+                    .or_else(|| g.model.as_deref().and_then(parse_model_label))
+                    .or(owner.map(|m| ModelRef { variant: None, ..m }).filter(allowed))
+                {
+                    Some(m) => Some(m),
+                    // Nothing set: the first model OpenCode lists from an allowed provider.
+                    None => self
+                        .oc
+                        .list_models(dir)
+                        .await?
+                        .into_iter()
+                        .find(|m| g.providers.contains(&m.provider_id))
+                        .map(|m| ModelRef {
+                            provider_id: m.provider_id.clone(),
+                            id: m.ref_id().to_string(),
+                            variant: None,
+                        }),
+                };
+                if fallback.is_none() {
+                    bail!("none of the providers {} has a model available", g.providers.join(", "));
+                }
+                fallback
+            }
+        };
+        if let (Some(m), Some(effort)) = (want.as_mut(), self.store.get(&who.key(store::KEY_EFFORT))?) {
             m.variant = Some(effort);
         }
         Ok(want)
@@ -342,9 +437,9 @@ impl Bridge {
 
     /// Pin the wanted model on the session (also on a session created before it was chosen),
     /// or log which default model OpenCode will use.
-    async fn apply_model(&self, session: &str, dir: &str) -> Result<()> {
-        let Some(want) = self.wanted_model()? else {
-            if let Some(effort) = self.store.get(store::KEY_EFFORT)? {
+    async fn apply_model(&self, who: &Who, session: &str, dir: &str) -> Result<()> {
+        let Some(want) = self.wanted_model(who, dir).await? else {
+            if let Some(effort) = self.store.get(&who.key(store::KEY_EFFORT))? {
                 // Effort without a chosen model: keep the session's own model, change its variant.
                 if let Some(mut m) = self.session_model(session, dir).await? {
                     m.variant = Some(effort);
@@ -364,11 +459,11 @@ impl Bridge {
         };
         let models = self.oc.list_models(dir).await.context("cannot list OpenCode models")?;
         if !models.iter().any(|m| m.matches(&want)) {
-            if self.store.get(store::KEY_MODEL)?.is_some() {
+            if self.store.get(&who.key(store::KEY_MODEL))?.is_some() {
                 warn!(model = %format!("{}/{}", want.provider_id, want.id), "the /model choice is no longer available; using the configured model");
-                self.store.delete(store::KEY_MODEL)?;
-                self.store.delete(store::KEY_EFFORT)?;
-                return Box::pin(self.apply_model(session, dir)).await;
+                self.store.delete(&who.key(store::KEY_MODEL))?;
+                self.store.delete(&who.key(store::KEY_EFFORT))?;
+                return Box::pin(self.apply_model(who, session, dir)).await;
             }
             let mut names: Vec<_> = models.iter().map(|m| m.label()).collect();
             names.sort();
@@ -404,8 +499,11 @@ impl Bridge {
         }))
     }
 
-    /// The project directory the current session belongs to.
-    fn current_dir(&self) -> Result<String> {
+    /// The project directory `who` works in: an admin's fixed project, else the owner's current one.
+    fn current_dir(&self, who: &Who) -> Result<String> {
+        if let Some(g) = &who.guest {
+            return Ok(g.project.1.to_string_lossy().into_owned());
+        }
         let projects = &self.cfg.opencode.projects;
         if let Some(dir) = self.store.get(store::KEY_PROJECT)?
             && projects.iter().any(|(_, d)| d.to_string_lossy() == dir)
@@ -415,32 +513,35 @@ impl Bridge {
         Ok(self.cfg.opencode.project_dir.to_string_lossy().into_owned())
     }
 
-    async fn create_session(&self, dir: &str) -> Result<String> {
-        let id = new_session_id();
+    async fn create_session(&self, who: &Who, dir: &str) -> Result<String> {
+        self.create_session_with_id(who, dir, &new_session_id()).await
+    }
+
+    async fn create_session_with_id(&self, who: &Who, dir: &str, id: &str) -> Result<String> {
         let o = &self.cfg.opencode;
-        let model = self.wanted_model()?;
+        let model = self.wanted_model(who, dir).await?;
         let info = self
             .oc
-            .create_session(dir, &id, &o.agent, model.as_ref(), &o.permissions)
+            .create_session(dir, id, &o.agent, model.as_ref(), &o.permissions, who.id)
             .await
             .context("cannot create OpenCode session")?;
-        info!(session = %info.id, "created OpenCode session");
+        info!(session = %info.id, user = who.id, "created OpenCode session");
         Ok(info.id)
     }
 
-    async fn ensure_session(&self) -> Result<String> {
-        let dir = self.current_dir()?;
-        if self.store.get(store::KEY_PROJECT)?.as_deref() != Some(dir.as_str()) {
+    async fn ensure_session(&self, who: &Who) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        if who.guest.is_none() && self.store.get(store::KEY_PROJECT)?.as_deref() != Some(dir.as_str()) {
             // First start, or the project list changed: the stored session may belong elsewhere.
             if self.store.get(store::KEY_PROJECT)?.is_some() {
                 self.store.delete(store::KEY_SESSION)?;
             }
             self.store.set(store::KEY_PROJECT, &dir)?;
         }
-        if let Some(id) = self.store.get(store::KEY_SESSION)? {
+        if let Some(id) = self.store.get(&who.key(store::KEY_SESSION))? {
             match self.oc.get_session(&id).await {
                 Ok(_) => {
-                    info!(session = %id, "using persisted OpenCode session");
+                    info!(session = %id, user = who.id, "using persisted OpenCode session");
                     return Ok(id);
                 }
                 Err(e) if e.is_not_found() => {
@@ -449,16 +550,16 @@ impl Bridge {
                 Err(e) => return Err(e).context("cannot read the persisted OpenCode session"),
             }
         }
-        let id = self.create_session(&dir).await?;
-        self.store.set(store::KEY_SESSION, &id)?;
-        self.store.set(&store::session_key(&dir), &id)?;
+        let id = self.create_session(who, &dir).await?;
+        self.store.set(&who.key(store::KEY_SESSION), &id)?;
+        self.store.set(&who.key(&store::session_key(&dir)), &id)?;
         Ok(id)
     }
 
-    fn current_session(&self) -> Result<String> {
+    fn current_session(&self, who: &Who) -> Result<String> {
         self.store
-            .get(store::KEY_SESSION)?
-            .context("no session (startup checks did not run)")
+            .get(&who.key(store::KEY_SESSION))?
+            .context("no session yet (startup checks did not run, or this user has not sent a prompt)")
     }
 
     /// Long-poll Telegram forever, handing each update to [`Self::handle_update`].
@@ -535,29 +636,54 @@ impl Bridge {
                 );
                 return Ok(());
             }
+            Intake::Stranger => {
+                // User IDs aren't secret; logging one is how the owner adds a person. No message text.
+                info!(
+                    user_id = msg.from.as_ref().map(|u| u.id),
+                    username = msg.from.as_ref().and_then(|u| u.username.as_deref()).unwrap_or(""),
+                    "ignored a private message from someone not allowed; add their user_id under [[telegram.users]] to let them in"
+                );
+                return Ok(());
+            }
             Intake::Ignore => {
                 debug!(chat_type = %msg.chat.kind, "ignored a message not meant for the bridge");
                 return Ok(());
             }
         };
+        let Some(who) = msg.from.as_ref().and_then(|u| self.who(u.id)) else {
+            return Ok(());
+        };
+        let who = &who;
         let text = text.as_str();
         let chat = msg.chat.id;
         let mid = Some(msg.message_id);
-        match parse_command(text) {
+        let command = parse_command(text);
+        if !who.is_owner()
+            && let Command::Project(_) | Command::New | Command::Spawn(_) = command
+        {
+            self.reply_only(chat, mid, "Only the bot's owner can use that command.")
+                .await;
+            return Ok(());
+        }
+        // An admin's first message creates their session.
+        if !who.is_owner() && self.store.get(&who.key(store::KEY_SESSION))?.is_none() {
+            self.ensure_session(who).await?;
+        }
+        match command {
             Command::Prompt("") => {}
             Command::Ask("") => self.reply_only(chat, mid, "Usage: /ask <prompt>").await,
             Command::Prompt(prompt) | Command::Ask(prompt) => {
                 // A reply to one of the bot's answers continues that answer's session.
                 let routed = match &msg.reply_to_message {
-                    Some(r) => self.store.reply_session(chat, r.message_id)?,
+                    Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
                     None => None,
                 };
-                let current = self.current_session()?;
+                let current = self.current_session(who)?;
                 let session = routed.unwrap_or(current.clone());
                 // Persist first, then acknowledge.
                 let q = self
                     .store
-                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session)?;
+                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session, who.id)?;
                 if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
                     let place = match q.ahead {
                         0 => "Nothing ahead of it.".to_string(),
@@ -570,24 +696,19 @@ impl Bridge {
                         format!("Queued in {}. {place}", self.session_label(&session).await)
                     };
                     let sent = self.reply(chat, mid, &ack).await;
-                    self.store.record_replies(chat, &sent, &session)?;
+                    self.store.record_replies(chat, &sent, &session, who.id)?;
                 }
                 self.wake.notify_one();
             }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
             Command::Spawn(prompt) => {
-                let dir = self.current_dir()?;
+                let dir = self.current_dir(who)?;
                 // The session ID is derived from the update, so a redelivered update reuses it.
                 let session = format!("ses_telegram_spawn_{}", update.update_id);
-                let o = &self.cfg.opencode;
-                let model = self.wanted_model()?;
-                self.oc
-                    .create_session(&dir, &session, &o.agent, model.as_ref(), &o.permissions)
-                    .await
-                    .context("cannot create OpenCode session")?;
+                self.create_session_with_id(who, &dir, &session).await?;
                 let q = self
                     .store
-                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session)?;
+                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session, who.id)?;
                 if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
                     let sent = self
                         .reply(
@@ -597,20 +718,20 @@ impl Bridge {
                              Reply to its answer to follow up there.",
                         )
                         .await;
-                    self.store.record_replies(chat, &sent, &session)?;
+                    self.store.record_replies(chat, &sent, &session, who.id)?;
                 }
                 self.wake.notify_one();
             }
             Command::Status => {
-                let text = self.status_text().await?;
+                let text = self.status_text(who).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Stop(arg) => {
-                let text = self.stop(arg).await?;
+                let text = self.stop(who, arg).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::New => {
-                let text = self.new_session().await?;
+                let text = self.new_session(who).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Btw("") => self.reply_only(chat, mid, "Usage: /btw <question>").await,
@@ -618,48 +739,49 @@ impl Bridge {
                 // Off the main queue and off the update loop.
                 let this = Arc::clone(self);
                 let question = question.to_string();
+                let who = who.clone();
                 tokio::spawn(async move {
-                    let text = this.btw(&question, chat).await;
+                    let text = this.btw(&who, &question, chat).await;
                     this.reply_markdown(chat, mid, &text).await;
                 });
             }
             Command::Queue => {
-                let text = self.queue_text().await?;
+                let text = self.queue_text(who).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Cancel(arg) => {
-                let text = self.cancel(arg)?;
+                let text = self.cancel(who, arg)?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Retry => {
-                let text = self.retry(update.update_id, chat, msg.message_id)?;
+                let text = self.retry(who, update.update_id, chat, msg.message_id)?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Model(arg) => {
-                let text = self.model_cmd(arg).await;
+                let text = self.model_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Sessions("") => self.sessions_card(chat, mid).await?,
+            Command::Sessions("") => self.sessions_card(who, chat, mid).await?,
             Command::Sessions(arg) => {
-                let text = self.sessions_cmd(arg).await;
+                let text = self.sessions_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Models("") => self.models_card(chat, mid).await?,
+            Command::Models("") => self.models_card(who, chat, mid).await?,
             Command::Models(arg) => {
-                let text = self.models_cmd(arg).await;
+                let text = self.models_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Effort("") => self.effort_card(chat, mid).await?,
+            Command::Effort("") => self.effort_card(who, chat, mid).await?,
             Command::Effort(arg) => {
-                let text = self.effort_cmd(arg).await;
+                let text = self.effort_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Compact => {
-                let text = self.compact(update.update_id).await;
+                let text = self.compact(who, update.update_id).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Project(arg) => {
-                let text = self.project_cmd(arg).await;
+                let text = self.project_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Help => self.reply_only(chat, mid, HELP).await,
@@ -703,9 +825,9 @@ impl Bridge {
         }
     }
 
-    async fn status_text(&self) -> Result<String> {
-        let pending = self.store.pending()?;
-        let session = self.current_session()?;
+    async fn status_text(&self, who: &Who) -> Result<String> {
+        let pending = self.visible_pending(who)?;
+        let session = self.current_session(who)?;
         let running = match self.oc.is_running(&session).await {
             Ok(r) => Some(r),
             Err(e) => {
@@ -762,17 +884,16 @@ impl Bridge {
         Ok(text)
     }
 
-    async fn stop(&self, arg: &str) -> Result<String> {
+    async fn stop(&self, who: &Who, arg: &str) -> Result<String> {
         let active: Vec<Prompt> = self
-            .store
-            .pending()?
+            .visible_pending(who)?
             .into_iter()
             .filter(|p| p.state == State::Active)
             .collect();
         if active.is_empty() {
             return Ok("Nothing is running.".into());
         }
-        let current = self.current_session()?;
+        let current = self.current_session(who)?;
         let targets: Vec<String> = if arg.trim().eq_ignore_ascii_case("all") {
             active.iter().filter_map(|p| p.session_id.clone()).collect()
         } else if active.iter().any(|p| p.session_id.as_deref() == Some(current.as_str())) {
@@ -800,11 +921,11 @@ impl Bridge {
         })
     }
 
-    async fn new_session(&self) -> Result<String> {
-        let dir = self.current_dir()?;
-        let id = self.create_session(&dir).await?;
-        self.store.set(store::KEY_SESSION, &id)?;
-        self.store.set(&store::session_key(&dir), &id)?;
+    async fn new_session(&self, who: &Who) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        let id = self.create_session(who, &dir).await?;
+        self.store.set(&who.key(store::KEY_SESSION), &id)?;
+        self.store.set(&who.key(&store::session_key(&dir)), &id)?;
         let busy = self.store.counts()?;
         Ok(if busy.active || busy.waiting > 0 {
             "Started a fresh session for your next prompts. Prompts already queued stay in their sessions.".into()
@@ -813,8 +934,8 @@ impl Bridge {
         })
     }
 
-    async fn btw(&self, question: &str, chat: i64) -> String {
-        let session = match self.current_session() {
+    async fn btw(&self, who: &Who, question: &str, chat: i64) -> String {
+        let session = match self.current_session(who) {
             Ok(s) => s,
             Err(e) => return format!("/btw failed: {e}"),
         };
@@ -862,7 +983,7 @@ impl Bridge {
                 }
                 let session = match &p.session_id {
                     Some(s) => s.clone(),
-                    None => self.current_session()?,
+                    None => self.current_session(&self.owner())?,
                 };
                 if running.contains_key(&session) {
                     continue;
@@ -917,11 +1038,18 @@ impl Bridge {
             .pending()?
             .iter()
             .any(|o| o.session_id.as_deref() != Some(session.as_str()));
-        if others_busy || self.current_session()? != session {
+        let who = p.user_id.and_then(|u| self.who(u)).unwrap_or_else(|| self.owner());
+        let current = self.current_session(&who).unwrap_or_default();
+        if others_busy || current != session {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
         let sent = self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
-        self.store.record_replies(p.chat_id, &sent, &session)?;
+        self.store.record_replies(
+            p.chat_id,
+            &sent,
+            &session,
+            p.user_id.unwrap_or(self.cfg.telegram.allowed_user_id),
+        )?;
         let state = if result.outcome == "failed" {
             State::Failed
         } else {
@@ -1058,6 +1186,7 @@ mod tests {
             token: crate::config::Secret::new("1:a"),
             allowed_user_id: 42,
             allowed_chat_ids: groups.to_vec(),
+            guests: Vec::new(),
             api_base: String::new(),
             poll_timeout_secs: 30,
         }

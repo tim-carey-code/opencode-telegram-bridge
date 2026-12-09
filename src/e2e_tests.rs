@@ -83,6 +83,20 @@ impl Respond for SendResponder {
     }
 }
 
+/// POST /api/session: the owner's sessions are all `ses_test`; other users get the ID they asked for.
+struct SessionCreator;
+impl Respond for SessionCreator {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let id = if body["metadata"]["telegramUser"] == USER {
+            "ses_test".to_string()
+        } else {
+            body["id"].as_str().unwrap().to_string()
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
+    }
+}
+
 struct NoEnv;
 impl CredentialSource for NoEnv {
     fn env(&self, key: &str) -> Option<String> {
@@ -148,7 +162,7 @@ async fn setup_full(
         .await;
     Mock::given(method("POST"))
         .and(path("/api/session"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+        .respond_with(SessionCreator)
         .mount(&oc)
         .await;
     Mock::given(method("GET"))
@@ -345,8 +359,8 @@ async fn restart_resumes_without_duplicate_submission() {
 
     // Simulate a previous run: prompt A was submitted and is mid-turn, B is waiting.
     let s = Store::open(&db).unwrap();
-    let a = s.enqueue(30, USER, 300, "alpha", "ses_test").unwrap().prompt;
-    s.enqueue(31, USER, 310, "beta", "ses_test").unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha", "ses_test", USER).unwrap().prompt;
+    s.enqueue(31, USER, 310, "beta", "ses_test", USER).unwrap();
     s.mark_active(a.id, "ses_test").unwrap();
     s.mark_submitted(a.id).unwrap();
     fake.prompts
@@ -877,7 +891,7 @@ async fn models_card_picks_a_provider_then_a_model() {
     until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
     assert_eq!(
         bodies(&tg, "/answerCallbackQuery").await[0]["text"],
-        "Only the bot's owner can use these buttons."
+        "Only people allowed to use this bot can use these buttons."
     );
     assert!(bodies(&tg, "/editMessageText").await.is_empty());
 
@@ -918,4 +932,118 @@ async fn models_card_picks_a_provider_then_a_model() {
         bodies(&tg, "/answerCallbackQuery").await[3]["text"],
         "This card is no longer valid. Send the command again."
     );
+}
+
+#[tokio::test]
+async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    let tg_extra = "allowed_chat_ids = [-100]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"";
+    let extra = "[opencode.projects]\nother = \"/srv/other\"";
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("u.sqlite3"), tg_extra, extra).await;
+    let models = json!({"data": [
+        {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Haiku", "variants": []},
+        {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/model$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    let send = async |id: i64, from: i64, text: &str| {
+        bridge
+            .handle_update(update(id, from, from, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    send(700, USER, "owner question").await;
+    assert_eq!(send(701, ADMIN, "buddy question").await, "Queued. Nothing ahead of it.");
+
+    // The admin's session lives in their project, belongs to them, and uses a plan model.
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .filter(|b: &Value| b["metadata"]["telegramUser"] == ADMIN)
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["location"]["directory"], "/srv/other");
+    assert_eq!(created[0]["model"]["providerID"], "claude-agent");
+    assert_eq!(created[0]["agent"], "plan");
+
+    // Each sees their own queue; the owner sees both.
+    assert_eq!(
+        send(702, ADMIN, "/queue").await,
+        "1. buddy question\n\nDrop a waiting prompt with /cancel <n>."
+    );
+    let all = send(703, USER, "/queue").await;
+    assert!(
+        all.contains("owner question") && all.contains("buddy question"),
+        "{all}"
+    );
+    assert!(
+        send(704, ADMIN, "/cancel 2")
+            .await
+            .starts_with("There is no waiting prompt 2")
+    );
+
+    // Owner-only commands and API-key models are refused.
+    for cmd in ["/project other", "/new", "/spawn hi"] {
+        assert_eq!(
+            send(705, ADMIN, cmd).await,
+            "Only the bot's owner can use that command."
+        );
+    }
+    assert!(
+        send(706, ADMIN, "/model haiku")
+            .await
+            .starts_with("No available model matches")
+    );
+    // In a shared group, the owner can't drive the admin's card.
+    bridge
+        .handle_update(update(707, ADMIN, -100, "supergroup", "/models"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().ends_with("Pick a provider:"));
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"].as_array().unwrap().len(),
+        1,
+        "only the plan provider is offered: {card}"
+    );
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "claude-agent · Claude plan (1)"
+    );
+
+    // A card belongs to whoever asked for it.
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(708, USER, -100, card_id, "c:p:0"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[0]["text"],
+        "This card belongs to someone else. Send the command yourself."
+    );
+
+    // Strangers are still ignored.
+    let before = sent_texts(&tg).await.len();
+    bridge
+        .handle_update(update(709, 31337, 31337, "private", "let me in"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await.len(), before);
 }

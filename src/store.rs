@@ -55,6 +55,8 @@ pub struct Prompt {
     pub state: State,
     /// True once OpenCode accepted the prompt.
     pub submitted: bool,
+    /// Who sent it. Rows from versions before multiple users have none, meaning the owner.
+    pub user_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +99,7 @@ CREATE TABLE IF NOT EXISTS replies (
     chat_id    INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
     session_id TEXT    NOT NULL,
+    user_id    INTEGER,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
@@ -148,6 +151,17 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Added for multiple users; older databases lack it.
+        for table in ["prompts", "replies"] {
+            let has: bool = conn
+                .prepare(&format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'user_id'"
+                ))?
+                .exists([])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN user_id INTEGER"))?;
+            }
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -169,6 +183,7 @@ impl Store {
         tg_message_id: i64,
         text: &str,
         session_id: &str,
+        user_id: i64,
     ) -> Result<Enqueued> {
         self.with(|conn| {
             let tx = conn.transaction()?;
@@ -176,9 +191,9 @@ impl Store {
             let oc_message_id = format!("msg_telegram_{now}_{update_id}");
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO prompts
-                   (update_id, chat_id, tg_message_id, text, oc_message_id, session_id, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?7, 'queued', ?6, ?6)",
-                params![update_id, chat_id, tg_message_id, text, oc_message_id, now, session_id],
+                   (update_id, chat_id, tg_message_id, text, oc_message_id, session_id, user_id, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8, 'queued', ?6, ?6)",
+                params![update_id, chat_id, tg_message_id, text, oc_message_id, now, session_id, user_id],
             )?;
             let prompt = tx.query_row(
                 &format!("SELECT {COLUMNS} FROM prompts WHERE update_id = ?1"),
@@ -222,25 +237,28 @@ impl Store {
     }
 
     /// Remember that a bot message in `chat` belongs to `session`, so a reply to it continues that session.
-    pub fn record_replies(&self, chat_id: i64, message_ids: &[i64], session_id: &str) -> Result<()> {
+    pub fn record_replies(&self, chat_id: i64, message_ids: &[i64], session_id: &str, user_id: i64) -> Result<()> {
         self.with(|conn| {
             let tx = conn.transaction()?;
             for id in message_ids {
                 tx.execute(
-                    "INSERT OR REPLACE INTO replies (chat_id, message_id, session_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![chat_id, id, session_id, now_ms()],
+                    "INSERT OR REPLACE INTO replies (chat_id, message_id, session_id, user_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![chat_id, id, session_id, user_id, now_ms()],
                 )?;
             }
             tx.commit()
         })
     }
 
-    /// The session a bot message belongs to, if it was recorded.
-    pub fn reply_session(&self, chat_id: i64, message_id: i64) -> Result<Option<String>> {
+    /// The session a bot message belongs to, if it was recorded for this user (`owner` also
+    /// matches rows from before multiple users).
+    pub fn reply_session(&self, chat_id: i64, message_id: i64, user_id: i64, owner: bool) -> Result<Option<String>> {
         self.with(|conn| {
             conn.query_row(
-                "SELECT session_id FROM replies WHERE chat_id = ?1 AND message_id = ?2",
-                params![chat_id, message_id],
+                "SELECT session_id FROM replies WHERE chat_id = ?1 AND message_id = ?2
+                   AND (user_id = ?3 OR (user_id IS NULL AND ?4))",
+                params![chat_id, message_id, user_id, owner],
                 |r| r.get(0),
             )
             .optional()
@@ -356,12 +374,15 @@ impl Store {
         })
     }
 
-    /// The most recent prompt that ran to an end (done or failed).
-    pub fn last_finished(&self) -> Result<Option<Prompt>> {
+    /// This user's most recent prompt that ran to an end (done or failed).
+    pub fn last_finished(&self, user_id: i64, owner: bool) -> Result<Option<Prompt>> {
         self.with(|conn| {
             conn.query_row(
-                &format!("SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') ORDER BY id DESC LIMIT 1"),
-                [],
+                &format!(
+                    "SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed')
+                       AND (user_id = ?1 OR (user_id IS NULL AND ?2)) ORDER BY id DESC LIMIT 1"
+                ),
+                params![user_id, owner],
                 row_to_prompt,
             )
             .optional()
@@ -373,7 +394,8 @@ impl Store {
     }
 }
 
-const COLUMNS: &str = "id, update_id, chat_id, tg_message_id, text, oc_message_id, session_id, state, submitted";
+const COLUMNS: &str =
+    "id, update_id, chat_id, tg_message_id, text, oc_message_id, session_id, state, submitted, user_id";
 
 fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
     Ok(Prompt {
@@ -386,6 +408,7 @@ fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
         session_id: r.get(6)?,
         state: State::parse(&r.get::<_, String>(7)?),
         submitted: r.get::<_, i64>(8)? != 0,
+        user_id: r.get(9)?,
     })
 }
 
@@ -396,15 +419,15 @@ mod tests {
     #[test]
     fn enqueue_reports_position_and_dedups_updates() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(10, 1, 100, "first", "ses_x").unwrap();
-        let b = s.enqueue(11, 1, 101, "second", "ses_x").unwrap();
-        let c = s.enqueue(12, 1, 102, "third", "ses_x").unwrap();
+        let a = s.enqueue(10, 1, 100, "first", "ses_x", 1).unwrap();
+        let b = s.enqueue(11, 1, 101, "second", "ses_x", 1).unwrap();
+        let c = s.enqueue(12, 1, 102, "third", "ses_x", 1).unwrap();
         assert_eq!((a.ahead, b.ahead, c.ahead), (0, 1, 2));
         assert!(!a.duplicate);
         assert!(a.prompt.oc_message_id.starts_with("msg_"));
         assert_ne!(a.prompt.oc_message_id, b.prompt.oc_message_id);
 
-        let again = s.enqueue(11, 1, 101, "second", "ses_x").unwrap();
+        let again = s.enqueue(11, 1, 101, "second", "ses_x", 1).unwrap();
         assert!(again.duplicate);
         assert_eq!(again.prompt.id, b.prompt.id);
         assert_eq!(
@@ -423,8 +446,8 @@ mod tests {
     #[test]
     fn next_prefers_active_then_arrival_order() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(1, 1, 1, "a", "ses_x").unwrap().prompt;
-        let b = s.enqueue(2, 1, 2, "b", "ses_x").unwrap().prompt;
+        let a = s.enqueue(1, 1, 1, "a", "ses_x", 1).unwrap().prompt;
+        let b = s.enqueue(2, 1, 2, "b", "ses_x", 1).unwrap().prompt;
         assert_eq!(s.next().unwrap().unwrap().id, a.id);
         s.mark_active(b.id, "ses_x").unwrap();
         assert_eq!(s.next().unwrap().unwrap().id, b.id, "an active prompt is resumed first");
@@ -452,10 +475,10 @@ mod tests {
         let path = dir.path().join("nested/queue.sqlite3");
         {
             let s = Store::open(&path).unwrap();
-            let p = s.enqueue(5, 1, 1, "persist me", "ses_x").unwrap().prompt;
+            let p = s.enqueue(5, 1, 1, "persist me", "ses_x", 1).unwrap().prompt;
             s.mark_active(p.id, "ses_1").unwrap();
             s.mark_submitted(p.id).unwrap();
-            s.enqueue(6, 1, 2, "later", "ses_x").unwrap();
+            s.enqueue(6, 1, 2, "later", "ses_x", 1).unwrap();
             s.set(KEY_SESSION, "ses_1").unwrap();
             s.set(KEY_OFFSET, "7").unwrap();
         }
@@ -477,9 +500,9 @@ mod tests {
     #[test]
     fn pending_cancel_and_last_finished() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(1, 1, 1, "a", "ses_x").unwrap().prompt;
-        let b = s.enqueue(2, 1, 2, "b", "ses_x").unwrap().prompt;
-        let c = s.enqueue(3, 1, 3, "c", "ses_x").unwrap().prompt;
+        let a = s.enqueue(1, 1, 1, "a", "ses_x", 1).unwrap().prompt;
+        let b = s.enqueue(2, 1, 2, "b", "ses_x", 1).unwrap().prompt;
+        let c = s.enqueue(3, 1, 3, "c", "ses_x", 1).unwrap().prompt;
         s.mark_active(a.id, "ses").unwrap();
         let ids: Vec<_> = s.pending().unwrap().iter().map(|p| p.id).collect();
         assert_eq!(ids, [a.id, b.id, c.id]);
@@ -494,9 +517,9 @@ mod tests {
                 waiting: 1
             }
         );
-        assert_eq!(s.last_finished().unwrap(), None, "cancelled prompts don't count");
+        assert_eq!(s.last_finished(1, true).unwrap(), None, "cancelled prompts don't count");
         s.finish(a.id, State::Failed, Some("x")).unwrap();
-        assert_eq!(s.last_finished().unwrap().unwrap().text, "a");
+        assert_eq!(s.last_finished(1, true).unwrap().unwrap().text, "a");
         s.finish(c.id, State::Done, None).unwrap();
         s.set("k", "v").unwrap();
         assert_eq!(s.get("k").unwrap().as_deref(), Some("v"));
@@ -507,9 +530,9 @@ mod tests {
     #[test]
     fn each_session_runs_in_order_and_replies_route_back() {
         let s = Store::open_in_memory().unwrap();
-        let a1 = s.enqueue(1, 1, 1, "a1", "ses_a").unwrap();
-        let b1 = s.enqueue(2, 1, 2, "b1", "ses_b").unwrap();
-        let a2 = s.enqueue(3, 1, 3, "a2", "ses_a").unwrap();
+        let a1 = s.enqueue(1, 1, 1, "a1", "ses_a", 1).unwrap();
+        let b1 = s.enqueue(2, 1, 2, "b1", "ses_b", 1).unwrap();
+        let a2 = s.enqueue(3, 1, 3, "a2", "ses_a", 1).unwrap();
         assert_eq!(
             (a1.ahead, b1.ahead, a2.ahead),
             (0, 0, 1),
@@ -523,9 +546,18 @@ mod tests {
         s.finish(a1.prompt.id, State::Done, None).unwrap();
         assert_eq!(s.runnable().unwrap()[1].text, "a2");
 
-        s.record_replies(-5, &[10, 11], "ses_b").unwrap();
-        assert_eq!(s.reply_session(-5, 11).unwrap().as_deref(), Some("ses_b"));
-        assert_eq!(s.reply_session(-5, 12).unwrap(), None);
-        assert_eq!(s.reply_session(7, 10).unwrap(), None, "message IDs are per chat");
+        s.record_replies(-5, &[10, 11], "ses_b", 1).unwrap();
+        assert_eq!(s.reply_session(-5, 11, 1, true).unwrap().as_deref(), Some("ses_b"));
+        assert_eq!(s.reply_session(-5, 12, 1, true).unwrap(), None);
+        assert_eq!(
+            s.reply_session(7, 10, 1, true).unwrap(),
+            None,
+            "message IDs are per chat"
+        );
+        assert_eq!(
+            s.reply_session(-5, 11, 2, false).unwrap(),
+            None,
+            "another user can't continue it"
+        );
     }
 }
