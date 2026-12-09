@@ -30,6 +30,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("spawn", "Run a prompt in a new session, alongside the others"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
+    (
+        "schedule",
+        "Run a prompt later or repeatedly: /schedule daily 09:00 <prompt>",
+    ),
+    ("schedules", "List scheduled prompts"),
+    ("unschedule", "Remove a schedule: /unschedule <n>"),
     ("dashboard", "Sessions, queue and recent errors in one message"),
     ("help", "What this bot can do"),
 ];
@@ -52,6 +58,8 @@ mention the bot, or reply to one of its messages.\n\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
+/schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
+/schedules, /unschedule <n> - list or remove schedules\n\n\
 /dashboard - sessions, what each is doing, the queue and recent errors, with a Refresh button\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
@@ -63,6 +71,7 @@ mod dash;
 mod deliver;
 mod mode;
 mod progress;
+mod schedule;
 mod silence;
 
 pub struct Bridge {
@@ -93,6 +102,9 @@ enum Command<'a> {
     Models(&'a str),
     Sessions(&'a str),
     Effort(&'a str),
+    Schedule(&'a str),
+    Schedules,
+    Unschedule(&'a str),
     Dashboard,
     Mode(&'a str),
     Compact,
@@ -126,6 +138,9 @@ fn parse_command(text: &str) -> Command<'_> {
         "models" => Command::Models(args),
         "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
+        "schedule" => Command::Schedule(args),
+        "schedules" => Command::Schedules,
+        "unschedule" => Command::Unschedule(args),
         "dashboard" | "dash" => Command::Dashboard,
         "mode" => Command::Mode(args),
         "compact" => Command::Compact,
@@ -266,6 +281,12 @@ fn new_session_id() -> String {
 }
 
 /// An error for a chat message: its cause chain, cut short so it always fits in one message.
+fn schedule_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 fn short_error(e: &anyhow::Error) -> String {
     let text = format!("That failed: {e:#}");
     if text.chars().count() <= 600 {
@@ -649,11 +670,18 @@ impl Bridge {
             };
             for update in updates {
                 let id = update.update_id;
-                if let Err(e) = self.handle_update(update).await {
-                    // The update stays unacknowledged, so Telegram delivers it again.
-                    error!(update_id = id, "handling update failed: {e:#}");
-                    backoff(&mut attempt).await;
-                    break;
+                // Run it as its own task so a panic is contained: a bug triggered by one message must not
+                // crash-loop the bot on the redelivered update. A panicked update is logged and skipped.
+                let me = self.clone();
+                match tokio::spawn(async move { me.handle_update(update).await }).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        // The update stays unacknowledged, so Telegram delivers it again.
+                        error!(update_id = id, "handling update failed: {e:#}");
+                        backoff(&mut attempt).await;
+                        break;
+                    }
+                    Err(e) => error!(update_id = id, "handling update panicked; skipping it: {e}"),
                 }
                 offset = id + 1;
                 self.store.set(store::KEY_OFFSET, &offset.to_string())?;
@@ -737,7 +765,12 @@ impl Bridge {
         let mid = Some(msg.message_id);
         let command = parse_command(text);
         if !who.is_owner()
-            && let Command::Project(_) | Command::New | Command::Spawn(_) = command
+            && let Command::Project(_)
+            | Command::New
+            | Command::Spawn(_)
+            | Command::Schedule(_)
+            | Command::Schedules
+            | Command::Unschedule(_) = command
         {
             self.reply_only(chat, mid, "Only the bot's owner can use that command.")
                 .await;
@@ -878,6 +911,18 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
+            Command::Schedule(args) => {
+                let text = self.schedule_cmd(who, chat, msg.message_id, args)?;
+                self.reply_only(chat, mid, &text).await;
+            }
+            Command::Schedules => {
+                let text = self.schedules_text(who)?;
+                self.reply_only(chat, mid, &text).await;
+            }
+            Command::Unschedule(arg) => {
+                let text = self.unschedule(who, arg)?;
+                self.reply_only(chat, mid, &text).await;
+            }
             Command::Dashboard => self.dashboard_card(who, chat, mid).await?,
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
@@ -1073,6 +1118,9 @@ impl Bridge {
         let mut running: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut tasks: tokio::task::JoinSet<(String, Result<()>)> = tokio::task::JoinSet::new();
         loop {
+            if let Err(e) = self.run_due_schedules(schedule_now()).await {
+                warn!("running due schedules failed: {e:#}");
+            }
             for p in self.store.runnable()? {
                 if running.len() >= self.cfg.opencode.max_parallel {
                     break;
@@ -1183,7 +1231,11 @@ impl Bridge {
         let result = self.wait_for_turn(&p, &session).await;
         typing.abort();
         let mut text = format_reply(&result);
-        if !build && who.build_level() != crate::config::BuildLevel::None && mode::asks_for_build(&text) {
+        if !build
+            && !session.starts_with(schedule::SCHEDULE_SESSION_PREFIX)
+            && who.build_level() != crate::config::BuildLevel::None
+            && mode::asks_for_build(&text)
+        {
             text = format!("{text}\n\n{}", mode::BUILD_HINT);
         }
         // Name the session when its answer could be mistaken for another session's.

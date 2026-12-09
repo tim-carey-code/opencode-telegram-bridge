@@ -33,6 +33,12 @@ impl Bridge {
             }
         }
         self.store.forget_replies(session)?;
+        // Closing a schedule's session ends the schedule, or its next run would reopen the session.
+        if let Some(id) = super::schedule::schedule_id_of(session)
+            && self.store.remove_schedule(id, who.id)?
+        {
+            info!(session, schedule = id, "schedule removed with its closed session");
+        }
         self.oc
             .archive_session(session)
             .await

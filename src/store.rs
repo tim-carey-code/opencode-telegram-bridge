@@ -41,6 +41,39 @@ impl State {
     }
 }
 
+/// A schedule to save.
+pub struct NewSchedule<'a> {
+    pub user_id: i64,
+    pub chat_id: i64,
+    /// The message that created it; runs reply to it.
+    pub tg_message_id: i64,
+    /// The project folder it runs in.
+    pub dir: &'a str,
+    pub kind: &'a str,
+    pub interval_secs: i64,
+    pub prompt: &'a str,
+    pub next_run: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub id: i64,
+    pub user_id: i64,
+    pub chat_id: i64,
+    pub tg_message_id: i64,
+    pub dir: String,
+    /// `once`, `every` or `daily`.
+    pub kind: String,
+    pub interval_secs: i64,
+    pub prompt: String,
+    /// Epoch ms of the next run.
+    pub next_run: i64,
+    /// How many times it has run.
+    pub runs: i64,
+    /// Epoch ms it was created; part of its session ID so a reset database can't reuse an old session.
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     /// Who sent the failed prompt (none: the owner, from before multiple users).
@@ -103,6 +136,19 @@ CREATE TABLE IF NOT EXISTS prompts (
     updated_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS prompts_state ON prompts(state, id);
+CREATE TABLE IF NOT EXISTS schedules (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    chat_id       INTEGER NOT NULL,
+    tg_message_id INTEGER NOT NULL,
+    dir           TEXT    NOT NULL,
+    kind          TEXT    NOT NULL,
+    interval_secs INTEGER NOT NULL,
+    prompt        TEXT    NOT NULL,
+    next_run      INTEGER NOT NULL,
+    runs          INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS replies (
     chat_id    INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
@@ -371,6 +417,60 @@ impl Store {
         })
     }
 
+    /// Save a schedule and return its ID.
+    pub fn add_schedule(&self, s: &NewSchedule<'_>) -> Result<i64> {
+        self.with(|conn| {
+            conn.execute(
+                "INSERT INTO schedules (user_id, chat_id, tg_message_id, dir, kind, interval_secs, prompt, next_run, created_at)
+                 VALUES (?1, ?2, ?3, ?9, ?4, ?5, ?6, ?7, ?8)",
+                params![s.user_id, s.chat_id, s.tg_message_id, s.kind, s.interval_secs, s.prompt, s.next_run, now_ms(), s.dir],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    pub fn schedules(&self, user_id: i64) -> Result<Vec<Schedule>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE user_id = ?1 ORDER BY id"
+            ))?;
+            stmt.query_map([user_id], row_to_schedule)?.collect()
+        })
+    }
+
+    pub fn due_schedules(&self, now: i64) -> Result<Vec<Schedule>> {
+        self.with(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE next_run <= ?1 ORDER BY next_run, id"
+            ))?;
+            stmt.query_map([now], row_to_schedule)?.collect()
+        })
+    }
+
+    /// A run was queued: count it and set the next one, or drop a one-shot schedule (`next_run` none).
+    pub fn schedule_ran(&self, id: i64, next_run: Option<i64>) -> Result<()> {
+        self.with(|conn| match next_run {
+            Some(n) => conn
+                .execute(
+                    "UPDATE schedules SET runs = runs + 1, next_run = ?2 WHERE id = ?1",
+                    params![id, n],
+                )
+                .map(|_| ()),
+            None => conn.execute("DELETE FROM schedules WHERE id = ?1", [id]).map(|_| ()),
+        })
+    }
+
+    /// Remove one of `user_id`'s schedules; false if it isn't theirs or doesn't exist.
+    pub fn remove_schedule(&self, id: i64, user_id: i64) -> Result<bool> {
+        self.with(|conn| {
+            conn.execute(
+                "DELETE FROM schedules WHERE id = ?1 AND user_id = ?2",
+                params![id, user_id],
+            )
+            .map(|n| n == 1)
+        })
+    }
+
     /// The newest failed prompts with their error text, for the dashboard.
     pub fn recent_failures(&self, limit: usize) -> Result<Vec<Failure>> {
         self.with(|conn| {
@@ -436,6 +536,25 @@ impl Store {
     pub fn delete(&self, key: &str) -> Result<()> {
         self.with(|conn| conn.execute("DELETE FROM kv WHERE key = ?1", [key]).map(|_| ()))
     }
+}
+
+const SCHEDULE_COLUMNS: &str =
+    "id, user_id, chat_id, tg_message_id, dir, kind, interval_secs, prompt, next_run, runs, created_at";
+
+fn row_to_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
+    Ok(Schedule {
+        id: r.get(0)?,
+        user_id: r.get(1)?,
+        chat_id: r.get(2)?,
+        tg_message_id: r.get(3)?,
+        dir: r.get(4)?,
+        kind: r.get(5)?,
+        interval_secs: r.get(6)?,
+        prompt: r.get(7)?,
+        next_run: r.get(8)?,
+        runs: r.get(9)?,
+        created_at: r.get(10)?,
+    })
 }
 
 const COLUMNS: &str =

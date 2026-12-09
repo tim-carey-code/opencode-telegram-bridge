@@ -5,6 +5,7 @@ mod config;
 mod dashboard;
 mod markdown;
 mod opencode;
+mod schedule;
 mod snapshot;
 mod store;
 mod telegram;

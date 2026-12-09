@@ -111,7 +111,8 @@ struct SessionCreator;
 impl Respond for SessionCreator {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
-        let id = if body["metadata"]["telegramUser"] == USER {
+        let requested = body["id"].as_str().unwrap_or_default();
+        let id = if body["metadata"]["telegramUser"] == USER && !requested.starts_with("ses_telegram_sched_") {
             "ses_test".to_string()
         } else {
             body["id"].as_str().unwrap().to_string()
@@ -1907,4 +1908,199 @@ async fn quick_turns_and_a_disabled_alert_send_nothing() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     worker.abort();
     assert!(!sent_texts(&tg).await.iter().any(|t| t.starts_with("⚠️")));
+}
+
+fn now_plus(mins: i64) -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + mins * 60_000
+}
+
+#[tokio::test]
+async fn only_the_owner_manages_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("sc1.sqlite3"), "").await;
+    let say = async |id: i64, from: i64, text: &str| {
+        bridge
+            .handle_update(update(id, from, from, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    let added = say(1, USER, "/schedule daily 09:00 what changed overnight?").await;
+    assert!(added.starts_with("Scheduled #1: daily, next "), "{added}");
+    assert!(
+        say(2, USER, "/schedule every 1m too often")
+            .await
+            .contains("shortest repeat")
+    );
+    assert!(say(3, USER, "/schedules").await.contains("#1 · daily"));
+    // The admin can't create, list or remove them.
+    for (i, text) in ["/schedule in 10m hello", "/schedules", "/unschedule 1"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            say(10 + i as i64, 777, text).await,
+            "Only the bot's owner can use that command."
+        );
+    }
+    assert!(say(20, USER, "/schedules").await.contains("#1 · daily"), "still there");
+    assert!(say(21, USER, "/unschedule 1").await.starts_with("Removed schedule #1"));
+    assert!(say(22, USER, "/schedules").await.starts_with("No schedules"));
+}
+
+#[tokio::test]
+async fn a_due_schedule_runs_in_its_own_plan_session_and_a_one_shot_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc2.sqlite3");
+    let (bridge, tg, oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m summarise the repo"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    // Not due yet.
+    bridge.run_due_schedules(now_plus(1)).await.unwrap();
+    assert_eq!(s.schedules(USER).unwrap().len(), 1);
+    assert!(s.pending().unwrap().is_empty());
+    // Due: queued once, in the schedule's own session, which was created with the plan agent and rules.
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    bridge.run_due_schedules(now_plus(7)).await.unwrap();
+    assert!(
+        s.schedules(USER).unwrap().is_empty(),
+        "a one-shot is removed once it ran"
+    );
+    let pending = s.pending().unwrap();
+    assert_eq!(pending.len(), 1, "queued exactly once");
+    let sid = pending[0].session_id.clone().unwrap();
+    assert!(sid.starts_with("ses_telegram_sched_1_"), "{sid}");
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .filter(|b: &Value| b["id"] == sid.as_str())
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["agent"], "plan");
+    assert_eq!(created[0]["permissions"][0]["effect"], "deny");
+    // The worker runs it and the answer comes back as a reply to the /schedule message.
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to summarise the repo"))
+    })
+    .await;
+    worker.abort();
+}
+
+#[tokio::test]
+async fn a_repeating_schedule_runs_once_after_downtime_and_skips_while_its_last_run_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc3.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule every 1h check builds"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    // Five hours later: one run, and the next is an hour after that, not five catch-up runs.
+    let late = now_plus(5 * 60);
+    bridge.run_due_schedules(late).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 1);
+    let sched = &s.schedules(USER).unwrap()[0];
+    assert_eq!((sched.runs, sched.next_run), (1, late + 3_600_000));
+    // Due again while the first run is still waiting (no worker): skipped, nothing piles up.
+    bridge.run_due_schedules(late + 3_700_000).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_schedule_session_is_returned_to_plan_even_if_it_was_switched_to_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc4.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m look around"))
+        .await
+        .unwrap();
+    let sid = format!(
+        "ses_telegram_sched_1_{}",
+        Store::open(&db).unwrap().schedules(USER).unwrap()[0].created_at
+    );
+    // Someone made the schedule's session a build session (agent and exact build rules).
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), ("build".into(), build));
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to look around"))
+    })
+    .await;
+    worker.abort();
+    let (agent, rules) = agent_and_rules(&fake, &sid).await;
+    assert_eq!(agent, "plan");
+    assert!(
+        !rules
+            .iter()
+            .any(|(a, _, e)| (a == "edit" || a == "shell") && e == "allow"),
+        "{rules:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_schedule_for_a_chat_that_is_no_longer_allowed_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc5.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule in 5m hello"))
+        .await
+        .unwrap();
+    // Point the schedule at a group that isn't in allowed_chat_ids.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE schedules SET chat_id = -999", []).unwrap();
+    bridge.run_due_schedules(now_plus(6)).await.unwrap();
+    let s = Store::open(&db).unwrap();
+    assert!(s.schedules(USER).unwrap().is_empty());
+    assert!(s.pending().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sc6.sqlite3");
+    let (bridge, _tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule every 10m hello"))
+        .await
+        .unwrap();
+    let s = Store::open(&db).unwrap();
+    let sched = s.schedules(USER).unwrap().remove(0);
+    let sid = format!("ses_telegram_sched_{}_{}", sched.id, sched.created_at);
+    // A person's own prompt waiting in that session (positive update ID) doesn't make a run skip.
+    s.enqueue(5, USER, 5, "a reply", &sid, USER).unwrap();
+    bridge.run_due_schedules(now_plus(11)).await.unwrap();
+    assert_eq!(s.pending().unwrap().len(), 2, "the scheduled run was queued as well");
+    assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
 }
