@@ -18,18 +18,52 @@ dedicated, persistent session pinned to a configured project directory.
 | `/ask <prompt>` | Same as plain text; the reliable way to prompt the bot in a group. |
 | Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
-| `/status` | Whether a turn is running and how many prompts are waiting. |
-| `/stop` | Interrupts the current turn. The next queued prompt starts once OpenCode records the turn's end. |
-| `/new` | Starts a fresh session, only when the bridge is idle and the queue is empty. |
-| `/queue` | Lists the running prompt and the waiting ones, numbered. |
+| `/spawn <prompt>` | Runs the prompt in a brand-new session, alongside the others (see *Parallel sessions*). |
+| Reply to a bot message | Continues the session that message came from, even if another session is current. |
+| `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work. |
+| `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn, and `/stop` as a reply to a session's message interrupts that session. A session's next prompt starts once OpenCode records the turn's end. |
+| `/new` | Starts a fresh session for your next prompts. Prompts already queued stay in their sessions. |
+| `/queue` | Lists the running prompts and the waiting ones, numbered, with their session when several have work. |
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
 | `/retry` | Queues the last finished prompt again. |
-| `/models [filter]` | Lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
-| `/sessions [n]` | Lists this project's Telegram sessions (newest activity first, current one ✅) or switches to session `n` when idle. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. |
+| `/models [filter]` | Without a filter, a card with buttons: tap a provider, then a model (paged, current one ✅) to switch to it. With a filter, lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
+| `/sessions [n]` | Lists this project's Telegram sessions, with a number button per session, (newest activity first, current one ✅) or switches to session `n`. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. |
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
-| `/effort [level\|default]` | Shows or sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/effort [level\|default]` | Without a level, a card with a button per level. Otherwise sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
-| `/project [name]` | Lists the configured projects or switches to one (only when idle). Each project keeps its own session. |
+| `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
+
+## Parallel sessions
+
+Every prompt belongs to a session: plain text goes to the current one, a reply goes to the session of the message you
+replied to, and `/spawn <prompt>` starts a new one. Each session runs its prompts one at a time, in order, so a
+follow-up always sees the answer before it. Different sessions run at the same time, up to `opencode.max_parallel`
+(default 3); more wait for a free slot. When several sessions are busy, answers start with 🧵 and the session's title,
+which OpenCode writes from the first prompt. Sessions stay read-only, so parallel turns can't edit the same files.
+Each running session uses your model quota at the same time.
+
+Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
+the command again for a fresh one.
+
+## Sharing the bot
+
+The owner (`telegram.allowed_user_id`) can let other people in as **admins**, each listed under
+`[[telegram.users]]` with `role = "admin"` and one `project`. An admin:
+
+- has their own queue, sessions, `/model` and `/effort`, in their project only, and can't see or continue the
+  owner's sessions (a reply to someone else's answer starts nothing), cancel or stop the owner's prompts, or tap
+  the owner's buttons;
+- can pick only models from their `providers` (default `["claude-agent"]`, the owner's Claude plan through Claude
+  Code). API-key providers stay the owner's;
+- can't use `/project`, `/new` or `/spawn`;
+- uses the same read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
+  an admin a project that holds secrets.
+
+In a shared group, the bot answers in the group, so everyone there sees both the owner's and the admins' answers
+(queues, sessions and buttons stay separate). Keep prompts you want private to your own chat with the bot.
+
+The owner sees everyone's prompts in `/queue` and `/status` and can cancel or stop them. To find someone's user ID,
+have them message the bot: the log shows `user_id` for messages from people who aren't allowed (never the text).
 
 ## Group chats
 

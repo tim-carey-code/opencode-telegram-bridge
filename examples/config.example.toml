@@ -3,8 +3,8 @@
 # Do not put credentials in this file; see "Credentials" in README.md.
 
 [telegram]
-# Your numeric Telegram user ID (ask @userinfobot). Only this user, in a private
-# chat with the bot, is accepted. Everything else is ignored.
+# Your numeric Telegram user ID (ask @userinfobot): the owner, with full control.
+# (Alternatively, list yourself under [[telegram.users]] with role = "owner".)
 allowed_user_id = 123456789
 # Group chats where you can also use the bot (negative IDs). It still accepts
 # only your messages there, and only commands, @mentions and replies to it.
@@ -15,6 +15,21 @@ poll_timeout_secs = 30
 # Optional: read the bot token from this file instead of a systemd credential
 # or the OPENCODE_TELEGRAM_BOT_TOKEN environment variable. Keep it chmod 600.
 # token_file = "~/.config/opencode-telegram/credentials/telegram-bot-token"
+
+# Other people who may use the bot. Each admin gets their own queue, sessions,
+# model and effort, works only in one project (a name from [opencode.projects]),
+# and can't use /project, /new or /spawn. Everyone stays on the read-only agent.
+# A private message from someone not listed is ignored, and their user_id is logged.
+# [[telegram.users]]
+# id = 987654321
+# name = "buddy"
+# role = "admin"
+# project = "PROJECT-NAME"
+# # Providers whose models they may use. API-key providers bill you per token,
+# # so the default is only "claude-agent" (your Claude Code login).
+# providers = ["claude-agent"]
+# # Optional starting model, from one of those providers.
+# # model = "claude-agent/sonnet"
 
 [opencode]
 # The local OpenCode V2 service. Must be a loopback address.
@@ -45,6 +60,10 @@ agent = "plan"
 # set to false if your version can't, and /btw will say it is unavailable
 # while a turn runs.
 btw_during_turn = true
+
+# How many sessions may run a turn at the same time. Each session still runs
+# its prompts one at a time, in order; /spawn starts another session.
+max_parallel = 3
 
 # Session permission rules, applied on top of the agent's own rules.
 # Nobody can answer an "ask" from Telegram, so restrictions are hard denies.

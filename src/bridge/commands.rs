@@ -3,13 +3,13 @@
 use anyhow::Result;
 use tracing::warn;
 
-use super::Bridge;
+use super::{Bridge, Who};
 use crate::config::ModelRef;
 use crate::opencode::{ModelInfo, SessionSummary};
 use crate::store::{self, State};
 
 /// A one-line preview of a prompt.
-fn preview(text: &str) -> String {
+pub(super) fn preview(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut out: String = line.chars().take(60).collect();
     if line.chars().count() > 60 || text.lines().nth(1).is_some() {
@@ -18,7 +18,7 @@ fn preview(text: &str) -> String {
     out
 }
 
-fn label_of(m: &ModelRef) -> String {
+pub(super) fn label_of(m: &ModelRef) -> String {
     format!("{}/{}", m.provider_id, m.id)
 }
 
@@ -46,7 +46,7 @@ pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a
 
 /// A provider name, with how it is billed where that is not obvious: Anthropic models are reachable both
 /// with an API key and through a Claude Code login (OpenCode's Claude Agent provider).
-fn provider_heading(provider: &str) -> String {
+pub(super) fn provider_heading(provider: &str) -> String {
     match provider {
         "anthropic" => "anthropic (API key, billed per token)".into(),
         "claude-agent" => "claude-agent (Claude Code login, uses your Claude plan)".into(),
@@ -133,7 +133,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
 }
 
 /// How many sessions `/sessions` lists.
-const SESSIONS_SHOWN: usize = 10;
+pub(super) const SESSIONS_SHOWN: usize = 10;
 
 /// "5m ago" style age of a millisecond timestamp.
 fn ago(now_ms: f64, then_ms: f64) -> String {
@@ -183,19 +183,72 @@ pub(super) fn sessions_text(list: &[SessionSummary], current: &str, project: &st
 }
 
 impl Bridge {
-    pub(super) fn queue_text(&self) -> Result<String> {
-        let pending = self.store.pending()?;
+    /// Prompts not yet finished that `who` may see and cancel: the owner sees everyone's.
+    pub(super) fn visible_pending(&self, who: &Who) -> Result<Vec<crate::store::Prompt>> {
+        Ok(self
+            .store
+            .pending()?
+            .into_iter()
+            .filter(|p| who.is_owner() || who.owns(p.user_id))
+            .collect())
+    }
+
+    /// Models `who` may use: an admin only sees their allowed providers.
+    pub(super) async fn usable_models(&self, who: &Who, dir: &str) -> Result<Vec<ModelInfo>> {
+        Ok(self
+            .oc
+            .list_models(dir)
+            .await?
+            .into_iter()
+            .filter(|m| who.may_use(&m.provider_id))
+            .collect())
+    }
+
+    /// This person's bridge sessions in `dir` (the owner's include those from before multiple users).
+    pub(super) async fn user_sessions(&self, who: &Who, dir: &str) -> Result<Vec<SessionSummary>> {
+        Ok(self
+            .oc
+            .list_sessions(dir)
+            .await?
+            .into_iter()
+            .filter(|s| who.owns(s.telegram_user()))
+            .collect())
+    }
+
+    pub(super) async fn queue_text(&self, who: &Who) -> Result<String> {
+        let pending = self.visible_pending(who)?;
         if pending.is_empty() {
             return Ok("Nothing is running or waiting.".into());
         }
+        // Name sessions only when more than one has work.
+        let mut labels: Vec<(Option<String>, String)> = Vec::new();
+        for p in &pending {
+            if !labels.iter().any(|(s, _)| *s == p.session_id) {
+                let label = match &p.session_id {
+                    Some(s) => self.session_label(s).await,
+                    None => String::new(),
+                };
+                labels.push((p.session_id.clone(), label));
+            }
+        }
+        let tag = |p: &crate::store::Prompt| -> String {
+            if labels.len() < 2 {
+                return String::new();
+            }
+            labels
+                .iter()
+                .find(|(s, _)| *s == p.session_id)
+                .map(|(_, l)| format!(" · {l}"))
+                .unwrap_or_default()
+        };
         let mut lines = Vec::new();
         let mut n = 0;
         for p in &pending {
             match p.state {
-                State::Active => lines.push(format!("▶ running: {}", preview(&p.text))),
+                State::Active => lines.push(format!("▶ running: {}{}", preview(&p.text), tag(p))),
                 _ => {
                     n += 1;
-                    lines.push(format!("{n}. {}", preview(&p.text)));
+                    lines.push(format!("{n}. {}{}", preview(&p.text), tag(p)));
                 }
             }
         }
@@ -206,13 +259,12 @@ impl Bridge {
         Ok(lines.join("\n"))
     }
 
-    pub(super) fn cancel(&self, arg: &str) -> Result<String> {
+    pub(super) fn cancel(&self, who: &Who, arg: &str) -> Result<String> {
         let Ok(n) = arg.trim().trim_start_matches('#').parse::<usize>() else {
             return Ok("Usage: /cancel <n>, where n is the prompt's number in /queue.".into());
         };
         let waiting: Vec<_> = self
-            .store
-            .pending()?
+            .visible_pending(who)?
             .into_iter()
             .filter(|p| p.state == State::Queued)
             .collect();
@@ -229,11 +281,17 @@ impl Bridge {
         }
     }
 
-    pub(super) fn retry(&self, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
-        let Some(last) = self.store.last_finished()? else {
+    pub(super) fn retry(&self, who: &Who, update_id: i64, chat: i64, tg_message_id: i64) -> Result<String> {
+        let Some(last) = self.store.last_finished(who.id, who.is_owner())? else {
             return Ok("Nothing to retry yet.".into());
         };
-        let q = self.store.enqueue(update_id, chat, tg_message_id, &last.text)?;
+        let session = match last.session_id.clone() {
+            Some(s) => s,
+            None => self.current_session(who)?,
+        };
+        let q = self
+            .store
+            .enqueue(update_id, chat, tg_message_id, &last.text, &session, who.id)?;
         self.wake.notify_one();
         let place = match q.ahead {
             0 => "Nothing ahead of it.".to_string(),
@@ -243,17 +301,17 @@ impl Bridge {
         Ok(format!("Retrying: {}\n{place}", preview(&last.text)))
     }
 
-    pub(super) async fn sessions_cmd(&self, arg: &str) -> String {
-        match self.sessions_inner(arg.trim()).await {
+    pub(super) async fn sessions_cmd(&self, who: &Who, arg: &str) -> String {
+        match self.sessions_inner(who, arg.trim()).await {
             Ok(t) => t,
             Err(e) => format!("/sessions failed: {e:#}"),
         }
     }
 
-    async fn sessions_inner(&self, arg: &str) -> Result<String> {
-        let dir = self.current_dir()?;
-        let current = self.current_session()?;
-        let list = self.oc.list_sessions(&dir).await?;
+    pub(super) async fn sessions_inner(&self, who: &Who, arg: &str) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        let current = self.current_session(who)?;
+        let list = self.user_sessions(who, &dir).await?;
         let project = self
             .cfg
             .opencode
@@ -276,20 +334,10 @@ impl Bridge {
         if target.id == current {
             return Ok("Already on that session.".into());
         }
-        let counts = self.store.counts()?;
-        if counts.active || counts.waiting > 0 {
-            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
-        }
-        if self.oc.is_running(&current).await.unwrap_or(false) {
-            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
-        }
-        if !self.store.set_if_idle(&[
-            (store::KEY_SESSION, &target.id),
-            (&store::session_key(&dir), &target.id),
-        ])? {
-            return Ok("A prompt arrived meanwhile, so the session was not switched.".into());
-        }
-        if let Err(e) = self.apply_model(&target.id, &dir).await {
+        // Queued prompts keep their own sessions, so switching never has to wait.
+        self.store.set(&who.key(store::KEY_SESSION), &target.id)?;
+        self.store.set(&who.key(&store::session_key(&dir)), &target.id)?;
+        if let Err(e) = self.apply_model(who, &target.id, &dir).await {
             warn!("cannot apply the model to {}: {e:#}", target.id);
         }
         let title = target
@@ -300,17 +348,17 @@ impl Bridge {
         Ok(format!("Switched to session: {}", preview(title)))
     }
 
-    pub(super) async fn models_cmd(&self, arg: &str) -> String {
-        match self.models_inner(arg.trim()).await {
+    pub(super) async fn models_cmd(&self, who: &Who, arg: &str) -> String {
+        match self.models_inner(who, arg.trim()).await {
             Ok(t) => t,
             Err(e) => format!("/models failed: {e:#}"),
         }
     }
 
-    async fn models_inner(&self, arg: &str) -> Result<String> {
-        let dir = self.current_dir()?;
-        let models = self.oc.list_models(&dir).await?;
-        let current = match self.current_session() {
+    async fn models_inner(&self, who: &Who, arg: &str) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        let models = self.usable_models(who, &dir).await?;
+        let current = match self.current_session(who) {
             Ok(session) => self.session_model(&session, &dir).await.unwrap_or_else(|e| {
                 warn!("cannot read the session's model: {e:#}");
                 None
@@ -320,16 +368,16 @@ impl Bridge {
         Ok(models_text(&models, current.as_ref(), arg))
     }
 
-    pub(super) async fn model_cmd(&self, arg: &str) -> String {
-        match self.model_inner(arg.trim()).await {
+    pub(super) async fn model_cmd(&self, who: &Who, arg: &str) -> String {
+        match self.model_inner(who, arg.trim()).await {
             Ok(t) => t,
             Err(e) => format!("/model failed: {e:#}"),
         }
     }
 
-    async fn model_inner(&self, arg: &str) -> Result<String> {
-        let dir = self.current_dir()?;
-        let session = self.current_session()?;
+    pub(super) async fn model_inner(&self, who: &Who, arg: &str) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        let session = self.current_session(who)?;
         if arg.is_empty() {
             let current = self.session_model(&session, &dir).await?;
             let Some(m) = current else {
@@ -342,16 +390,16 @@ impl Bridge {
             ));
         }
         if arg.eq_ignore_ascii_case("default") || arg.eq_ignore_ascii_case("reset") {
-            self.store.delete(store::KEY_MODEL)?;
-            self.store.delete(store::KEY_EFFORT)?;
-            self.apply_model(&session, &dir).await?;
+            self.store.delete(&who.key(store::KEY_MODEL))?;
+            self.store.delete(&who.key(store::KEY_EFFORT))?;
+            self.apply_model(who, &session, &dir).await?;
             let now = self.session_model(&session, &dir).await?;
             return Ok(format!(
                 "Back to the configured model: {}.",
                 now.map(|m| label_of(&m)).unwrap_or_else(|| "OpenCode's default".into())
             ));
         }
-        let models = self.oc.list_models(&dir).await?;
+        let models = self.usable_models(who, &dir).await?;
         let chosen = match find_model(&models, arg) {
             Ok(m) => m,
             Err(hits) if hits.is_empty() => {
@@ -374,13 +422,13 @@ impl Bridge {
             }
         };
         let label = format!("{}/{}", chosen.provider_id, chosen.ref_id());
-        if let Some(effort) = self.store.get(store::KEY_EFFORT)?
+        if let Some(effort) = self.store.get(&who.key(store::KEY_EFFORT))?
             && !chosen.effort_levels().contains(&effort.as_str())
         {
-            self.store.delete(store::KEY_EFFORT)?;
+            self.store.delete(&who.key(store::KEY_EFFORT))?;
         }
-        self.store.set(store::KEY_MODEL, &label)?;
-        self.apply_model(&session, &dir).await?;
+        self.store.set(&who.key(store::KEY_MODEL), &label)?;
+        self.apply_model(who, &session, &dir).await?;
         let running = self.oc.is_running(&session).await.unwrap_or(false);
         let mut text = format!("Switched to {label}.");
         if running {
@@ -393,16 +441,16 @@ impl Bridge {
         Ok(text)
     }
 
-    pub(super) async fn effort_cmd(&self, arg: &str) -> String {
-        match self.effort_inner(arg.trim()).await {
+    pub(super) async fn effort_cmd(&self, who: &Who, arg: &str) -> String {
+        match self.effort_inner(who, arg.trim()).await {
             Ok(t) => t,
             Err(e) => format!("/effort failed: {e:#}"),
         }
     }
 
-    async fn effort_inner(&self, arg: &str) -> Result<String> {
-        let dir = self.current_dir()?;
-        let session = self.current_session()?;
+    pub(super) async fn effort_inner(&self, who: &Who, arg: &str) -> Result<String> {
+        let dir = self.current_dir(who)?;
+        let session = self.current_session(who)?;
         let Some(current) = self.session_model(&session, &dir).await? else {
             return Ok("No model is set, so there is no effort to change. Pick one with /model.".into());
         };
@@ -422,7 +470,7 @@ impl Bridge {
             ));
         }
         if level == "default" || level == "reset" {
-            self.store.delete(store::KEY_EFFORT)?;
+            self.store.delete(&who.key(store::KEY_EFFORT))?;
             let m = ModelRef {
                 variant: None,
                 ..current
@@ -441,7 +489,7 @@ impl Bridge {
                 )
             });
         }
-        self.store.set(store::KEY_EFFORT, &level)?;
+        self.store.set(&who.key(store::KEY_EFFORT), &level)?;
         let m = ModelRef {
             variant: Some(level.clone()),
             ..current
@@ -450,8 +498,8 @@ impl Bridge {
         Ok(format!("Effort set to {level} for {}.", label_of(&m)))
     }
 
-    pub(super) async fn compact(&self, update_id: i64) -> String {
-        let session = match self.current_session() {
+    pub(super) async fn compact(&self, who: &Who, update_id: i64) -> String {
+        let session = match self.current_session(who) {
             Ok(s) => s,
             Err(e) => return format!("/compact failed: {e:#}"),
         };
@@ -461,16 +509,16 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn project_cmd(&self, arg: &str) -> String {
-        match self.project_inner(arg.trim()).await {
+    pub(super) async fn project_cmd(&self, who: &Who, arg: &str) -> String {
+        match self.project_inner(who, arg.trim()).await {
             Ok(t) => t,
             Err(e) => format!("/project failed: {e:#}"),
         }
     }
 
-    async fn project_inner(&self, arg: &str) -> Result<String> {
+    async fn project_inner(&self, who: &Who, arg: &str) -> Result<String> {
         let projects = &self.cfg.opencode.projects;
-        let current = self.current_dir()?;
+        let current = self.current_dir(who)?;
         let list = || {
             projects
                 .iter()
@@ -496,34 +544,23 @@ impl Bridge {
         if dir == current {
             return Ok(format!("Already on {name}."));
         }
-        let counts = self.store.counts()?;
-        if counts.active || counts.waiting > 0 {
-            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
-        }
-        if self.oc.is_running(&self.current_session()?).await.unwrap_or(false) {
-            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
-        }
         // Each project keeps its own session; reuse it when it still exists.
         let mut resumed = false;
-        let session = match self.store.get(&store::session_key(&dir))? {
+        let session = match self.store.get(&who.key(&store::session_key(&dir)))? {
             Some(id) => match self.oc.get_session(&id).await {
                 Ok(_) => {
                     resumed = true;
                     id
                 }
-                Err(e) if e.is_not_found() => self.create_session(&dir).await?,
+                Err(e) if e.is_not_found() => self.create_session(who, &dir).await?,
                 Err(e) => return Err(e.into()),
             },
-            None => self.create_session(&dir).await?,
+            None => self.create_session(who, &dir).await?,
         };
-        if !self.store.set_if_idle(&[
-            (store::KEY_SESSION, &session),
-            (store::KEY_PROJECT, &dir),
-            (&store::session_key(&dir), &session),
-        ])? {
-            return Ok("A prompt arrived meanwhile, so the project was not switched.".into());
-        }
-        if let Err(e) = self.apply_model(&session, &dir).await {
+        self.store.set(&who.key(store::KEY_SESSION), &session)?;
+        self.store.set(store::KEY_PROJECT, &dir)?;
+        self.store.set(&who.key(&store::session_key(&dir)), &session)?;
+        if let Err(e) = self.apply_model(who, &session, &dir).await {
             warn!("cannot apply the model in {dir}: {e:#}");
         }
         Ok(format!(

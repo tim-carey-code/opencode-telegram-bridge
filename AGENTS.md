@@ -24,11 +24,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | --- | --- |
 | `src/main.rs` | CLI (`run`, `check`), logging, signal handling |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
-| `src/store.rs` | SQLite queue and key-value state (session, offset, /model, /effort, project) |
+| `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
-| `src/bridge.rs` | Startup checks, update handler, queue worker, /btw /status /stop /new |
+| `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
@@ -41,16 +42,28 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
   a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
   before resubmitting. Don't generate a new ID for an existing prompt.
-- **One turn at a time.** The worker submits with `delivery: "queue"` (OpenCode's default `steer`
-  would inject into a running turn) and finishes a prompt only when an `idle` message follows it.
+- **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
+  runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
+  once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
+  and finishes a prompt only when an `idle` message follows it.
+- **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
+  Telegram reply to one continues that session.
 - **Read-only by default.** Sessions use the `plan` agent with hard `deny` rules for `edit`,
   `shell`, `external_directory` and `question`. Nobody can answer an `ask` from Telegram. Don't add
   a way to switch to a write-capable agent without the owner's explicit decision.
-- **Only the owner.** Accept messages only from `telegram.allowed_user_id`: in their private chat, or in a group
-  listed in `telegram.allowed_chat_ids`, and there only when meant for the bot (command not addressed to another
-  bot, @mention, or reply to the bot). See `intake` in `src/bridge.rs`. Groups share the one queue and session.
+- **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
+  (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
+  only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
+  in `src/bridge.rs`.
+- **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
+  replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
+  project, they see only their own prompts, sessions and cards, their models come only from their `providers`
+  (never an API-key provider unless the owner lists it), and `/project`, `/new` and `/spawn` are owner-only.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
+- **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
+  allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
+  the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
 - **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
   OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.

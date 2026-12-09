@@ -61,7 +61,8 @@ struct FileConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TelegramFile {
-    allowed_user_id: i64,
+    /// The owner. Optional when `[[telegram.users]]` has an entry with `role = "owner"`.
+    allowed_user_id: Option<i64>,
     #[serde(default = "default_api_base")]
     api_base: String,
     #[serde(default = "default_poll_timeout")]
@@ -70,6 +71,37 @@ struct TelegramFile {
     /// Group chats (negative IDs) where the allowed user may also use the bot.
     #[serde(default)]
     allowed_chat_ids: Vec<i64>,
+    /// The people who may use the bot: one owner, plus admins limited to one project each.
+    #[serde(default)]
+    users: Vec<UserFile>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Owner,
+    Admin,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserFile {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    role: Role,
+    /// For admins: a project name from `[opencode.projects]` (or the default project's name).
+    project: Option<String>,
+    /// Providers whose models the guest may use. API-key providers bill the owner per token,
+    /// so the default is only the Claude Code login (the owner's Claude plan).
+    #[serde(default = "default_guest_providers")]
+    providers: Vec<String>,
+    /// The guest's starting model as `provider/model`; else the owner's, when its provider is allowed.
+    model: Option<String>,
+}
+
+fn default_guest_providers() -> Vec<String> {
+    vec!["claude-agent".into()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +118,9 @@ struct OpenCodeFile {
     model: Option<ModelFile>,
     #[serde(default = "default_btw")]
     btw_during_turn: bool,
+    /// How many sessions may run a turn at the same time (each session still runs one at a time).
+    #[serde(default = "default_max_parallel")]
+    max_parallel: usize,
     permissions: Option<Vec<PermissionRule>>,
     /// Extra projects for `/project`, by name.
     #[serde(default)]
@@ -122,6 +157,10 @@ fn default_username() -> String {
 fn default_agent() -> String {
     "plan".into()
 }
+fn default_max_parallel() -> usize {
+    3
+}
+
 fn default_btw() -> bool {
     true
 }
@@ -157,10 +196,25 @@ pub struct Config {
 #[derive(Debug, Clone)]
 pub struct TelegramConfig {
     pub token: Secret,
+    /// The owner: full control.
     pub allowed_user_id: i64,
     pub allowed_chat_ids: Vec<i64>,
+    /// Guests: their own queue and sessions in one fixed project, no admin commands.
+    pub guests: Vec<Guest>,
     pub api_base: String,
     pub poll_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guest {
+    pub id: i64,
+    pub name: String,
+    /// Project name and directory; the guest's sessions always live here.
+    pub project: (String, PathBuf),
+    /// Providers the guest may use; any other model is refused.
+    pub providers: Vec<String>,
+    /// Starting model as `provider/model`.
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +226,8 @@ pub struct OpenCodeConfig {
     pub agent: String,
     pub model: Option<ModelRef>,
     pub btw_during_turn: bool,
+    /// How many sessions may run a turn at once, at least 1.
+    pub max_parallel: usize,
     pub permissions: Vec<PermissionRule>,
     /// Projects `/project` can switch between, `project_dir` first.
     pub projects: Vec<(String, PathBuf)>,
@@ -286,8 +342,8 @@ impl Config {
     pub fn parse(text: &str, env: &dyn CredentialSource) -> Result<Self> {
         let file: FileConfig = toml::from_str(text).context("invalid config file")?;
 
-        if file.telegram.allowed_user_id <= 0 {
-            bail!("telegram.allowed_user_id must be your positive numeric Telegram user ID");
+        if file.telegram.allowed_user_id.is_some_and(|id| id <= 0) || file.telegram.users.iter().any(|u| u.id <= 0) {
+            bail!("Telegram user IDs (telegram.allowed_user_id, telegram.users) must be positive numbers");
         }
         if let Some(id) = file.telegram.allowed_chat_ids.iter().find(|id| **id >= 0) {
             bail!("telegram.allowed_chat_ids holds group chat IDs, which are negative (got {id})");
@@ -329,6 +385,57 @@ impl Config {
             }
         }
 
+        let owners: Vec<i64> = file
+            .telegram
+            .users
+            .iter()
+            .filter(|u| u.role == Role::Owner)
+            .map(|u| u.id)
+            .chain(file.telegram.allowed_user_id)
+            .collect();
+        let owner = match owners.as_slice() {
+            [] => {
+                bail!("no owner: set telegram.allowed_user_id or add a [[telegram.users]] entry with role = \"owner\"")
+            }
+            [first, rest @ ..] if rest.iter().all(|o| o == first) => *first,
+            _ => bail!("telegram: only one owner is allowed"),
+        };
+        let mut guests: Vec<Guest> = Vec::new();
+        for g in file.telegram.users.into_iter().filter(|u| u.role == Role::Admin) {
+            if g.id <= 0 || g.id == owner || guests.iter().any(|o| o.id == g.id) {
+                bail!(
+                    "telegram.users: user ID {} must be positive, unique and not the owner's",
+                    g.id
+                );
+            }
+            let name = if g.name.trim().is_empty() {
+                g.id.to_string()
+            } else {
+                g.name.trim().to_string()
+            };
+            let Some(project) = g.project else {
+                bail!("telegram.users: admin {name} needs a project");
+            };
+            let Some((_, dir)) = projects.iter().find(|(n, _)| *n == project) else {
+                bail!(
+                    "telegram.users: {name}'s project {project:?} is not a configured project (known: {})",
+                    projects.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                );
+            };
+            if let Some(m) = &g.model
+                && !g.providers.iter().any(|p| m.starts_with(&format!("{p}/")))
+            {
+                bail!("telegram.users: {name}'s model {m:?} is not from one of their providers");
+            }
+            guests.push(Guest {
+                id: g.id,
+                name,
+                project: (project.clone(), dir.clone()),
+                providers: g.providers,
+                model: g.model,
+            });
+        }
+
         let token = resolve_secret(
             env,
             BOT_TOKEN_CREDENTIAL,
@@ -361,8 +468,9 @@ impl Config {
         Ok(Config {
             telegram: TelegramConfig {
                 token,
-                allowed_user_id: file.telegram.allowed_user_id,
+                allowed_user_id: owner,
                 allowed_chat_ids: file.telegram.allowed_chat_ids,
+                guests,
                 api_base: file.telegram.api_base.trim_end_matches('/').to_string(),
                 poll_timeout_secs: file.telegram.poll_timeout_secs,
             },
@@ -378,6 +486,7 @@ impl Config {
                     variant: m.variant,
                 }),
                 btw_during_turn: file.opencode.btw_during_turn,
+                max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,
             },
@@ -420,6 +529,7 @@ mod tests {
         assert_eq!(cfg.opencode.agent, "plan");
         assert!(cfg.opencode.password.is_none());
         assert!(cfg.opencode.btw_during_turn);
+        assert_eq!(cfg.opencode.max_parallel, 3);
         assert_eq!(
             cfg.database,
             PathBuf::from("/home/u/.local/state/opencode-telegram/queue.sqlite3")
@@ -511,6 +621,25 @@ mod tests {
         let text = MINIMAL.replace("allowed_user_id = 42", "allowed_user_id = 42\nallowed_chat_ids = [5]");
         assert!(Config::parse(&text, &e).unwrap_err().to_string().contains("negative"));
         assert!(Config::parse(MINIMAL, &e).unwrap().telegram.allowed_chat_ids.is_empty());
+
+        let with_guest = MINIMAL.replace(
+            "allowed_user_id = 42",
+            "allowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"sam\"\nrole = \"admin\"\nproject = \"project\"",
+        );
+        let g = &Config::parse(&with_guest, &e).unwrap().telegram.guests[0];
+        assert_eq!((g.id, g.name.as_str(), g.project.0.as_str()), (7, "sam", "project"));
+        assert_eq!(g.providers, ["claude-agent"]);
+        assert!(Config::parse(&with_guest.replace("project = \"project\"", "project = \"nope\""), &e).is_err());
+        assert!(
+            Config::parse(&with_guest.replace("id = 7", "id = 42"), &e).is_err(),
+            "owner as admin"
+        );
+        let owner_in_list = with_guest.replace("allowed_user_id = 42", "[[telegram.users]]\nid = 42\nrole = \"owner\"");
+        assert_eq!(Config::parse(&owner_in_list, &e).unwrap().telegram.allowed_user_id, 42);
+        assert!(
+            Config::parse(&with_guest.replace("role = \"admin\"", "role = \"owner\""), &e).is_err(),
+            "two owners"
+        );
     }
 
     #[test]

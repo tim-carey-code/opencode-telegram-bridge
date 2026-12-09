@@ -17,8 +17,16 @@ const USER: i64 = 4242;
 /// A tiny fake of the OpenCode session state: every prompt gets an assistant reply and an idle marker.
 #[derive(Default)]
 struct FakeOpenCode {
-    prompts: Mutex<Vec<(String, String)>>,
+    /// (session, message ID, text), in submission order.
+    prompts: Mutex<Vec<(String, String, String)>>,
     prompt_posts: Mutex<u32>,
+    /// Prompt texts whose turn doesn't end until they are removed from here.
+    held: Mutex<Vec<String>>,
+}
+
+/// The session ID in `/api/session/{id}/…`.
+fn session_of(req: &Request) -> String {
+    req.url.path().split('/').nth(3).unwrap_or_default().to_string()
 }
 
 struct PromptResponder(Arc<FakeOpenCode>);
@@ -29,21 +37,31 @@ impl Respond for PromptResponder {
         let id = body["id"].as_str().unwrap().to_string();
         let text = body["text"].as_str().unwrap().to_string();
         *self.0.prompt_posts.lock().unwrap() += 1;
+        let session = session_of(req);
         let mut prompts = self.0.prompts.lock().unwrap();
-        if !prompts.iter().any(|(i, _)| *i == id) {
-            prompts.push((id.clone(), text.clone()));
+        if !prompts.iter().any(|(_, i, _)| *i == id) {
+            prompts.push((session.clone(), id.clone(), text.clone()));
         }
-        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "sessionID": "ses_test", "type": "user", "time": {"created": 1}, "payload": {"text": text}}}))
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "sessionID": session, "type": "user", "time": {"created": 1}, "payload": {"text": text}}}))
     }
 }
 
 struct MessagesResponder(Arc<FakeOpenCode>);
 impl Respond for MessagesResponder {
-    fn respond(&self, _req: &Request) -> ResponseTemplate {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let session = session_of(req);
         let prompts = self.0.prompts.lock().unwrap();
+        let held = self.0.held.lock().unwrap();
         let mut data = Vec::new();
         // Newest first, as with order=desc.
-        for (i, (id, text)) in prompts.iter().enumerate().rev() {
+        for (i, (s, id, text)) in prompts.iter().enumerate().rev() {
+            if *s != session {
+                continue;
+            }
+            if held.contains(text) {
+                data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
+                continue;
+            }
             data.push(
                 json!({"id": format!("msg_idle{i}"), "type": "idle", "outcome": "succeeded", "time": {"created": 1}}),
             );
@@ -52,6 +70,30 @@ impl Respond for MessagesResponder {
             data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
         }
         ResponseTemplate::new(200).set_body_json(json!({"data": data, "cursor": {"next": null, "previous": null}}))
+    }
+}
+
+/// sendMessage: each message gets the next ID, starting at 1000, in arrival order.
+#[derive(Default)]
+struct SendResponder(std::sync::atomic::AtomicI64);
+impl Respond for SendResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let id = 1000 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"message_id": id}}))
+    }
+}
+
+/// POST /api/session: the owner's sessions are all `ses_test`; other users get the ID they asked for.
+struct SessionCreator;
+impl Respond for SessionCreator {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let id = if body["metadata"]["telegramUser"] == USER {
+            "ses_test".to_string()
+        } else {
+            body["id"].as_str().unwrap().to_string()
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
     }
 }
 
@@ -89,7 +131,7 @@ async fn setup_full(
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/sendMessage"))
-        .respond_with(ok(json!({"message_id": 1})))
+        .respond_with(SendResponder::default())
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/setMyCommands"))
@@ -97,6 +139,14 @@ async fn setup_full(
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/deleteMyCommands"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/editMessageText"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
+    Mock::given(path("/bot123:test-token/answerCallbackQuery"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
         .await;
@@ -112,7 +162,7 @@ async fn setup_full(
         .await;
     Mock::given(method("POST"))
         .and(path("/api/session"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_test"}})))
+        .respond_with(SessionCreator)
         .mount(&oc)
         .await;
     Mock::given(method("GET"))
@@ -121,12 +171,12 @@ async fn setup_full(
         .mount(&oc)
         .await;
     Mock::given(method("POST"))
-        .and(path("/api/session/ses_test/prompt"))
+        .and(path_regex(r"^/api/session/[^/]+/prompt$"))
         .respond_with(PromptResponder(fake.clone()))
         .mount(&oc)
         .await;
     Mock::given(method("GET"))
-        .and(path("/api/session/ses_test/message"))
+        .and(path_regex(r"^/api/session/[^/]+/message$"))
         .respond_with(MessagesResponder(fake.clone()))
         .mount(&oc)
         .await;
@@ -309,14 +359,14 @@ async fn restart_resumes_without_duplicate_submission() {
 
     // Simulate a previous run: prompt A was submitted and is mid-turn, B is waiting.
     let s = Store::open(&db).unwrap();
-    let a = s.enqueue(30, USER, 300, "alpha").unwrap().prompt;
-    s.enqueue(31, USER, 310, "beta").unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha", "ses_test", USER).unwrap().prompt;
+    s.enqueue(31, USER, 310, "beta", "ses_test", USER).unwrap();
     s.mark_active(a.id, "ses_test").unwrap();
     s.mark_submitted(a.id).unwrap();
     fake.prompts
         .lock()
         .unwrap()
-        .push((a.oc_message_id.clone(), "alpha".into()));
+        .push(("ses_test".into(), a.oc_message_id.clone(), "alpha".into()));
     Mock::given(method("GET"))
         .and(path_regex(format!(
             "^/api/session/ses_test/message/{}$",
@@ -440,8 +490,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
         "1. first\n2. third\n\nDrop a waiting prompt with /cancel <n>."
     );
 
-    // /project refuses while busy; /retry with nothing finished.
-    assert!(send(115, "/project other").await.starts_with("Not switching"));
+    // /retry with nothing finished.
     assert_eq!(send(116, "/retry").await, "Nothing to retry yet.");
     let s = Store::open(&db).unwrap();
     for p in s.pending().unwrap() {
@@ -462,7 +511,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .map(|r| serde_json::from_slice(&r.body).unwrap())
             .collect()
     };
-    let listed = send(118, "/models").await;
+    let listed = send(118, "/models claude").await;
     assert!(
         listed.starts_with("anthropic (API key, billed per token):\n")
             && listed.contains("claude-sonnet-5-5 (Claude Sonnet 5.5)")
@@ -498,7 +547,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
     assert!(
         send(122, "/effort")
             .await
-            .starts_with("Effort: default (anthropic/claude-haiku-5-5)\nLevels: low, high")
+            .starts_with("Effort for anthropic/claude-haiku-5-5: default\n\nTap a level:")
     );
     assert!(send(123, "/effort medium").await.contains("isn't a level"));
     assert_eq!(
@@ -608,7 +657,7 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     assert_eq!(sends[3], (GROUP, "answer to what is this?".to_string()));
     assert_eq!(sends[4], (GROUP, "answer to and tests?".to_string()));
     assert_eq!(sends[5], (USER, "answer to from private".to_string()));
-    let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, t)| t.clone()).collect();
+    let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, _, t)| t.clone()).collect();
     assert_eq!(
         texts,
         ["what is this?", "and tests?", "from private"],
@@ -618,7 +667,7 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
 }
 
 #[tokio::test]
-async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
+async fn sessions_lists_bridge_sessions_and_switches() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.sqlite3");
     let (bridge, tg, oc, _fake) = setup(&db).await;
@@ -663,11 +712,424 @@ async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
     assert!(send(301, "/sessions 9").await.starts_with("There is no session"));
     assert_eq!(send(302, "/sessions 1").await, "Already on that session.");
     send(303, "queued prompt").await;
-    assert!(send(304, "/sessions 2").await.starts_with("Not switching"));
+    // Switching doesn't wait: the queued prompt stays in its own session.
+    assert_eq!(send(304, "/sessions 2").await, "Switched to session: Old work");
     let s = Store::open(&db).unwrap();
-    for p in s.pending().unwrap() {
-        s.finish(p.id, crate::store::State::Done, None).unwrap();
-    }
-    assert_eq!(send(305, "/sessions 2").await, "Switched to session: Old work");
     assert_eq!(s.get(store::KEY_SESSION).unwrap().as_deref(), Some("ses_old"));
+    assert_eq!(s.pending().unwrap()[0].session_id.as_deref(), Some("ses_test"));
+}
+
+#[tokio::test]
+async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+
+    bridge
+        .handle_update(update(400, USER, USER, "private", "/spawn slow"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(401, USER, USER, "private", "quick"))
+        .await
+        .unwrap();
+    // "quick" is answered while "slow" is still running in its own session.
+    until(async || sent_texts(&tg).await.iter().any(|t| t.ends_with("answer to quick"))).await;
+    let texts = sent_texts(&tg).await;
+    assert!(!texts.iter().any(|t| t.ends_with("answer to slow")), "{texts:?}");
+    let quick = texts.iter().find(|t| t.ends_with("answer to quick")).unwrap();
+    assert!(quick.starts_with("🧵"), "named while another session is busy: {quick}");
+
+    bridge
+        .handle_update(update(399, USER, USER, "private", "/status"))
+        .await
+        .unwrap();
+    let status = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        status.starts_with("No turn is running.")
+            && status.contains("Other sessions (up to 3 run at once):\n• ses_telegram_spawn_400: running"),
+        "{status}"
+    );
+    let texts = sent_texts(&tg).await;
+
+    // Replying to the spawn's acknowledgement queues behind "slow", in the spawned session.
+    let ack_index = texts
+        .iter()
+        .position(|t| t.starts_with("Started a new session"))
+        .unwrap();
+    let follow: Update = serde_json::from_value(json!({
+        "update_id": 402,
+        "message": {"message_id": 4020, "from": {"id": USER, "is_bot": false}, "chat": {"id": USER, "type": "private"},
+                    "date": 0, "text": "follow up",
+                    "reply_to_message": {"message_id": 1000 + ack_index as i64, "from": {"id": 1, "is_bot": true}}}
+    }))
+    .unwrap();
+    bridge.handle_update(follow).await.unwrap();
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        ack.starts_with("Queued in ses_telegram_spawn_400. 1 prompt ahead of it."),
+        "{ack}"
+    );
+
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.ends_with("answer to follow up"))).await;
+    let texts = sent_texts(&tg).await;
+    let slow = texts
+        .iter()
+        .position(|t| t.ends_with("answer to slow"))
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    let after = texts.iter().position(|t| t.ends_with("answer to follow up")).unwrap();
+    assert!(slow < after, "a session's prompts run in order");
+    let sessions: Vec<(String, String)> = fake
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _, t)| (t.clone(), s.clone()))
+        .collect();
+    assert!(
+        sessions.contains(&("follow up".into(), "ses_telegram_spawn_400".into())),
+        "{sessions:?}"
+    );
+    assert!(sessions.contains(&("quick".into(), "ses_test".into())));
+    worker.abort();
+}
+
+#[tokio::test]
+async fn at_most_max_parallel_sessions_run_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("m.sqlite3"), "max_parallel = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("first".into());
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    bridge
+        .handle_update(update(500, USER, USER, "private", "/spawn first"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(501, USER, USER, "private", "second"))
+        .await
+        .unwrap();
+    until(async || fake.prompts.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "the second session waits for a free slot"
+    );
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
+    worker.abort();
+}
+
+fn tap(update_id: i64, from: i64, chat: i64, message_id: i64, data: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "callback_query": {"id": format!("cq{update_id}"), "from": {"id": from, "is_bot": false},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}}, "data": data}
+    }))
+    .unwrap()
+}
+
+/// Bodies of the requests Telegram got for `method`.
+async fn bodies(tg: &MockServer, method: &str) -> Vec<Value> {
+    tg.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with(method))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn models_card_picks_a_provider_then_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("c.sqlite3")).await;
+    let models = json!({"data": [
+        {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []},
+        {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Claude Haiku 5.5",
+         "variants": [{"id": "low"}, {"id": "high"}]}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/model"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(600, USER, USER, "private", "/models"))
+        .await
+        .unwrap();
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "claude-agent · Claude plan (1)"
+    );
+    assert_eq!(card["reply_markup"]["inline_keyboard"][0][1]["callback_data"], "c:p:1");
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+
+    // Someone else's tap is refused and changes nothing.
+    bridge
+        .handle_update(tap(601, 99, USER, card_id, "c:p:1"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[0]["text"],
+        "Only people allowed to use this bot can use these buttons."
+    );
+    assert!(bodies(&tg, "/editMessageText").await.is_empty());
+
+    // Provider, then model: the card is edited in place, and the choice switches the model.
+    bridge
+        .handle_update(tap(602, USER, USER, card_id, "c:p:1"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 1).await;
+    let page = &bodies(&tg, "/editMessageText").await[0];
+    assert_eq!(page["message_id"], card_id);
+    assert_eq!(
+        page["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "Claude Haiku 5.5"
+    );
+    bridge
+        .handle_update(tap(603, USER, USER, card_id, "c:m:0"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 2).await;
+    let done = &bodies(&tg, "/editMessageText").await[1];
+    assert!(
+        done["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Switched to anthropic/claude-haiku-5-5."),
+        "{done}"
+    );
+    assert_eq!(done["reply_markup"]["inline_keyboard"], json!([]));
+
+    // The finished card is no longer valid.
+    bridge
+        .handle_update(tap(604, USER, USER, card_id, "c:m:0"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/answerCallbackQuery").await.len() == 4).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[3]["text"],
+        "This card is no longer valid. Send the command again."
+    );
+}
+
+#[tokio::test]
+async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    let tg_extra = "allowed_chat_ids = [-100]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"";
+    let extra = "[opencode.projects]\nother = \"/srv/other\"";
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("u.sqlite3"), tg_extra, extra).await;
+    let models = json!({"data": [
+        {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Haiku", "variants": []},
+        {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/model$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    let send = async |id: i64, from: i64, text: &str| {
+        bridge
+            .handle_update(update(id, from, from, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    send(700, USER, "owner question").await;
+    assert_eq!(send(701, ADMIN, "buddy question").await, "Queued. Nothing ahead of it.");
+
+    // The admin's session lives in their project, belongs to them, and uses a plan model.
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .filter(|b: &Value| b["metadata"]["telegramUser"] == ADMIN)
+        .collect();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["location"]["directory"], "/srv/other");
+    assert_eq!(created[0]["model"]["providerID"], "claude-agent");
+    assert_eq!(created[0]["agent"], "plan");
+
+    // Each sees their own queue; the owner sees both.
+    assert_eq!(
+        send(702, ADMIN, "/queue").await,
+        "1. buddy question\n\nDrop a waiting prompt with /cancel <n>."
+    );
+    let all = send(703, USER, "/queue").await;
+    assert!(
+        all.contains("owner question") && all.contains("buddy question"),
+        "{all}"
+    );
+    assert!(
+        send(704, ADMIN, "/cancel 2")
+            .await
+            .starts_with("There is no waiting prompt 2")
+    );
+
+    // Owner-only commands and API-key models are refused.
+    for cmd in ["/project other", "/new", "/spawn hi"] {
+        assert_eq!(
+            send(705, ADMIN, cmd).await,
+            "Only the bot's owner can use that command."
+        );
+    }
+    assert!(
+        send(706, ADMIN, "/model haiku")
+            .await
+            .starts_with("No available model matches")
+    );
+    // In a shared group, the owner can't drive the admin's card.
+    bridge
+        .handle_update(update(707, ADMIN, -100, "supergroup", "/models"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().ends_with("Pick a provider:"));
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"].as_array().unwrap().len(),
+        1,
+        "only the plan provider is offered: {card}"
+    );
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "claude-agent · Claude plan (1)"
+    );
+
+    // A card belongs to whoever asked for it.
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(708, USER, -100, card_id, "c:p:0"))
+        .await
+        .unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert_eq!(
+        bodies(&tg, "/answerCallbackQuery").await[0]["text"],
+        "This card belongs to someone else. Send the command yourself."
+    );
+
+    // Strangers are still ignored.
+    let before = sent_texts(&tg).await.len();
+    bridge
+        .handle_update(update(709, 31337, 31337, "private", "let me in"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await.len(), before);
+}
+
+#[tokio::test]
+async fn an_admin_failure_is_reported_and_does_not_block_others() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    // No provider of this admin lists a model, so their session can't be set up.
+    let tg_extra = "[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"p\"\nproviders = [\"gone\"]";
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("f.sqlite3"), tg_extra, "").await;
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(800, ADMIN, ADMIN, "private", "hello"))
+        .await
+        .expect("the update counts as handled, so polling moves on");
+    let reply = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(reply.starts_with("That failed:") && reply.contains("gone"), "{reply}");
+    bridge
+        .handle_update(update(801, USER, USER, "private", "owner prompt"))
+        .await
+        .unwrap();
+    assert_eq!(sent_texts(&tg).await.last().unwrap(), "Queued. Nothing ahead of it.");
+}
+
+#[tokio::test]
+async fn an_admin_moved_to_another_project_gets_a_session_there() {
+    const ADMIN: i64 = 777;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.sqlite3");
+    let models = json!({"data": [{"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "variants": []}]});
+    let created_dirs = async |oc: &MockServer| -> Vec<Value> {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+            .filter(|b| b["metadata"]["telegramUser"] == ADMIN)
+            .map(|b| b["location"]["directory"].clone())
+            .collect()
+    };
+    for (n, project) in ["other", "p"].iter().enumerate() {
+        let tg_extra = format!("[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"{project}\"");
+        let extra = "[opencode.projects]\nother = \"/srv/other\"";
+        let (bridge, _tg, oc, _fake) = setup_full(&db, &tg_extra, extra).await;
+        Mock::given(method("GET"))
+            .and(path("/api/model"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(models.clone()))
+            .mount(&oc)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/session/[^/]+/model$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&oc)
+            .await;
+        bridge.startup_checks().await.unwrap();
+        bridge
+            .handle_update(update(810 + n as i64, ADMIN, ADMIN, "private", "hi"))
+            .await
+            .unwrap();
+        let expected = if n == 0 { "/srv/other" } else { "/srv/p" };
+        assert_eq!(created_dirs(&oc).await, [json!(expected)], "project {project}");
+    }
+}
+
+#[tokio::test]
+async fn prompts_from_a_removed_admin_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("r.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    let s = Store::open(&db).unwrap();
+    // Queued while user 999 was still an admin; they are no longer in the config.
+    s.enqueue(820, 999, 8200, "left over", "ses_test", 999).unwrap();
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    until(async || s.pending().unwrap().is_empty()).await;
+    assert!(fake.prompts.lock().unwrap().is_empty(), "never submitted");
+    assert!(sent_texts(&tg).await.is_empty());
+    worker.abort();
 }
