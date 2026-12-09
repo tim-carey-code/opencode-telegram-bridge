@@ -2370,7 +2370,7 @@ async fn undo_scene(
         .mount(&oc)
         .await;
     // The session is a build session, and the agent has just edited a.txt.
-    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap();
     fake.sessions
         .lock()
         .unwrap()
