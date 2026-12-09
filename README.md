@@ -251,7 +251,7 @@ sent before the bridge existed.
 ### Setup
 
 `opencode-telegram setup` is the guided first run. It asks for your bot token (create the bot with @BotFather's
-`/newbot`; the token is checked with Telegram), your Telegram user ID (send the bot any message and it reads the ID, or
+`/newbot`; the token is checked with Telegram), your Telegram user ID (send the bot a message after setup asks; messages already waiting are ignored, and you must confirm the name it shows, or
 type it), the project folder, and the OpenCode address. It reads the OpenCode password itself
 (`opencode service get password`), writes `config.toml` and the two credential files next to it (folder `0700`, files
 `0600`), offers to install and start the systemd user service, and ends by running `doctor`. It won't replace existing

@@ -189,21 +189,35 @@ pub fn render_unit(exe: &Path, config: &Path, credentials: &Path) -> Option<Stri
     Some(out)
 }
 
-async fn detect_user_id(tg: &telegram::Client, secs: u64) -> Option<i64> {
+/// Who wrote the first private message to the bot that arrives from now on: their ID and a label to show them.
+/// Messages that were already waiting (old chats with the bot, strangers) are read and thrown away first, so only
+/// someone who writes after setup asked for it can be picked, and the caller still asks for confirmation.
+async fn detect_user(tg: &telegram::Client, secs: u64) -> Option<(i64, String)> {
+    let mut offset = 0;
+    for _ in 0..20 {
+        let backlog = tg.get_updates_now(offset).await.ok()?;
+        match backlog.iter().map(|u| u.update_id).max() {
+            Some(last) => offset = last + 1,
+            None => break,
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
-        match tg.get_updates(0).await {
-            Ok(updates) => {
-                if let Some(id) = updates.iter().rev().find_map(|u| {
-                    let m = u.message.as_ref()?;
-                    (m.chat.kind == "private")
-                        .then_some(m.from.as_ref()?.id)
-                        .filter(|id| *id > 0)
-                }) {
-                    return Some(id);
-                }
-            }
-            Err(_) => return None,
+        let updates = tg.get_updates(offset).await.ok()?;
+        if let Some(u) = updates.iter().find_map(|u| {
+            let m = u.message.as_ref()?;
+            let from = m.from.as_ref()?;
+            (m.chat.kind == "private" && !from.is_bot && from.id > 0).then_some(from)
+        }) {
+            let name = u.first_name.clone().unwrap_or_default();
+            let label = match &u.username {
+                Some(un) => format!("{name} (@{un})"),
+                None => name,
+            };
+            return Some((u.id, label.trim().to_string()));
+        }
+        if let Some(last) = updates.iter().map(|u| u.update_id).max() {
+            offset = last + 1;
         }
     }
     None
@@ -270,8 +284,8 @@ pub async fn run(
 
     io.say("Step 2: your Telegram user ID. Only this account may use the bot.");
     io.say(&format!(
-        "Send any message to @{bot} in a private chat now, and I'll read your ID from it. \
-         Or type the number yourself (ask @userinfobot) and press Enter."
+        "Send any message to @{bot} in a private chat now (only messages sent after this point count), and I'll \
+         read your ID from it and ask you to confirm. Or type the number yourself (ask @userinfobot) and press Enter."
     ));
     let user_id = loop {
         let typed = io.ask("User ID (Enter to wait for your message)", None, false)?;
@@ -285,12 +299,17 @@ pub async fn run(
             continue;
         }
         io.say("Waiting for your message...");
-        match detect_user_id(&tg, opts.detect_secs).await {
-            Some(id) => {
-                io.say(&format!("Found your ID: {id}"));
-                break id;
+        match detect_user(&tg, opts.detect_secs).await {
+            Some((id, who)) => {
+                io.say(&format!("A message arrived from {who}, Telegram user ID {id}."));
+                // The owner can switch the bot to build mode, with edits and shell, so never take this on trust.
+                let ok = io.ask("Is that you? Only answer y if it is (y/N)", None, false)?;
+                if matches!(ok.trim().to_lowercase().as_str(), "y" | "yes") {
+                    break id;
+                }
+                io.say("Not accepted. Try again, or type your numeric user ID.");
             }
-            None => io.say("No message arrived (or the bot has a webhook set). Type the number instead."),
+            None => io.say("No new message arrived (or the bot has a webhook set). Type the number instead."),
         }
     };
 
@@ -438,7 +457,25 @@ mod tests {
         }
     }
 
-    async fn servers(updates: serde_json::Value) -> (MockServer, MockServer) {
+    /// Answers `getUpdates` with `backlog` the first time (what was waiting before setup asked) and `later` after.
+    struct Sequenced {
+        backlog: serde_json::Value,
+        later: serde_json::Value,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl wiremock::Respond for Sequenced {
+        fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            body(if n == 0 {
+                self.backlog.clone()
+            } else {
+                self.later.clone()
+            })
+        }
+    }
+
+    async fn servers(backlog: serde_json::Value, later: serde_json::Value) -> (MockServer, MockServer) {
         let tg = MockServer::start().await;
         let oc = MockServer::start().await;
         Mock::given(url_path("/bot123:tok/getMe"))
@@ -450,7 +487,11 @@ mod tests {
             .mount(&tg)
             .await;
         Mock::given(url_path("/bot123:tok/getUpdates"))
-            .respond_with(body(updates))
+            .respond_with(Sequenced {
+                backlog,
+                later,
+                calls: Default::default(),
+            })
             .mount(&tg)
             .await;
         Mock::given(url_path("/api/agent"))
@@ -465,21 +506,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir(&proj).unwrap();
-        let update = json!([{"update_id": 9, "message": {"message_id": 1, "from": {"id": 4242, "is_bot": false},
+        // A stranger's old message is waiting; the owner writes after setup asks.
+        let stranger = json!([{"update_id": 8, "message": {"message_id": 1, "from": {"id": 666, "is_bot": false},
+            "chat": {"id": 666, "type": "private"}, "text": "/start"}}]);
+        let update = json!([{"update_id": 9, "message": {"message_id": 1,
+            "from": {"id": 4242, "is_bot": false, "first_name": "Ada", "username": "ada"},
             "chat": {"id": 4242, "type": "private"}, "text": "hi"}}]);
-        let (tg, oc) = servers(update).await;
+        let (tg, oc) = servers(stranger, update).await;
         let o = opts(dir.path(), tg.uri());
         let env = Env(vec![
             ("PATH", String::new()),
             ("OPENCODE_PASSWORD", "very-secret-pw".into()),
             ("HOME", dir.path().to_string_lossy().into()),
         ]);
-        // token, then Enter to detect the ID, the project folder, the OpenCode address
-        let script = format!("123:tok\n\n{}\n{}\n", proj.display(), oc.uri());
+        // token, Enter to detect the ID, confirmation, the project folder, the OpenCode address
+        let script = format!("123:tok\n\ny\n{}\n{}\n", proj.display(), oc.uri());
         let mut out = Vec::new();
         run(o, &env, &mut script.as_bytes(), &mut out).await.unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Found your ID: 4242"), "{text}");
+        assert!(text.contains("Ada (@ada), Telegram user ID 4242"), "{text}");
+        assert!(!text.contains("666"), "{text}");
         assert!(text.contains("All set."), "{text}");
         assert!(!text.contains("123:tok") && !text.contains("very-secret-pw"), "{text}");
 
@@ -500,6 +546,30 @@ mod tests {
             assert_eq!(mode("cfg/credentials/opencode-password"), 0o600);
             assert_eq!(mode("cfg/config.toml"), 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn a_detected_person_who_is_not_confirmed_never_becomes_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let update = json!([{"update_id": 9, "message": {"message_id": 1,
+            "from": {"id": 666, "is_bot": false, "first_name": "Mallory"},
+            "chat": {"id": 666, "type": "private"}, "text": "hi"}}]);
+        let (tg, oc) = servers(json!([]), update).await;
+        let env = Env(vec![
+            ("PATH", String::new()),
+            ("OPENCODE_PASSWORD", "pw".into()),
+            ("HOME", dir.path().to_string_lossy().into()),
+        ]);
+        // Detect, answer "n", then type the real ID.
+        let script = format!("123:tok\n\nn\n4242\n{}\n{}\n", proj.display(), oc.uri());
+        let mut out = Vec::new();
+        run(opts(dir.path(), tg.uri()), &env, &mut script.as_bytes(), &mut out)
+            .await
+            .unwrap();
+        let cfg = crate::config::Config::load(&dir.path().join("cfg/config.toml"), &env).unwrap();
+        assert_eq!(cfg.telegram.allowed_user_id, 4242);
     }
 
     #[tokio::test]

@@ -195,6 +195,8 @@ pub struct User {
     #[serde(default)]
     pub is_bot: bool,
     pub username: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
