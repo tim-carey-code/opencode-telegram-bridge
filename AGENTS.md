@@ -33,6 +33,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
+| `src/bridge/undo.rs` | `/undo`: lists the last turn's changed files, then (after a tap) reverts them through OpenCode's revert endpoints |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
 | `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
@@ -87,6 +88,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
   through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
   crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
+- **`/undo` touches only your current session, never a running one.** It lists the last turn's files first, needs a tap,
+  takes the per-session lock, refuses if a turn is queued or running, and refuses a card whose turn is no longer the
+  last one. It uses OpenCode's `revert/stage` (files restored) then `revert/commit`.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

@@ -95,6 +95,18 @@ impl Message {
     }
 }
 
+/// One file of a turn's diff.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChangedFile {
+    pub file: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub additions: i64,
+    #[serde(default)]
+    pub deletions: i64,
+}
+
 #[derive(Debug, Deserialize)]
 struct MessagePage {
     data: Vec<Message>,
@@ -335,6 +347,30 @@ impl Client {
         let req = self
             .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
             .json(&json!({ "archived": true }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `GET /api/session/{id}/diff`: the files the session's last turn changed (patches are not read).
+    pub async fn last_turn_files(&self, session: &str) -> Result<Vec<ChangedFile>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Vec<ChangedFile>,
+        }
+        let req = self.request(reqwest::Method::GET, &format!("/api/session/{session}/diff"));
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// Stage a revert to just before `message_id` and put the files back as they were.
+    pub async fn revert_stage(&self, session: &str, message_id: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/revert/stage"))
+            .json(&json!({ "messageID": message_id, "files": true }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// Make a staged revert final: the reverted turns leave the session's history.
+    pub async fn revert_commit(&self, session: &str) -> Result<(), Error> {
+        let req = self.request(reqwest::Method::POST, &format!("/api/session/{session}/revert/commit"));
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 

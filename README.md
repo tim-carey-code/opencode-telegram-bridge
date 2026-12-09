@@ -35,6 +35,7 @@ dedicated, persistent session pinned to a configured project directory.
 | `/schedule in 30m\|every 2h\|daily 09:00 <prompt>` | Owner only. Runs the prompt later or repeatedly (times are UTC; repeats are at least 5 minutes apart; at most 10 schedules). Each schedule has its own read-only plan session in the project it was created in, and answers come back as a reply to the `/schedule` message. If the bot was off, a due schedule runs once, not once per missed slot, and a run is skipped while the previous one is still waiting or running. |
 | `/schedules`, `/unschedule <n>` | List the schedules, or remove one (its session and history are kept). |
 | `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. **🔄 Refresh** updates it in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
+| `/undo` | Puts back the files the current session's last turn changed and removes that turn from the session's history, using OpenCode's own snapshots. It lists the files and asks for a tap first, only works on your current session and never while a turn is running. It cannot be undone. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 

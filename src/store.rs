@@ -731,6 +731,21 @@ impl Store {
         })
     }
 
+    /// The newest prompt of `session` that ran to an end (done or failed).
+    pub fn last_finished_in(&self, session: &str) -> Result<Option<Prompt>> {
+        self.with(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') AND session_id = ?1
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![session],
+                row_to_prompt,
+            )
+            .optional()
+        })
+    }
+
     pub fn delete(&self, key: &str) -> Result<()> {
         self.with(|conn| conn.execute("DELETE FROM kv WHERE key = ?1", [key]).map(|_| ()))
     }

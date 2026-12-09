@@ -2107,3 +2107,93 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
     assert_eq!(s.pending().unwrap().len(), 2, "the scheduled run was queued as well");
     assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
 }
+
+#[tokio::test]
+async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("un1.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/session/[^/]+/diff$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"file": "src/lib.rs", "patch": "@@", "additions": 3, "deletions": 1, "status": "modified"}
+        ]})))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/revert/(stage|commit)$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("Nothing to undo"));
+    bridge
+        .handle_update(update(2, USER, USER, "private", "change the thing"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("answer to change the thing"))
+    })
+    .await;
+    worker.abort();
+    until(async || {
+        Store::open(&dir.path().join("un1.sqlite3"))
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let card = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(card.contains("modified src/lib.rs (+3 −1)"), "{card}");
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let reverted = async || {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().contains("/revert/"))
+            .count()
+    };
+    // Cancel does nothing; a stranger's tap does nothing.
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:u:1"))
+        .await
+        .unwrap();
+    assert_eq!(reverted().await, 0);
+    bridge.handle_update(tap(5, 99, USER, card_id, "c:u:0")).await.unwrap();
+    assert_eq!(reverted().await, 0);
+    // Confirm: stage (files restored) then commit.
+    bridge
+        .handle_update(update(6, USER, USER, "private", "/undo"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(7, USER, USER, card_id, "c:u:0"))
+        .await
+        .unwrap();
+    until(async || reverted().await == 2).await;
+    let stage = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path().ends_with("/revert/stage"))
+        .unwrap();
+    let body: Value = serde_json::from_slice(&stage.body).unwrap();
+    assert_eq!(body["files"], true);
+    assert!(body["messageID"].as_str().unwrap().starts_with("msg_"), "{body}");
+}

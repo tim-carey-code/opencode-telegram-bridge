@@ -37,6 +37,8 @@ pub(super) enum Card {
     Mode { session: String },
     /// "Switch to build?" for one session.
     ModeConfirm { session: String },
+    /// "Undo the last turn?" for one session; `message_id` is that turn's prompt.
+    Undo { session: String, message_id: String },
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -487,6 +489,12 @@ impl Bridge {
                     2 => self.switch_mode(who, &session, true).await?,
                     _ => "Cancelled. The session stays as it was.".into(),
                 };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Undo { session, message_id }, 'u') => {
+                self.edit(who, chat, message, "Working on it…", &[], None).await;
+                let text = self.undo_tap(who, &session, &message_id, n == 0).await?;
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
