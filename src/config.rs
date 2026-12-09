@@ -167,6 +167,10 @@ struct OpenCodeFile {
     /// Extra folders the owner's build sessions may use besides the project folder, such as a git worktree folder.
     #[serde(default)]
     external_dirs: Vec<PathBuf>,
+    /// GitHub logins whose issues start the owner's `/spawn #N` session in build mode. Empty (the default): every
+    /// issue session starts in plan.
+    #[serde(default)]
+    build_issues_from: Vec<String>,
     /// Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
     #[serde(default = "default_stuck_after")]
     stuck_after_secs: u64,
@@ -187,6 +191,9 @@ struct OpenCodeFile {
     /// Extra projects for `/project`, by name.
     #[serde(default)]
     projects: std::collections::BTreeMap<String, PathBuf>,
+    /// Per project name: the branch pull requests from the PR button go to (default: the repository's default branch).
+    #[serde(default)]
+    pr_base: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -405,6 +412,8 @@ pub struct OpenCodeConfig {
     pub stuck_after_secs: u64,
     pub owner_starts_in_build: bool,
     pub external_dirs: Vec<PathBuf>,
+    /// GitHub logins (lowercase) whose issues may seed an owner's session in build mode.
+    pub build_issues_from: Vec<String>,
     /// Seconds before a running turn gets a progress message; 0 means never.
     pub progress_after_secs: u64,
     pub delete_acks: bool,
@@ -415,6 +424,8 @@ pub struct OpenCodeConfig {
     pub permissions: Vec<PermissionRule>,
     /// Projects `/project` can switch between, `project_dir` first.
     pub projects: Vec<(String, PathBuf)>,
+    /// Project folder → the branch PRs from the button go to, where it isn't the repository's default branch.
+    pub pr_base: Vec<(PathBuf, String)>,
 }
 
 /// Where credentials come from. Abstracted so tests don't touch the real environment.
@@ -593,6 +604,17 @@ impl Config {
             }
         }
 
+        let mut pr_base = Vec::new();
+        for (name, branch) in &file.opencode.pr_base {
+            let Some((_, dir)) = projects.iter().find(|(n, _)| n == name) else {
+                bail!("opencode.pr_base.{name}: no project by that name");
+            };
+            if !crate::github::valid_branch(branch) {
+                bail!("opencode.pr_base.{name}: {branch:?} is not a branch name");
+            }
+            pr_base.push((dir.clone(), branch.clone()));
+        }
+
         let owners: Vec<i64> = file
             .telegram
             .users
@@ -684,6 +706,13 @@ impl Config {
         }
         let owner_external_dirs = file.opencode.external_dirs.clone();
         check_dirs("opencode", &owner_external_dirs)?;
+        for login in &file.opencode.build_issues_from {
+            let ok =
+                !login.is_empty() && login.len() <= 39 && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if !ok {
+                bail!("opencode.build_issues_from: {login:?} is not a GitHub login");
+            }
+        }
 
         let token = if need_token {
             let token = resolve_secret(
@@ -797,12 +826,19 @@ impl Config {
                 stuck_after_secs: file.opencode.stuck_after_secs,
                 owner_starts_in_build: file.opencode.owner_starts_in_build,
                 external_dirs: owner_external_dirs,
+                build_issues_from: file
+                    .opencode
+                    .build_issues_from
+                    .iter()
+                    .map(|l| l.to_lowercase())
+                    .collect(),
                 progress_after_secs: file.opencode.progress_after_secs,
                 delete_acks: file.opencode.delete_acks,
                 group_reply_max_chars: file.opencode.group_reply_max_chars.min(3000),
                 max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,
+                pr_base,
             },
             database,
             digest_minute_utc: digest_minute_utc(&file.digest)?,
@@ -848,6 +884,28 @@ mod tests {
         [opencode]
         project_dir = "/srv/project"
     "#;
+
+    #[test]
+    fn build_issues_from_takes_github_logins_only() {
+        let e = env(&[(BOT_TOKEN_ENV, "123:abc"), ("HOME", "/home/u")]);
+        let ok = MINIMAL.replace("project_dir", "build_issues_from = [\"Tim-C\"]\n        project_dir");
+        assert_eq!(Config::parse(&ok, &e).unwrap().opencode.build_issues_from, ["tim-c"]);
+        assert!(
+            Config::parse(MINIMAL, &e)
+                .unwrap()
+                .opencode
+                .build_issues_from
+                .is_empty(),
+            "off by default"
+        );
+        for bad in ["", "a b", "*", "x/y"] {
+            let t = MINIMAL.replace(
+                "project_dir",
+                &format!("build_issues_from = [{bad:?}]\n        project_dir"),
+            );
+            assert!(Config::parse(&t, &e).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn project_names_that_differ_only_in_case_are_refused() {
@@ -1029,6 +1087,25 @@ mod tests {
         let text = include_str!("../examples/config.example.toml");
         let cfg = Config::parse(text, &env(&[(BOT_TOKEN_ENV, "1:a"), ("HOME", "/h")])).unwrap();
         assert_eq!(cfg.opencode.permissions, default_permissions());
+    }
+
+    #[test]
+    fn pr_base_names_a_known_project_and_a_plain_branch() {
+        let with = |extra: &str| {
+            MINIMAL.replace(
+                "project_dir = \"/srv/project\"",
+                &format!("project_dir = \"/srv/project\"\n[opencode.projects]\nother = \"/srv/other\"\n[opencode.pr_base]\n{extra}"),
+            )
+        };
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let cfg = Config::parse(&with("other = \"develop\""), &e).unwrap();
+        assert_eq!(
+            cfg.opencode.pr_base,
+            vec![(PathBuf::from("/srv/other"), "develop".to_string())]
+        );
+        assert!(Config::parse(&with("nope = \"develop\""), &e).is_err());
+        assert!(Config::parse(&with("other = \"--evil\""), &e).is_err());
+        assert!(Config::parse(MINIMAL, &e).unwrap().opencode.pr_base.is_empty());
     }
 
     #[test]

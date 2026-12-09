@@ -1339,6 +1339,49 @@ async fn agent_and_rules(fake: &FakeOpenCode, id: &str) -> (String, Vec<(String,
 }
 
 #[tokio::test]
+async fn mode_sent_as_a_reply_switches_that_messages_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, fake) = setup(&dir.path().join("mr.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    // A spawned session; its acknowledgement is recorded as one of that session's messages.
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/spawn look around"))
+        .await
+        .unwrap();
+    let ack_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let spawned = created_session(&oc).await["id"].as_str().unwrap().to_string();
+    assert_ne!(spawned, "ses_test");
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": spawned, "time": {"created": 1, "updated": 3}, "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "time": {"created": 1, "updated": 2}, "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    let reply: Update = serde_json::from_value(json!({
+        "update_id": 2,
+        "message": {"message_id": 20, "from": {"id": USER, "is_bot": false}, "chat": {"id": USER, "type": "private"},
+            "date": 0, "text": "/mode build",
+            "reply_to_message": {"message_id": ack_id, "from": {"id": 1, "is_bot": true}}}
+    }))
+    .unwrap();
+    bridge.handle_update(reply).await.unwrap();
+    let confirm_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(3, USER, USER, confirm_id, "c:o:2"))
+        .await
+        .unwrap();
+    until(async || agent_and_rules(&fake, &spawned).await.0 == "build").await;
+    assert_eq!(
+        agent_and_rules(&fake, "ses_test").await.0,
+        "plan",
+        "the current session is untouched"
+    );
+}
+
+#[tokio::test]
 async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, _oc, fake) = setup(&dir.path().join("m.sqlite3")).await;
@@ -1628,7 +1671,7 @@ async fn plan_answers_that_ask_to_switch_get_a_mode_hint_only_for_people_who_can
         .into_iter()
         .find(|t| t.contains("answer to switch to a build agent first"))
         .unwrap();
-    assert!(hinted.contains("Send /mode to switch"), "{hinted}");
+    assert!(hinted.contains("Reply /mode to this answer"), "{hinted}");
     worker.abort();
     let _ = fake;
 }
@@ -2776,6 +2819,98 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
     assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /spawn #"));
 }
 
+/// A stub `gh` in `dir` that answers the issue GraphQL query with `issue` (and `gh issue view` with the same issue).
+fn fake_gh(dir: &std::path::Path, issue: &Value) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let data = dir.join("issue.json");
+    std::fs::write(&data, issue.to_string()).unwrap();
+    let bin = dir.join("fake-gh");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"api graphql\"|\"issue view\") cat '{}' ;;\n  *) echo unexpected >&2; exit 1 ;;\nesac\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin.to_string_lossy().into_owned()
+}
+
+fn gql_issue(author: &str, editors: &[&str]) -> Value {
+    json!({
+        "number": 7, "title": "Add crowd swells", "body": "Make the crowd louder on big plays.", "url": "https://example.com/7",
+        "authorAssociation": "OWNER", "author": {"login": author},
+        "userContentEdits": {"totalCount": editors.len(), "nodes": editors.iter().map(|e| json!({"editor": {"login": e}})).collect::<Vec<_>>()},
+        "timelineItems": {"totalCount": 0, "nodes": []}
+    })
+}
+
+#[tokio::test]
+async fn a_listed_authors_issue_starts_in_build_and_becomes_current_and_an_edited_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir(&proj).unwrap();
+    let proj_s = proj.to_string_lossy().into_owned();
+    let extra = "build_issues_from = [\"Tim\"]";
+
+    // Written wholly by the listed author: build, exactly the owner's build rules, "do the work", now current.
+    let (bridge, tg, oc, _fake) = setup_in(&dir.path().join("ib1.sqlite3"), "", extra, &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &["tim"])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    let body = created_session(&oc).await;
+    assert_eq!(body["agent"], "build");
+    assert_eq!(
+        serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap(),
+        body["permissions"],
+        "exactly the owner's build rules"
+    );
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        ack.contains("build mode") && ack.contains("Make the crowd louder"),
+        "{ack}"
+    );
+    let spawned = body["id"].as_str().unwrap().to_string();
+    let s = Store::open(&dir.path().join("ib1.sqlite3")).unwrap();
+    assert_eq!(
+        s.get(crate::store::KEY_SESSION).unwrap().as_deref(),
+        Some(spawned.as_str())
+    );
+    let seed = s.pending().unwrap().remove(0);
+    assert_eq!(seed.session_id.as_deref(), Some(spawned.as_str()));
+    assert!(
+        seed.text.contains("do the work") && seed.text.contains("don't read the issue's comments"),
+        "{}",
+        seed.text
+    );
+
+    // Someone else edited it: plan, and the reply says why.
+    let (bridge, tg, oc, _fake) = setup_in(&dir.path().join("ib2.sqlite3"), "", extra, &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &["nick", "tim"])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    assert_eq!(created_session(&oc).await["agent"], "plan");
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(ack.contains("plan mode, because it was edited by nick"), "{ack}");
+
+    // Not listed in the config at all: plan, through the plain issue read.
+    let (bridge, _tg, oc, _fake) = setup_in(&dir.path().join("ib3.sqlite3"), "", "", &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &[])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    assert_eq!(created_session(&oc).await["agent"], "plan");
+}
+
 #[tokio::test]
 async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -2972,6 +3107,7 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
         "{card}"
     );
     assert!(card.contains("look secret") && card.contains("newdir/.env"), "{card}");
+    assert!(card.contains("goes to main") && !card.contains("⚠️"), "{card}");
     let card_id = 1000
         + sent_texts(&tg)
             .await

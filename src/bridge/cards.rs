@@ -45,6 +45,12 @@ pub(super) enum Card {
     /// "Push and open a PR?" after a build turn.
     OpenPr {
         session: String,
+        /// The branch the PR goes to, as the card showed it (empty on cards from older versions).
+        #[serde(default)]
+        base: String,
+        /// The commit the folder was on when the card was made; the tap refuses if it moved.
+        #[serde(default)]
+        head: String,
         title: String,
         /// The pull request description shown on the card and posted as the PR body.
         #[serde(default)]
@@ -331,6 +337,18 @@ impl Bridge {
         Ok(())
     }
 
+    /// Whether `/mode` may switch `session` for `who`: their current session, or (for `/mode` sent as a reply to one
+    /// of a session's messages) another of their own sessions in their current project.
+    pub(super) async fn may_switch(&self, who: &Who, session: &str) -> bool {
+        if self.current_session(who).ok().as_deref() == Some(session) {
+            return true;
+        }
+        let Ok(dir) = self.current_dir(who) else { return false };
+        self.user_sessions(who, &dir)
+            .await
+            .is_ok_and(|list| list.iter().any(|s| s.id == session))
+    }
+
     /// `/projects`: one button per configured project (owner only, checked in `dispatch` and again on the tap).
     pub(super) async fn projects_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
         let text = self.projects_text(who)?;
@@ -535,10 +553,9 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
-            (Card::Mode { session } | Card::ModeConfirm { session }, 'o')
-                if self.current_session(who).ok().as_deref() != Some(session.as_str()) =>
-            {
-                // The person moved to another session or project since this card was sent.
+            (Card::Mode { session } | Card::ModeConfirm { session }, 'o') if !self.may_switch(who, &session).await => {
+                // The session is no longer one of this person's in their current project (they moved to another
+                // project since the card was sent, or it was closed).
                 self.stale(who, chat, message, stale).await
             }
             (Card::Mode { session }, 'o') => {
@@ -569,6 +586,8 @@ impl Bridge {
             (
                 Card::OpenPr {
                     session,
+                    base,
+                    head,
                     title,
                     body,
                     since_ms,
@@ -578,7 +597,7 @@ impl Bridge {
                 'p',
             ) if n == 2 => {
                 // Exactly the text a tap would post; the card stays usable.
-                let _ = (session, since_ms, fingerprint);
+                let _ = (session, base, head, since_ms, fingerprint);
                 self.reply_only(chat, Some(message), &super::pr::full_pr_text(&title, &body))
                     .await;
                 if super::pr::files_shown(&files) < files.len() {
@@ -590,6 +609,8 @@ impl Bridge {
             (
                 Card::OpenPr {
                     session,
+                    base,
+                    head,
                     title,
                     body,
                     since_ms,
@@ -611,6 +632,8 @@ impl Bridge {
                         who,
                         chat,
                         &session,
+                        &base,
+                        &head,
                         &title,
                         &body,
                         since_ms,
