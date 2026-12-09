@@ -9,6 +9,7 @@ mod github;
 mod markdown;
 mod opencode;
 mod schedule;
+mod setup;
 mod snapshot;
 mod store;
 mod telegram;
@@ -24,8 +25,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use tracing::{error, info};
 
-const USAGE: &str = "usage: opencode-telegram <run|check|doctor|watch> [--config PATH]
+const USAGE: &str = "usage: opencode-telegram <setup|run|check|doctor|watch> [--config PATH]
 
+  setup   guided first run: asks a few questions, writes the config and credentials, runs doctor
   run     start the bridge in the foreground
   check   verify the config, the bot token and the OpenCode connection, then exit
   doctor  check everything the bridge needs and say how to fix what is wrong (changes nothing)
@@ -40,16 +42,19 @@ struct Args {
     command: String,
     config: Option<PathBuf>,
     once: bool,
+    force: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut command = None;
     let mut config = None;
     let mut once = false;
+    let mut force = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-c" | "--config" => config = Some(PathBuf::from(args.next().context("--config needs a path")?)),
             "--once" => once = true,
+            "--force" => force = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -67,6 +72,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
         command: command.unwrap_or_default(),
         config,
         once,
+        force,
     })
 }
 
@@ -106,11 +112,28 @@ fn password_from_opencode_cli() -> Option<config::Secret> {
 
 async fn real_main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
-    if !["run", "check", "doctor", "watch"].contains(&args.command.as_str()) {
+    if !["setup", "run", "check", "doctor", "watch"].contains(&args.command.as_str()) {
         bail!("{USAGE}");
     }
     if args.once && args.command != "watch" {
         bail!("--once only applies to watch\n\n{USAGE}");
+    }
+    if args.force && args.command != "setup" {
+        bail!("--force only applies to setup\n\n{USAGE}");
+    }
+    if args.command == "setup" {
+        use std::io::IsTerminal;
+        let env = config::ProcessEnv;
+        let opts = setup::Options {
+            config_path: args.config.unwrap_or_else(|| config::default_config_path(&env)),
+            force: args.force,
+            interactive: std::io::stdin().is_terminal(),
+            api_base: config::default_api_base(),
+            detect_secs: 60,
+            exe: std::env::current_exe().context("cannot find this program's own path")?,
+            password_finder: password_from_opencode_cli,
+        };
+        return setup::run(opts, &env, &mut std::io::stdin().lock(), &mut std::io::stdout()).await;
     }
     if args.command == "doctor" {
         let env = config::ProcessEnv;

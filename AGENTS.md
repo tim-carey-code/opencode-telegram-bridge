@@ -25,6 +25,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | File | Role |
 | --- | --- |
 | `src/main.rs` | CLI (`run`, `check`, `doctor`, `watch`), logging, signal handling |
+| `src/setup.rs` | `setup`: the guided first run; writes config and credentials owner-only, never overwrites without `--force`, ends with `doctor` |
 | `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
