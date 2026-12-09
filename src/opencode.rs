@@ -113,6 +113,25 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    #[serde(rename = "modelID")]
+    pub model_id: Option<String>,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+}
+
+impl ModelInfo {
+    pub fn matches(&self, m: &ModelRef) -> bool {
+        self.provider_id == m.provider_id && (self.id == m.id || self.model_id.as_deref() == Some(m.id.as_str()))
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.provider_id, self.model_id.as_deref().unwrap_or(&self.id))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct AgentInfo {
     pub id: String,
 }
@@ -187,6 +206,38 @@ impl Client {
         Ok(self.json::<R>(req, Self::SHORT).await?.data)
     }
 
+    /// `GET /api/model`: chat models available in the project directory.
+    pub async fn list_models(&self) -> Result<Vec<ModelInfo>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Vec<ModelInfo>,
+        }
+        let req = self
+            .request(reqwest::Method::GET, "/api/model")
+            .query(&[("location[directory]", self.directory.as_str())]);
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// `GET /api/model/default`: the model a session without its own selection uses.
+    pub async fn default_model(&self) -> Result<Option<ModelInfo>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Option<ModelInfo>,
+        }
+        let req = self
+            .request(reqwest::Method::GET, "/api/model/default")
+            .query(&[("location[directory]", self.directory.as_str())]);
+        Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// `POST /api/session/{id}/model`: switch the session's model from its next model call on.
+    pub async fn set_model(&self, session: &str, m: &ModelRef) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/model"))
+            .json(&json!({ "model": model_json(m) }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
     /// `POST /api/session` pinned to the project directory. Passing `id` makes retries safe.
     pub async fn create_session(
         &self,
@@ -205,11 +256,7 @@ impl Client {
             "metadata": { "createdBy": "opencode-telegram" },
         });
         if let Some(m) = model {
-            let mut model = json!({ "id": m.id, "providerID": m.provider_id });
-            if let Some(v) = &m.variant {
-                model["variant"] = json!(v);
-            }
-            body["model"] = model;
+            body["model"] = model_json(m);
         }
         #[derive(Deserialize)]
         struct R {
@@ -339,6 +386,14 @@ impl Client {
             .json(&json!({ "prompt": prompt }));
         Ok(self.json::<R>(req, Duration::from_secs(600)).await?.data.text)
     }
+}
+
+fn model_json(m: &ModelRef) -> Value {
+    let mut model = json!({ "id": m.id, "providerID": m.provider_id });
+    if let Some(v) = &m.variant {
+        model["variant"] = json!(v);
+    }
+    model
 }
 
 /// The outcome of one turn, read from the messages after the user's prompt.

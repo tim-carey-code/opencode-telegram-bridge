@@ -157,7 +157,8 @@ impl Bridge {
         }
         info!(url = %self.cfg.opencode.url, dir = %self.cfg.opencode.project_dir.display(), "OpenCode connection OK");
 
-        self.ensure_session().await?;
+        let session = self.ensure_session().await?;
+        self.apply_model(&session).await?;
         Ok(())
     }
 
@@ -173,6 +174,37 @@ impl Bridge {
                 anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
             }
         })
+    }
+
+    /// Pin the configured model on the session (also on a session created before the model was configured),
+    /// or log which default model OpenCode will use.
+    async fn apply_model(&self, session: &str) -> Result<()> {
+        let Some(want) = &self.cfg.opencode.model else {
+            match self.oc.default_model().await {
+                Ok(Some(m)) => info!(model = %m.label(), "no model configured; OpenCode's default applies"),
+                Ok(None) => warn!("no model configured and OpenCode reports no default model"),
+                Err(e) => warn!("cannot read OpenCode's default model: {e}"),
+            }
+            return Ok(());
+        };
+        let models = self.oc.list_models().await.context("cannot list OpenCode models")?;
+        if !models.iter().any(|m| m.matches(want)) {
+            let mut names: Vec<_> = models.iter().map(|m| m.label()).collect();
+            names.sort();
+            names.dedup();
+            bail!(
+                "OpenCode has no model {}/{} available; available models: {}",
+                want.provider_id,
+                want.id,
+                names.join(", ")
+            );
+        }
+        self.oc
+            .set_model(session, want)
+            .await
+            .context("cannot set the session model")?;
+        info!(model = %format!("{}/{}", want.provider_id, want.id), "session model set");
+        Ok(())
     }
 
     async fn create_session(&self) -> Result<String> {

@@ -27,9 +27,13 @@ username = "opencode"
 project_dir = "/home/YOU/Projects/YOUR-PROJECT"
 # Agent for the bridge's session. "plan" is OpenCode's read-only agent.
 agent = "plan"
-# Optional model override:
+# Optional model for the session. Without it, OpenCode's default model applies
+# (logged at startup). When set, startup checks it is available and pins it on
+# the session, including a session created earlier. List models with
+# `opencode models`. A free model can hit "Free usage limit reached"; pick one
+# from a provider you have connected.
 # [opencode.model]
-# provider_id = "anthropic"
+# provider_id = "PROVIDER-ID"
 # id = "MODEL-ID"
 
 # Allow /btw while a turn is running. The installed OpenCode answers

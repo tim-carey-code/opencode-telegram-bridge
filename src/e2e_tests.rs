@@ -63,6 +63,10 @@ impl CredentialSource for NoEnv {
 }
 
 async fn setup(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    setup_with(db, "").await
+}
+
+async fn setup_with(db: &std::path::Path, extra: &str) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
     let tg = MockServer::start().await;
     let oc = MockServer::start().await;
     let fake = Arc::new(FakeOpenCode::default());
@@ -124,7 +128,7 @@ async fn setup(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Ar
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
         oc.uri(),
         db.display()
@@ -303,4 +307,48 @@ async fn restart_resumes_without_duplicate_submission() {
         "alpha was not posted again; only beta was"
     );
     worker.abort();
+}
+
+#[tokio::test]
+async fn configured_model_is_checked_and_pinned_on_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = json!({"data": [{"id": "big-pickle", "modelID": "big-pickle", "providerID": "opencode"},
+                                 {"id": "claude-x", "modelID": "claude-x", "providerID": "anthropic"}]});
+
+    let model = "[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude-x\"";
+    let (bridge, _tg, oc, _) = setup_with(&dir.path().join("a.sqlite3"), model).await;
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models.clone()))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/model"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    let set = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/session/ses_test/model")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&set.body).unwrap();
+    assert_eq!(body, json!({"model": {"id": "claude-x", "providerID": "anthropic"}}));
+
+    let missing = "[opencode.model]\nprovider_id = \"openai\"\nid = \"nope\"";
+    let (bridge, _tg, oc, _) = setup_with(&dir.path().join("b.sqlite3"), missing).await;
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    let err = bridge.startup_checks().await.unwrap_err().to_string();
+    assert!(
+        err.contains("anthropic/claude-x") && err.contains("opencode/big-pickle"),
+        "{err}"
+    );
 }
