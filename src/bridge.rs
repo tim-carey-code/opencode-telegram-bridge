@@ -28,6 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
     ("spawn", "Run a prompt in a new session, alongside the others"),
+    ("issue", "Start a session on a GitHub issue: /issue 12"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
     (
@@ -56,6 +57,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
+/issue <number> - start a new session on a GitHub issue of this project (owner only)\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
 /schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
@@ -71,6 +73,7 @@ mod media;
 mod dash;
 
 mod deliver;
+mod issue;
 mod mode;
 mod progress;
 mod schedule;
@@ -97,6 +100,7 @@ enum Command<'a> {
     Stop(&'a str),
     New,
     Spawn(&'a str),
+    Issue(&'a str),
     Queue,
     Cancel(&'a str),
     Retry,
@@ -132,6 +136,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "status" => Command::Status,
         "stop" => Command::Stop(args),
         "spawn" => Command::Spawn(args),
+        "issue" => Command::Issue(args),
         "new" => Command::New,
         "queue" => Command::Queue,
         "cancel" => Command::Cancel(args),
@@ -851,6 +856,7 @@ impl Bridge {
             && let Command::Project(_)
             | Command::New
             | Command::Spawn(_)
+            | Command::Issue(_)
             | Command::Schedule(_)
             | Command::Schedules
             | Command::Unschedule(_) = command
@@ -872,6 +878,12 @@ impl Bridge {
                     .enqueue(update_id, chat, msg.message_id, prompt, &session, who.id)?;
                 self.ack_queued(who, chat, mid, &q, &session, &current, "").await?;
                 self.wake.notify_one();
+            }
+            Command::Issue(arg) => {
+                let text = self.issue_cmd(who, update_id, chat, msg.message_id, arg).await?;
+                if let Some(text) = text {
+                    self.reply_only(chat, mid, &text).await;
+                }
             }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
             Command::Spawn(prompt) => {
