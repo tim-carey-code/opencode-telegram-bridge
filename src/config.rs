@@ -86,6 +86,9 @@ struct OpenCodeFile {
     model: Option<ModelFile>,
     #[serde(default = "default_btw")]
     btw_during_turn: bool,
+    /// How many sessions may run a turn at the same time (each session still runs one at a time).
+    #[serde(default = "default_max_parallel")]
+    max_parallel: usize,
     permissions: Option<Vec<PermissionRule>>,
     /// Extra projects for `/project`, by name.
     #[serde(default)]
@@ -122,6 +125,10 @@ fn default_username() -> String {
 fn default_agent() -> String {
     "plan".into()
 }
+fn default_max_parallel() -> usize {
+    3
+}
+
 fn default_btw() -> bool {
     true
 }
@@ -172,6 +179,8 @@ pub struct OpenCodeConfig {
     pub agent: String,
     pub model: Option<ModelRef>,
     pub btw_during_turn: bool,
+    /// How many sessions may run a turn at once, at least 1.
+    pub max_parallel: usize,
     pub permissions: Vec<PermissionRule>,
     /// Projects `/project` can switch between, `project_dir` first.
     pub projects: Vec<(String, PathBuf)>,
@@ -378,6 +387,7 @@ impl Config {
                     variant: m.variant,
                 }),
                 btw_during_turn: file.opencode.btw_during_turn,
+                max_parallel: file.opencode.max_parallel.max(1),
                 permissions: file.opencode.permissions.unwrap_or_else(default_permissions),
                 projects,
             },
@@ -420,6 +430,7 @@ mod tests {
         assert_eq!(cfg.opencode.agent, "plan");
         assert!(cfg.opencode.password.is_none());
         assert!(cfg.opencode.btw_during_turn);
+        assert_eq!(cfg.opencode.max_parallel, 3);
         assert_eq!(
             cfg.database,
             PathBuf::from("/home/u/.local/state/opencode-telegram/queue.sqlite3")

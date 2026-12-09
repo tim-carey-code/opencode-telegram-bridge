@@ -109,6 +109,7 @@ struct Cursor {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
+    pub title: Option<String>,
     pub model: Option<SessionModel>,
 }
 

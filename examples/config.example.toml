@@ -46,6 +46,10 @@ agent = "plan"
 # while a turn runs.
 btw_during_turn = true
 
+# How many sessions may run a turn at the same time. Each session still runs
+# its prompts one at a time, in order; /spawn starts another session.
+max_parallel = 3
+
 # Session permission rules, applied on top of the agent's own rules.
 # Nobody can answer an "ask" from Telegram, so restrictions are hard denies.
 # These are the defaults; uncomment to override (the whole list is replaced).

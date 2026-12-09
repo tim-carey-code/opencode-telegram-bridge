@@ -17,8 +17,16 @@ const USER: i64 = 4242;
 /// A tiny fake of the OpenCode session state: every prompt gets an assistant reply and an idle marker.
 #[derive(Default)]
 struct FakeOpenCode {
-    prompts: Mutex<Vec<(String, String)>>,
+    /// (session, message ID, text), in submission order.
+    prompts: Mutex<Vec<(String, String, String)>>,
     prompt_posts: Mutex<u32>,
+    /// Prompt texts whose turn doesn't end until they are removed from here.
+    held: Mutex<Vec<String>>,
+}
+
+/// The session ID in `/api/session/{id}/…`.
+fn session_of(req: &Request) -> String {
+    req.url.path().split('/').nth(3).unwrap_or_default().to_string()
 }
 
 struct PromptResponder(Arc<FakeOpenCode>);
@@ -29,21 +37,31 @@ impl Respond for PromptResponder {
         let id = body["id"].as_str().unwrap().to_string();
         let text = body["text"].as_str().unwrap().to_string();
         *self.0.prompt_posts.lock().unwrap() += 1;
+        let session = session_of(req);
         let mut prompts = self.0.prompts.lock().unwrap();
-        if !prompts.iter().any(|(i, _)| *i == id) {
-            prompts.push((id.clone(), text.clone()));
+        if !prompts.iter().any(|(_, i, _)| *i == id) {
+            prompts.push((session.clone(), id.clone(), text.clone()));
         }
-        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "sessionID": "ses_test", "type": "user", "time": {"created": 1}, "payload": {"text": text}}}))
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "sessionID": session, "type": "user", "time": {"created": 1}, "payload": {"text": text}}}))
     }
 }
 
 struct MessagesResponder(Arc<FakeOpenCode>);
 impl Respond for MessagesResponder {
-    fn respond(&self, _req: &Request) -> ResponseTemplate {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let session = session_of(req);
         let prompts = self.0.prompts.lock().unwrap();
+        let held = self.0.held.lock().unwrap();
         let mut data = Vec::new();
         // Newest first, as with order=desc.
-        for (i, (id, text)) in prompts.iter().enumerate().rev() {
+        for (i, (s, id, text)) in prompts.iter().enumerate().rev() {
+            if *s != session {
+                continue;
+            }
+            if held.contains(text) {
+                data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
+                continue;
+            }
             data.push(
                 json!({"id": format!("msg_idle{i}"), "type": "idle", "outcome": "succeeded", "time": {"created": 1}}),
             );
@@ -52,6 +70,16 @@ impl Respond for MessagesResponder {
             data.push(json!({"id": id, "type": "user", "text": text, "time": {"created": 1}}));
         }
         ResponseTemplate::new(200).set_body_json(json!({"data": data, "cursor": {"next": null, "previous": null}}))
+    }
+}
+
+/// sendMessage: each message gets the next ID, starting at 1000, in arrival order.
+#[derive(Default)]
+struct SendResponder(std::sync::atomic::AtomicI64);
+impl Respond for SendResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        let id = 1000 + self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"message_id": id}}))
     }
 }
 
@@ -89,7 +117,7 @@ async fn setup_full(
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/sendMessage"))
-        .respond_with(ok(json!({"message_id": 1})))
+        .respond_with(SendResponder::default())
         .mount(&tg)
         .await;
     Mock::given(path("/bot123:test-token/setMyCommands"))
@@ -121,12 +149,12 @@ async fn setup_full(
         .mount(&oc)
         .await;
     Mock::given(method("POST"))
-        .and(path("/api/session/ses_test/prompt"))
+        .and(path_regex(r"^/api/session/[^/]+/prompt$"))
         .respond_with(PromptResponder(fake.clone()))
         .mount(&oc)
         .await;
     Mock::given(method("GET"))
-        .and(path("/api/session/ses_test/message"))
+        .and(path_regex(r"^/api/session/[^/]+/message$"))
         .respond_with(MessagesResponder(fake.clone()))
         .mount(&oc)
         .await;
@@ -309,14 +337,14 @@ async fn restart_resumes_without_duplicate_submission() {
 
     // Simulate a previous run: prompt A was submitted and is mid-turn, B is waiting.
     let s = Store::open(&db).unwrap();
-    let a = s.enqueue(30, USER, 300, "alpha").unwrap().prompt;
-    s.enqueue(31, USER, 310, "beta").unwrap();
+    let a = s.enqueue(30, USER, 300, "alpha", "ses_test").unwrap().prompt;
+    s.enqueue(31, USER, 310, "beta", "ses_test").unwrap();
     s.mark_active(a.id, "ses_test").unwrap();
     s.mark_submitted(a.id).unwrap();
     fake.prompts
         .lock()
         .unwrap()
-        .push((a.oc_message_id.clone(), "alpha".into()));
+        .push(("ses_test".into(), a.oc_message_id.clone(), "alpha".into()));
     Mock::given(method("GET"))
         .and(path_regex(format!(
             "^/api/session/ses_test/message/{}$",
@@ -440,8 +468,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
         "1. first\n2. third\n\nDrop a waiting prompt with /cancel <n>."
     );
 
-    // /project refuses while busy; /retry with nothing finished.
-    assert!(send(115, "/project other").await.starts_with("Not switching"));
+    // /retry with nothing finished.
     assert_eq!(send(116, "/retry").await, "Nothing to retry yet.");
     let s = Store::open(&db).unwrap();
     for p in s.pending().unwrap() {
@@ -608,7 +635,7 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     assert_eq!(sends[3], (GROUP, "answer to what is this?".to_string()));
     assert_eq!(sends[4], (GROUP, "answer to and tests?".to_string()));
     assert_eq!(sends[5], (USER, "answer to from private".to_string()));
-    let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, t)| t.clone()).collect();
+    let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, _, t)| t.clone()).collect();
     assert_eq!(
         texts,
         ["what is this?", "and tests?", "from private"],
@@ -618,7 +645,7 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
 }
 
 #[tokio::test]
-async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
+async fn sessions_lists_bridge_sessions_and_switches() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("s.sqlite3");
     let (bridge, tg, oc, _fake) = setup(&db).await;
@@ -663,11 +690,121 @@ async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
     assert!(send(301, "/sessions 9").await.starts_with("There is no session"));
     assert_eq!(send(302, "/sessions 1").await, "Already on that session.");
     send(303, "queued prompt").await;
-    assert!(send(304, "/sessions 2").await.starts_with("Not switching"));
+    // Switching doesn't wait: the queued prompt stays in its own session.
+    assert_eq!(send(304, "/sessions 2").await, "Switched to session: Old work");
     let s = Store::open(&db).unwrap();
-    for p in s.pending().unwrap() {
-        s.finish(p.id, crate::store::State::Done, None).unwrap();
-    }
-    assert_eq!(send(305, "/sessions 2").await, "Switched to session: Old work");
     assert_eq!(s.get(store::KEY_SESSION).unwrap().as_deref(), Some("ses_old"));
+    assert_eq!(s.pending().unwrap()[0].session_id.as_deref(), Some("ses_test"));
+}
+
+#[tokio::test]
+async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("p.sqlite3");
+    let (bridge, tg, _oc, fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("slow".into());
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+
+    bridge
+        .handle_update(update(400, USER, USER, "private", "/spawn slow"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(401, USER, USER, "private", "quick"))
+        .await
+        .unwrap();
+    // "quick" is answered while "slow" is still running in its own session.
+    until(async || sent_texts(&tg).await.iter().any(|t| t.ends_with("answer to quick"))).await;
+    let texts = sent_texts(&tg).await;
+    assert!(!texts.iter().any(|t| t.ends_with("answer to slow")), "{texts:?}");
+    let quick = texts.iter().find(|t| t.ends_with("answer to quick")).unwrap();
+    assert!(quick.starts_with("🧵"), "named while another session is busy: {quick}");
+
+    bridge
+        .handle_update(update(399, USER, USER, "private", "/status"))
+        .await
+        .unwrap();
+    let status = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        status.starts_with("No turn is running.")
+            && status.contains("Other sessions (up to 3 run at once):\n• ses_telegram_spawn_400: running"),
+        "{status}"
+    );
+    let texts = sent_texts(&tg).await;
+
+    // Replying to the spawn's acknowledgement queues behind "slow", in the spawned session.
+    let ack_index = texts
+        .iter()
+        .position(|t| t.starts_with("Started a new session"))
+        .unwrap();
+    let follow: Update = serde_json::from_value(json!({
+        "update_id": 402,
+        "message": {"message_id": 4020, "from": {"id": USER, "is_bot": false}, "chat": {"id": USER, "type": "private"},
+                    "date": 0, "text": "follow up",
+                    "reply_to_message": {"message_id": 1000 + ack_index as i64, "from": {"id": 1, "is_bot": true}}}
+    }))
+    .unwrap();
+    bridge.handle_update(follow).await.unwrap();
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        ack.starts_with("Queued in ses_telegram_spawn_400. 1 prompt ahead of it."),
+        "{ack}"
+    );
+
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.ends_with("answer to follow up"))).await;
+    let texts = sent_texts(&tg).await;
+    let slow = texts
+        .iter()
+        .position(|t| t.ends_with("answer to slow"))
+        .unwrap_or_else(|| panic!("{texts:?}"));
+    let after = texts.iter().position(|t| t.ends_with("answer to follow up")).unwrap();
+    assert!(slow < after, "a session's prompts run in order");
+    let sessions: Vec<(String, String)> = fake
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _, t)| (t.clone(), s.clone()))
+        .collect();
+    assert!(
+        sessions.contains(&("follow up".into(), "ses_telegram_spawn_400".into())),
+        "{sessions:?}"
+    );
+    assert!(sessions.contains(&("quick".into(), "ses_test".into())));
+    worker.abort();
+}
+
+#[tokio::test]
+async fn at_most_max_parallel_sessions_run_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup_with(&dir.path().join("m.sqlite3"), "max_parallel = 1").await;
+    bridge.startup_checks().await.unwrap();
+    fake.held.lock().unwrap().push("first".into());
+    let worker = {
+        let b = bridge.clone();
+        tokio::spawn(async move { b.work().await })
+    };
+    bridge
+        .handle_update(update(500, USER, USER, "private", "/spawn first"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(501, USER, USER, "private", "second"))
+        .await
+        .unwrap();
+    until(async || fake.prompts.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fake.prompts.lock().unwrap().len(),
+        1,
+        "the second session waits for a free slot"
+    );
+    fake.held.lock().unwrap().clear();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
+    worker.abort();
 }

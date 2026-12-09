@@ -65,6 +65,7 @@ pub struct Message {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RepliedTo {
+    pub message_id: i64,
     pub from: Option<User>,
 }
 
@@ -189,18 +190,22 @@ impl Client {
 
     /// Send plain text (no parse mode), split into Telegram-sized messages.
     /// Retries on flood control.
-    pub async fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), Error> {
+    /// Returns the IDs of the messages sent.
+    pub async fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
+        let mut sent = Vec::new();
         for (i, chunk) in split_message(text, MAX_MESSAGE_LEN).iter().enumerate() {
             let body = self.message_body(chat_id, chunk, if i == 0 { reply_to } else { None });
-            self.send_with_retry(body).await?;
+            sent.push(self.send_with_retry(body).await?);
         }
-        Ok(())
+        Ok(sent)
     }
 
     /// Send Markdown (as a model writes it) rendered as Telegram HTML, split into
     /// Telegram-sized messages. A chunk Telegram refuses to parse, or that grows
     /// past the limit once rendered, is sent as plain text instead.
-    pub async fn send_markdown(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), Error> {
+    /// Returns the IDs of the messages sent.
+    pub async fn send_markdown(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
+        let mut sent = Vec::new();
         let chunks = markdown::balance_fences(split_message(text, MARKDOWN_CHUNK_LEN));
         for (i, chunk) in chunks.iter().enumerate() {
             let reply_to = if i == 0 { reply_to } else { None };
@@ -209,7 +214,10 @@ impl Client {
                 let mut body = self.message_body(chat_id, &html, reply_to);
                 body["parse_mode"] = json!("HTML");
                 match self.send_with_retry(body).await {
-                    Ok(()) => continue,
+                    Ok(id) => {
+                        sent.push(id);
+                        continue;
+                    }
                     Err(Error::Api {
                         code: 400, description, ..
                     }) => {
@@ -222,10 +230,10 @@ impl Client {
             }
             for (j, part) in split_message(chunk, MAX_MESSAGE_LEN).iter().enumerate() {
                 let body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
-                self.send_with_retry(body).await?;
+                sent.push(self.send_with_retry(body).await?);
             }
         }
-        Ok(())
+        Ok(sent)
     }
 
     fn message_body(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Value {
@@ -236,7 +244,8 @@ impl Client {
         body
     }
 
-    async fn send_with_retry(&self, body: Value) -> Result<(), Error> {
+    /// Send one message and return its ID.
+    async fn send_with_retry(&self, body: Value) -> Result<i64, Error> {
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -244,7 +253,7 @@ impl Client {
                 .call::<Value>("sendMessage", body.clone(), Duration::from_secs(30))
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(m) => return Ok(m.get("message_id").and_then(Value::as_i64).unwrap_or(0)),
                 Err(Error::Api {
                     retry_after: Some(s), ..
                 }) if attempts < 5 => {

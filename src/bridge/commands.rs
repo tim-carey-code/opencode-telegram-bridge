@@ -9,7 +9,7 @@ use crate::opencode::{ModelInfo, SessionSummary};
 use crate::store::{self, State};
 
 /// A one-line preview of a prompt.
-fn preview(text: &str) -> String {
+pub(super) fn preview(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut out: String = line.chars().take(60).collect();
     if line.chars().count() > 60 || text.lines().nth(1).is_some() {
@@ -183,19 +183,40 @@ pub(super) fn sessions_text(list: &[SessionSummary], current: &str, project: &st
 }
 
 impl Bridge {
-    pub(super) fn queue_text(&self) -> Result<String> {
+    pub(super) async fn queue_text(&self) -> Result<String> {
         let pending = self.store.pending()?;
         if pending.is_empty() {
             return Ok("Nothing is running or waiting.".into());
         }
+        // Name sessions only when more than one has work.
+        let mut labels: Vec<(Option<String>, String)> = Vec::new();
+        for p in &pending {
+            if !labels.iter().any(|(s, _)| *s == p.session_id) {
+                let label = match &p.session_id {
+                    Some(s) => self.session_label(s).await,
+                    None => String::new(),
+                };
+                labels.push((p.session_id.clone(), label));
+            }
+        }
+        let tag = |p: &crate::store::Prompt| -> String {
+            if labels.len() < 2 {
+                return String::new();
+            }
+            labels
+                .iter()
+                .find(|(s, _)| *s == p.session_id)
+                .map(|(_, l)| format!(" · {l}"))
+                .unwrap_or_default()
+        };
         let mut lines = Vec::new();
         let mut n = 0;
         for p in &pending {
             match p.state {
-                State::Active => lines.push(format!("▶ running: {}", preview(&p.text))),
+                State::Active => lines.push(format!("▶ running: {}{}", preview(&p.text), tag(p))),
                 _ => {
                     n += 1;
-                    lines.push(format!("{n}. {}", preview(&p.text)));
+                    lines.push(format!("{n}. {}{}", preview(&p.text), tag(p)));
                 }
             }
         }
@@ -233,7 +254,13 @@ impl Bridge {
         let Some(last) = self.store.last_finished()? else {
             return Ok("Nothing to retry yet.".into());
         };
-        let q = self.store.enqueue(update_id, chat, tg_message_id, &last.text)?;
+        let session = match last.session_id.clone() {
+            Some(s) => s,
+            None => self.current_session()?,
+        };
+        let q = self
+            .store
+            .enqueue(update_id, chat, tg_message_id, &last.text, &session)?;
         self.wake.notify_one();
         let place = match q.ahead {
             0 => "Nothing ahead of it.".to_string(),
@@ -276,19 +303,9 @@ impl Bridge {
         if target.id == current {
             return Ok("Already on that session.".into());
         }
-        let counts = self.store.counts()?;
-        if counts.active || counts.waiting > 0 {
-            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
-        }
-        if self.oc.is_running(&current).await.unwrap_or(false) {
-            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
-        }
-        if !self.store.set_if_idle(&[
-            (store::KEY_SESSION, &target.id),
-            (&store::session_key(&dir), &target.id),
-        ])? {
-            return Ok("A prompt arrived meanwhile, so the session was not switched.".into());
-        }
+        // Queued prompts keep their own sessions, so switching never has to wait.
+        self.store.set(store::KEY_SESSION, &target.id)?;
+        self.store.set(&store::session_key(&dir), &target.id)?;
         if let Err(e) = self.apply_model(&target.id, &dir).await {
             warn!("cannot apply the model to {}: {e:#}", target.id);
         }
@@ -496,13 +513,6 @@ impl Bridge {
         if dir == current {
             return Ok(format!("Already on {name}."));
         }
-        let counts = self.store.counts()?;
-        if counts.active || counts.waiting > 0 {
-            return Ok("Not switching while prompts are running or waiting. Try again once /queue is empty.".into());
-        }
-        if self.oc.is_running(&self.current_session()?).await.unwrap_or(false) {
-            return Ok("OpenCode is still running a turn. Try again once it ends.".into());
-        }
         // Each project keeps its own session; reuse it when it still exists.
         let mut resumed = false;
         let session = match self.store.get(&store::session_key(&dir))? {
@@ -516,13 +526,9 @@ impl Bridge {
             },
             None => self.create_session(&dir).await?,
         };
-        if !self.store.set_if_idle(&[
-            (store::KEY_SESSION, &session),
-            (store::KEY_PROJECT, &dir),
-            (&store::session_key(&dir), &session),
-        ])? {
-            return Ok("A prompt arrived meanwhile, so the project was not switched.".into());
-        }
+        self.store.set(store::KEY_SESSION, &session)?;
+        self.store.set(store::KEY_PROJECT, &dir)?;
+        self.store.set(&store::session_key(&dir), &session)?;
         if let Err(e) = self.apply_model(&session, &dir).await {
             warn!("cannot apply the model in {dir}: {e:#}");
         }

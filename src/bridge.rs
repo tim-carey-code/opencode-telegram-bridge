@@ -19,14 +19,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("status", "Is a turn running, and how many prompts are waiting"),
     ("queue", "List the running and waiting prompts"),
     ("cancel", "Drop a waiting prompt: /cancel <n>"),
-    ("stop", "Interrupt the current turn"),
+    ("stop", "Interrupt the current turn: /stop all for every session"),
     ("retry", "Run the last finished prompt again"),
     ("models", "List the available models: /models [filter]"),
     ("model", "Show or switch the model: /model <name>"),
     ("effort", "Show or set reasoning effort: /effort <level>"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
-    ("new", "Start a fresh session (only when idle)"),
+    ("spawn", "Run a prompt in a new session, alongside the others"),
+    ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
     ("help", "What this bot can do"),
 ];
@@ -38,15 +39,17 @@ mention the bot, or reply to one of its messages.\n\n\
 /status - whether a turn is running and how many prompts are waiting\n\
 /queue - list the running and waiting prompts\n\
 /cancel <n> - drop waiting prompt n from /queue\n\
-/stop - interrupt the current turn\n\
+/stop [all] - interrupt the current session's turn, or every running turn\n\
 /retry - run the last finished prompt again\n\
 /models [filter] - list the available models, by provider\n\
 /model [name|default] - show or switch the model\n\
 /effort [level|default] - show or set reasoning effort\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
-/new - start a fresh session (only when idle and the queue is empty)\n\
-/sessions [n] - list this project's sessions, or switch to session n (only when idle)";
+/spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
+/new - start a fresh session for your next prompts\n\
+/sessions [n] - list this project's sessions, or switch to session n\n\n\
+Reply to one of the bot's answers to continue that answer's session.";
 
 mod commands;
 
@@ -65,8 +68,9 @@ enum Command<'a> {
     Ask(&'a str),
     Btw(&'a str),
     Status,
-    Stop,
+    Stop(&'a str),
     New,
+    Spawn(&'a str),
     Queue,
     Cancel(&'a str),
     Retry,
@@ -95,7 +99,8 @@ fn parse_command(text: &str) -> Command<'_> {
         "ask" => Command::Ask(args),
         "btw" => Command::Btw(args),
         "status" => Command::Status,
-        "stop" => Command::Stop,
+        "stop" => Command::Stop(args),
+        "spawn" => Command::Spawn(args),
         "new" => Command::New,
         "queue" => Command::Queue,
         "cancel" => Command::Cancel(args),
@@ -300,6 +305,8 @@ impl Bridge {
         info!(url = %self.cfg.opencode.url, dir = %dir, "OpenCode connection OK");
 
         let session = self.ensure_session().await?;
+        // Prompts queued by a version without parallel sessions belong to the current session.
+        self.store.bind_unbound(&session)?;
         self.apply_model(&session, &dir).await?;
         Ok(())
     }
@@ -531,17 +538,59 @@ impl Bridge {
         let mid = Some(msg.message_id);
         match parse_command(text) {
             Command::Prompt("") => {}
-            Command::Ask("") => self.reply(chat, mid, "Usage: /ask <prompt>").await,
+            Command::Ask("") => self.reply_only(chat, mid, "Usage: /ask <prompt>").await,
             Command::Prompt(prompt) | Command::Ask(prompt) => {
+                // A reply to one of the bot's answers continues that answer's session.
+                let routed = match &msg.reply_to_message {
+                    Some(r) => self.store.reply_session(chat, r.message_id)?,
+                    None => None,
+                };
+                let current = self.current_session()?;
+                let session = routed.unwrap_or(current.clone());
                 // Persist first, then acknowledge.
-                let q = self.store.enqueue(update.update_id, chat, msg.message_id, prompt)?;
+                let q = self
+                    .store
+                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session)?;
                 if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
-                    let ack = match q.ahead {
-                        0 => "Queued. Nothing ahead of it.".to_string(),
-                        1 => "Queued. 1 prompt ahead of it.".to_string(),
-                        n => format!("Queued. {n} prompts ahead of it."),
+                    let place = match q.ahead {
+                        0 => "Nothing ahead of it.".to_string(),
+                        1 => "1 prompt ahead of it.".to_string(),
+                        n => format!("{n} prompts ahead of it."),
                     };
-                    self.reply(chat, mid, &ack).await;
+                    let ack = if session == current {
+                        format!("Queued. {place}")
+                    } else {
+                        format!("Queued in {}. {place}", self.session_label(&session).await)
+                    };
+                    let sent = self.reply(chat, mid, &ack).await;
+                    self.store.record_replies(chat, &sent, &session)?;
+                }
+                self.wake.notify_one();
+            }
+            Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
+            Command::Spawn(prompt) => {
+                let dir = self.current_dir()?;
+                // The session ID is derived from the update, so a redelivered update reuses it.
+                let session = format!("ses_telegram_spawn_{}", update.update_id);
+                let o = &self.cfg.opencode;
+                let model = self.wanted_model()?;
+                self.oc
+                    .create_session(&dir, &session, &o.agent, model.as_ref(), &o.permissions)
+                    .await
+                    .context("cannot create OpenCode session")?;
+                let q = self
+                    .store
+                    .enqueue(update.update_id, chat, msg.message_id, prompt, &session)?;
+                if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
+                    let sent = self
+                        .reply(
+                            chat,
+                            mid,
+                            "Started a new session for this; it runs alongside the others. \
+                             Reply to its answer to follow up there.",
+                        )
+                        .await;
+                    self.store.record_replies(chat, &sent, &session)?;
                 }
                 self.wake.notify_one();
             }
@@ -549,15 +598,15 @@ impl Bridge {
                 let text = self.status_text().await?;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Stop => {
-                let text = self.stop().await?;
+            Command::Stop(arg) => {
+                let text = self.stop(arg).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::New => {
                 let text = self.new_session().await?;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Btw("") => self.reply(chat, mid, "Usage: /btw <question>").await,
+            Command::Btw("") => self.reply_only(chat, mid, "Usage: /btw <question>").await,
             Command::Btw(question) => {
                 // Off the main queue and off the update loop.
                 let this = Arc::clone(self);
@@ -568,7 +617,7 @@ impl Bridge {
                 });
             }
             Command::Queue => {
-                let text = self.queue_text()?;
+                let text = self.queue_text().await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Cancel(arg) => {
@@ -603,30 +652,49 @@ impl Bridge {
                 let text = self.project_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Help => self.reply(chat, mid, HELP).await,
+            Command::Help => self.reply_only(chat, mid, HELP).await,
             Command::Unknown(name) => {
                 self.reply(chat, mid, &format!("Unknown command /{name}.\n\n{HELP}"))
-                    .await
+                    .await;
             }
         }
         Ok(())
     }
 
     /// Send model output, rendering its Markdown.
-    async fn reply_markdown(&self, chat: i64, reply_to: Option<i64>, text: &str) {
-        if let Err(e) = self.tg.send_markdown(chat, text, reply_to).await {
+    /// Send Markdown; returns the IDs of the messages sent (none on failure, which is logged).
+    async fn reply_markdown(&self, chat: i64, reply_to: Option<i64>, text: &str) -> Vec<i64> {
+        self.tg.send_markdown(chat, text, reply_to).await.unwrap_or_else(|e| {
             error!("sending a Telegram message failed: {e}");
-        }
+            Vec::new()
+        })
     }
 
-    async fn reply(&self, chat: i64, reply_to: Option<i64>, text: &str) {
-        if let Err(e) = self.tg.send_text(chat, text, reply_to).await {
+    /// Send plain text; returns the IDs of the messages sent (none on failure, which is logged).
+    async fn reply(&self, chat: i64, reply_to: Option<i64>, text: &str) -> Vec<i64> {
+        self.tg.send_text(chat, text, reply_to).await.unwrap_or_else(|e| {
             error!("sending a Telegram message failed: {e}");
+            Vec::new()
+        })
+    }
+
+    async fn reply_only(&self, chat: i64, reply_to: Option<i64>, text: &str) {
+        self.reply(chat, reply_to, text).await;
+    }
+
+    /// A short name for a session: its title (OpenCode names it after the first prompt), else its ID.
+    async fn session_label(&self, session: &str) -> String {
+        match self.oc.get_session(session).await {
+            Ok(info) => match info.title.as_deref().map(str::trim) {
+                Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", commands::preview(t)),
+                _ => "a new session".into(),
+            },
+            Err(_) => session.to_string(),
         }
     }
 
     async fn status_text(&self) -> Result<String> {
-        let counts = self.store.counts()?;
+        let pending = self.store.pending()?;
         let session = self.current_session()?;
         let running = match self.oc.is_running(&session).await {
             Ok(r) => Some(r),
@@ -635,57 +703,104 @@ impl Bridge {
                 None
             }
         };
-        let turn = match (counts.active, running) {
+        let mine = |p: &&Prompt| p.session_id.as_deref() == Some(session.as_str());
+        let active = pending.iter().filter(mine).any(|p| p.state == State::Active);
+        let waiting = pending.iter().filter(mine).filter(|p| p.state == State::Queued).count();
+        let turn = match (active, running) {
             (_, Some(true)) => "A turn is running.",
             (true, Some(false)) => "A prompt is being handed to OpenCode.",
             (true, None) => "A prompt is active (OpenCode is unreachable right now).",
             (false, _) => "No turn is running.",
         };
-        let waiting = match counts.waiting {
+        let waiting = match waiting {
             0 => "No prompts waiting.".to_string(),
             1 => "1 prompt waiting.".to_string(),
             n => format!("{n} prompts waiting."),
         };
-        Ok(format!("{turn} {waiting}"))
+        let mut text = format!("{turn} {waiting}");
+        // Other sessions with work, in the order they started.
+        let mut others: Vec<(String, bool, usize)> = Vec::new();
+        for p in pending.iter().filter(|p| !mine(p)) {
+            let id = p.session_id.clone().unwrap_or_default();
+            let i = match others.iter().position(|(s, _, _)| *s == id) {
+                Some(i) => i,
+                None => {
+                    others.push((id, false, 0));
+                    others.len() - 1
+                }
+            };
+            match p.state {
+                State::Active => others[i].1 = true,
+                _ => others[i].2 += 1,
+            }
+        }
+        if !others.is_empty() {
+            text.push_str(&format!(
+                "\n\nOther sessions (up to {} run at once):",
+                self.cfg.opencode.max_parallel
+            ));
+            for (id, active, waiting) in &others {
+                let state = if *active { "running" } else { "waiting for a slot" };
+                let more = if *waiting > 0 && *active {
+                    format!(", {waiting} waiting")
+                } else {
+                    String::new()
+                };
+                text.push_str(&format!("\n• {}: {state}{more}", self.session_label(id).await));
+            }
+        }
+        Ok(text)
     }
 
-    async fn stop(&self) -> Result<String> {
-        let Some(active) = self.store.active()? else {
+    async fn stop(&self, arg: &str) -> Result<String> {
+        let active: Vec<Prompt> = self
+            .store
+            .pending()?
+            .into_iter()
+            .filter(|p| p.state == State::Active)
+            .collect();
+        if active.is_empty() {
             return Ok("Nothing is running.".into());
-        };
-        let session = active.session_id.clone().unwrap_or(self.current_session()?);
-        match self.oc.interrupt(&session).await {
-            Ok(true) => {
-                Ok("Stopping the current turn. The next prompt starts once OpenCode confirms it has ended.".into())
-            }
-            Ok(false) => Ok("OpenCode had no running turn to stop.".into()),
-            Err(e) => Ok(format!("Could not stop the turn: {e}")),
         }
+        let current = self.current_session()?;
+        let targets: Vec<String> = if arg.trim().eq_ignore_ascii_case("all") {
+            active.iter().filter_map(|p| p.session_id.clone()).collect()
+        } else if active.iter().any(|p| p.session_id.as_deref() == Some(current.as_str())) {
+            vec![current]
+        } else if let [only] = active.as_slice() {
+            only.session_id.clone().into_iter().collect()
+        } else {
+            return Ok(format!(
+                "{} sessions are running, none of them the current one. Use /stop all, or reply /stop to one of a session's messages.",
+                active.len()
+            ));
+        };
+        let mut stopped = 0;
+        for session in &targets {
+            match self.oc.interrupt(session).await {
+                Ok(true) => stopped += 1,
+                Ok(false) => {}
+                Err(e) => return Ok(format!("Could not stop the turn: {e}")),
+            }
+        }
+        Ok(match stopped {
+            0 => "OpenCode had no running turn to stop.".into(),
+            1 => "Stopping the turn. That session's next prompt starts once OpenCode confirms it has ended.".into(),
+            n => format!("Stopping {n} turns."),
+        })
     }
 
     async fn new_session(&self) -> Result<String> {
-        let counts = self.store.counts()?;
-        if counts.active || counts.waiting > 0 {
-            return Ok(format!(
-                "Not starting a new session while busy ({}{} waiting). Use /stop and wait for the queue to drain.",
-                if counts.active { "a turn is running, " } else { "" },
-                counts.waiting
-            ));
-        }
-        let session = self.current_session()?;
-        if self.oc.is_running(&session).await.unwrap_or(false) {
-            return Ok("OpenCode is still running a turn in this session. Try again once it ends.".into());
-        }
         let dir = self.current_dir()?;
         let id = self.create_session(&dir).await?;
-        if self
-            .store
-            .set_if_idle(&[(store::KEY_SESSION, &id), (&store::session_key(&dir), &id)])?
-        {
-            Ok("Started a fresh session.".into())
+        self.store.set(store::KEY_SESSION, &id)?;
+        self.store.set(&store::session_key(&dir), &id)?;
+        let busy = self.store.counts()?;
+        Ok(if busy.active || busy.waiting > 0 {
+            "Started a fresh session for your next prompts. Prompts already queued stay in their sessions.".into()
         } else {
-            Ok("A prompt arrived meanwhile, so the current session was kept.".into())
-        }
+            "Started a fresh session.".into()
+        })
     }
 
     async fn btw(&self, question: &str, chat: i64) -> String {
@@ -712,23 +827,53 @@ impl Bridge {
         }
     }
 
-    /// Process the queue forever, one prompt at a time, in arrival order.
+    /// Process the queue forever. Each session runs its prompts one at a time, in arrival order;
+    /// up to `opencode.max_parallel` sessions run at once.
     pub async fn work(self: &Arc<Self>) -> Result<()> {
+        let mut running: std::collections::HashMap<String, tokio::task::JoinHandle<Result<()>>> =
+            std::collections::HashMap::new();
         loop {
-            match self.store.next()? {
-                Some(p) => self.process(p).await?,
-                None => {
-                    let _ = tokio::time::timeout(Duration::from_secs(30), self.wake.notified()).await;
+            let finished: Vec<String> = running
+                .iter()
+                .filter(|(_, h)| h.is_finished())
+                .map(|(s, _)| s.clone())
+                .collect();
+            for session in finished {
+                if let Some(handle) = running.remove(&session) {
+                    match handle.await {
+                        Ok(r) => r?,
+                        Err(e) => bail!("a session worker panicked: {e}"),
+                    }
                 }
             }
+            for p in self.store.runnable()? {
+                if running.len() >= self.cfg.opencode.max_parallel {
+                    break;
+                }
+                let session = match &p.session_id {
+                    Some(s) => s.clone(),
+                    None => self.current_session()?,
+                };
+                if running.contains_key(&session) {
+                    continue;
+                }
+                let this = Arc::clone(self);
+                let lane = session.clone();
+                running.insert(
+                    session,
+                    tokio::spawn(async move {
+                        let r = this.process(p, &lane).await;
+                        this.wake.notify_one();
+                        r
+                    }),
+                );
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(30), self.wake.notified()).await;
         }
     }
 
-    async fn process(&self, mut p: Prompt) -> Result<()> {
-        let session = match &p.session_id {
-            Some(s) => s.clone(),
-            None => self.current_session()?,
-        };
+    async fn process(&self, mut p: Prompt, session: &str) -> Result<()> {
+        let session = session.to_string();
         if p.state == State::Queued {
             self.store.mark_active(p.id, &session)?;
             p.state = State::Active;
@@ -744,8 +889,18 @@ impl Bridge {
 
         self.tg.send_typing(p.chat_id).await;
         let result = self.wait_for_turn(&p, &session).await;
-        let text = format_reply(&result);
-        self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
+        let mut text = format_reply(&result);
+        // Name the session when its answer could be mistaken for another session's.
+        let others_busy = self
+            .store
+            .pending()?
+            .iter()
+            .any(|o| o.session_id.as_deref() != Some(session.as_str()));
+        if others_busy || self.current_session()? != session {
+            text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
+        }
+        let sent = self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
+        self.store.record_replies(p.chat_id, &sent, &session)?;
         let state = if result.outcome == "failed" {
             State::Failed
         } else {
@@ -844,7 +999,9 @@ mod tests {
         assert_eq!(parse_command("  /btw what is x?  "), Command::Btw("what is x?"));
         assert_eq!(parse_command("/btw"), Command::Btw(""));
         assert_eq!(parse_command("/status@my_bot"), Command::Status);
-        assert_eq!(parse_command("/STOP"), Command::Stop);
+        assert_eq!(parse_command("/STOP"), Command::Stop(""));
+        assert_eq!(parse_command("/stop all"), Command::Stop("all"));
+        assert_eq!(parse_command("/spawn fix it"), Command::Spawn("fix it"));
         assert_eq!(parse_command("/new"), Command::New);
         assert_eq!(parse_command("/start"), Command::Help);
         assert_eq!(parse_command("/ask what is x"), Command::Ask("what is x"));

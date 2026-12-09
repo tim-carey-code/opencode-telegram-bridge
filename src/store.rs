@@ -50,7 +50,7 @@ pub struct Prompt {
     pub text: String,
     /// The OpenCode message ID used for submission (`msg_...`).
     pub oc_message_id: String,
-    /// The session the prompt was submitted to, once it became active.
+    /// The session the prompt belongs to. Set when it is queued; only rows from older versions lack it.
     pub session_id: Option<String>,
     pub state: State,
     /// True once OpenCode accepted the prompt.
@@ -60,7 +60,7 @@ pub struct Prompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enqueued {
     pub prompt: Prompt,
-    /// Prompts (active or queued) ahead of this one.
+    /// Prompts (active or queued) ahead of this one in the same session.
     pub ahead: u64,
     /// True when this Telegram update was already stored earlier.
     pub duplicate: bool,
@@ -93,6 +93,13 @@ CREATE TABLE IF NOT EXISTS prompts (
     updated_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS prompts_state ON prompts(state, id);
+CREATE TABLE IF NOT EXISTS replies (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    session_id TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -154,17 +161,24 @@ impl Store {
         Ok(f(&mut conn)?)
     }
 
-    /// Store a prompt (once per Telegram update) and report its place in the queue.
-    pub fn enqueue(&self, update_id: i64, chat_id: i64, tg_message_id: i64, text: &str) -> Result<Enqueued> {
+    /// Store a prompt for `session` (once per Telegram update) and report its place in that session's queue.
+    pub fn enqueue(
+        &self,
+        update_id: i64,
+        chat_id: i64,
+        tg_message_id: i64,
+        text: &str,
+        session_id: &str,
+    ) -> Result<Enqueued> {
         self.with(|conn| {
             let tx = conn.transaction()?;
             let now = now_ms();
             let oc_message_id = format!("msg_telegram_{now}_{update_id}");
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO prompts
-                   (update_id, chat_id, tg_message_id, text, oc_message_id, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
-                params![update_id, chat_id, tg_message_id, text, oc_message_id, now],
+                   (update_id, chat_id, tg_message_id, text, oc_message_id, session_id, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?7, 'queued', ?6, ?6)",
+                params![update_id, chat_id, tg_message_id, text, oc_message_id, now, session_id],
             )?;
             let prompt = tx.query_row(
                 &format!("SELECT {COLUMNS} FROM prompts WHERE update_id = ?1"),
@@ -172,8 +186,8 @@ impl Store {
                 row_to_prompt,
             )?;
             let ahead: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM prompts WHERE state IN ('queued','active') AND id < ?1",
-                [prompt.id],
+                "SELECT COUNT(*) FROM prompts WHERE state IN ('queued','active') AND id < ?1 AND session_id IS ?2",
+                params![prompt.id, prompt.session_id],
                 |r| r.get(0),
             )?;
             tx.commit()?;
@@ -185,7 +199,55 @@ impl Store {
         })
     }
 
-    /// The prompt to work on next: an active one left from before a restart, else the oldest queued.
+    /// The next prompt of each session with work: its active one (left from before a restart), else its
+    /// oldest queued one. Active ones come first, then by age.
+    pub fn runnable(&self) -> Result<Vec<Prompt>> {
+        let mut seen = std::collections::HashSet::new();
+        Ok(self
+            .pending()?
+            .into_iter()
+            .filter(|p| seen.insert(p.session_id.clone()))
+            .collect())
+    }
+
+    /// Give prompts queued by an older version (no session) to `session`.
+    pub fn bind_unbound(&self, session_id: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE prompts SET session_id = ?1 WHERE session_id IS NULL AND state IN ('queued','active')",
+                [session_id],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Remember that a bot message in `chat` belongs to `session`, so a reply to it continues that session.
+    pub fn record_replies(&self, chat_id: i64, message_ids: &[i64], session_id: &str) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            for id in message_ids {
+                tx.execute(
+                    "INSERT OR REPLACE INTO replies (chat_id, message_id, session_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![chat_id, id, session_id, now_ms()],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// The session a bot message belongs to, if it was recorded.
+    pub fn reply_session(&self, chat_id: i64, message_id: i64) -> Result<Option<String>> {
+        self.with(|conn| {
+            conn.query_row(
+                "SELECT session_id FROM replies WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    #[cfg(test)]
     pub fn next(&self) -> Result<Option<Prompt>> {
         self.with(|conn| {
             conn.query_row(
@@ -200,6 +262,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> Result<Option<Prompt>> {
         self.with(|conn| {
             conn.query_row(
@@ -305,29 +368,6 @@ impl Store {
         })
     }
 
-    /// Set several keys only if nothing is active or queued, atomically with that check.
-    pub fn set_if_idle(&self, pairs: &[(&str, &str)]) -> Result<bool> {
-        self.with(|conn| {
-            let tx = conn.transaction()?;
-            let busy: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM prompts WHERE state IN ('queued','active')",
-                [],
-                |r| r.get(0),
-            )?;
-            if busy > 0 {
-                return Ok(false);
-            }
-            for (k, v) in pairs {
-                tx.execute(
-                    "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![k, v],
-                )?;
-            }
-            tx.commit()?;
-            Ok(true)
-        })
-    }
-
     pub fn delete(&self, key: &str) -> Result<()> {
         self.with(|conn| conn.execute("DELETE FROM kv WHERE key = ?1", [key]).map(|_| ()))
     }
@@ -356,15 +396,15 @@ mod tests {
     #[test]
     fn enqueue_reports_position_and_dedups_updates() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(10, 1, 100, "first").unwrap();
-        let b = s.enqueue(11, 1, 101, "second").unwrap();
-        let c = s.enqueue(12, 1, 102, "third").unwrap();
+        let a = s.enqueue(10, 1, 100, "first", "ses_x").unwrap();
+        let b = s.enqueue(11, 1, 101, "second", "ses_x").unwrap();
+        let c = s.enqueue(12, 1, 102, "third", "ses_x").unwrap();
         assert_eq!((a.ahead, b.ahead, c.ahead), (0, 1, 2));
         assert!(!a.duplicate);
         assert!(a.prompt.oc_message_id.starts_with("msg_"));
         assert_ne!(a.prompt.oc_message_id, b.prompt.oc_message_id);
 
-        let again = s.enqueue(11, 1, 101, "second").unwrap();
+        let again = s.enqueue(11, 1, 101, "second", "ses_x").unwrap();
         assert!(again.duplicate);
         assert_eq!(again.prompt.id, b.prompt.id);
         assert_eq!(
@@ -383,8 +423,8 @@ mod tests {
     #[test]
     fn next_prefers_active_then_arrival_order() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(1, 1, 1, "a").unwrap().prompt;
-        let b = s.enqueue(2, 1, 2, "b").unwrap().prompt;
+        let a = s.enqueue(1, 1, 1, "a", "ses_x").unwrap().prompt;
+        let b = s.enqueue(2, 1, 2, "b", "ses_x").unwrap().prompt;
         assert_eq!(s.next().unwrap().unwrap().id, a.id);
         s.mark_active(b.id, "ses_x").unwrap();
         assert_eq!(s.next().unwrap().unwrap().id, b.id, "an active prompt is resumed first");
@@ -412,10 +452,10 @@ mod tests {
         let path = dir.path().join("nested/queue.sqlite3");
         {
             let s = Store::open(&path).unwrap();
-            let p = s.enqueue(5, 1, 1, "persist me").unwrap().prompt;
+            let p = s.enqueue(5, 1, 1, "persist me", "ses_x").unwrap().prompt;
             s.mark_active(p.id, "ses_1").unwrap();
             s.mark_submitted(p.id).unwrap();
-            s.enqueue(6, 1, 2, "later").unwrap();
+            s.enqueue(6, 1, 2, "later", "ses_x").unwrap();
             s.set(KEY_SESSION, "ses_1").unwrap();
             s.set(KEY_OFFSET, "7").unwrap();
         }
@@ -437,9 +477,9 @@ mod tests {
     #[test]
     fn pending_cancel_and_last_finished() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.enqueue(1, 1, 1, "a").unwrap().prompt;
-        let b = s.enqueue(2, 1, 2, "b").unwrap().prompt;
-        let c = s.enqueue(3, 1, 3, "c").unwrap().prompt;
+        let a = s.enqueue(1, 1, 1, "a", "ses_x").unwrap().prompt;
+        let b = s.enqueue(2, 1, 2, "b", "ses_x").unwrap().prompt;
+        let c = s.enqueue(3, 1, 3, "c", "ses_x").unwrap().prompt;
         s.mark_active(a.id, "ses").unwrap();
         let ids: Vec<_> = s.pending().unwrap().iter().map(|p| p.id).collect();
         assert_eq!(ids, [a.id, b.id, c.id]);
@@ -457,11 +497,35 @@ mod tests {
         assert_eq!(s.last_finished().unwrap(), None, "cancelled prompts don't count");
         s.finish(a.id, State::Failed, Some("x")).unwrap();
         assert_eq!(s.last_finished().unwrap().unwrap().text, "a");
-        assert!(!s.set_if_idle(&[("k", "v")]).unwrap(), "c is still queued");
         s.finish(c.id, State::Done, None).unwrap();
-        assert!(s.set_if_idle(&[("k", "v"), ("k2", "v2")]).unwrap());
-        assert_eq!(s.get("k2").unwrap().as_deref(), Some("v2"));
+        s.set("k", "v").unwrap();
+        assert_eq!(s.get("k").unwrap().as_deref(), Some("v"));
         s.delete("k").unwrap();
         assert_eq!(s.get("k").unwrap(), None);
+    }
+
+    #[test]
+    fn each_session_runs_in_order_and_replies_route_back() {
+        let s = Store::open_in_memory().unwrap();
+        let a1 = s.enqueue(1, 1, 1, "a1", "ses_a").unwrap();
+        let b1 = s.enqueue(2, 1, 2, "b1", "ses_b").unwrap();
+        let a2 = s.enqueue(3, 1, 3, "a2", "ses_a").unwrap();
+        assert_eq!(
+            (a1.ahead, b1.ahead, a2.ahead),
+            (0, 0, 1),
+            "places count within a session"
+        );
+        let next: Vec<_> = s.runnable().unwrap().iter().map(|p| p.text.clone()).collect();
+        assert_eq!(next, ["a1", "b1"], "one prompt per session, oldest first");
+        s.mark_active(b1.prompt.id, "ses_b").unwrap();
+        let next: Vec<_> = s.runnable().unwrap().iter().map(|p| p.text.clone()).collect();
+        assert_eq!(next, ["b1", "a1"], "an active prompt is resumed first");
+        s.finish(a1.prompt.id, State::Done, None).unwrap();
+        assert_eq!(s.runnable().unwrap()[1].text, "a2");
+
+        s.record_replies(-5, &[10, 11], "ses_b").unwrap();
+        assert_eq!(s.reply_session(-5, 11).unwrap().as_deref(), Some("ses_b"));
+        assert_eq!(s.reply_session(-5, 12).unwrap(), None);
+        assert_eq!(s.reply_session(7, 10).unwrap(), None, "message IDs are per chat");
     }
 }
