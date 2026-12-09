@@ -80,28 +80,10 @@ silence_alert_secs = 300
 # deleted when the answer arrives). 0 turns it off. Typing is shown the whole time either way.
 progress_after_secs = 10
 
-# Session permission rules, applied on top of the agent's own rules.
-# Nobody can answer an "ask" from Telegram, so restrictions are hard denies.
-# These are the defaults; uncomment to override (the whole list is replaced).
-# [[opencode.permissions]]
-# action = "edit"
-# resource = "*"
-# effect = "deny"
-#
-# [[opencode.permissions]]
-# action = "shell"
-# resource = "*"
-# effect = "deny"
-#
-# [[opencode.permissions]]
-# action = "external_directory"
-# resource = "*"
-# effect = "deny"
-#
-# [[opencode.permissions]]
-# action = "question"
-# resource = "*"
-# effect = "deny"
+# Session permission rules: leave unset. The built-in list denies everything, then allows back only reading
+# (not .env files), grep, glob and todowrite. A custom `[[opencode.permissions]]` list replaces it entirely and
+# must start with a rule that denies everything (action "*", resource "*", effect "deny"), or the bot refuses to
+# start: OpenCode agents otherwise allow everything not listed (web tools, session search, subagents).
 
 # Other projects /project can switch between, by name. project_dir above is
 # always the first. Each project keeps its own session.
