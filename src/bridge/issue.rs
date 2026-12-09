@@ -8,6 +8,11 @@ use crate::bridge::Who;
 use crate::github;
 use crate::store::State;
 
+/// Marks a session whose first prompt carries a GitHub issue's text.
+pub(super) fn issue_key(session: &str) -> String {
+    format!("issue_session:{session}")
+}
+
 impl Bridge {
     /// Returns a message to send, or `None` when the session was started and acknowledged.
     pub(super) async fn issue_cmd(
@@ -35,6 +40,8 @@ impl Bridge {
         // Derived from the update, so a redelivered update reuses the session.
         let session = format!("ses_telegram_spawn_{update_id}");
         self.create_session_with_id(who, &dir, &session).await?;
+        // Remembered, so the build confirmation can say this session holds text written by others.
+        self.store.set(&issue_key(&session), "1")?;
         let q = self.store.enqueue(
             update_id,
             chat,

@@ -241,6 +241,28 @@ fn read_only_allows() -> Vec<PermissionRule> {
         rule("read", "*.env.*", "deny"),
         rule("read", "*.env.example", "allow"),
     ];
+    // Other files that usually hold credentials (plan mode's `grep` is not covered, see the README).
+    for pattern in [
+        "*.netrc",
+        "*.npmrc",
+        "*.pypirc",
+        "*.git-credentials",
+        "*credentials.json",
+        "*credentials",
+        "*id_rsa*",
+        "*id_ed25519*",
+        "*id_ecdsa*",
+        "*.pem",
+        "*.key",
+        "*.p12",
+        "*.pfx",
+        "*.kdbx",
+        "*.cred",
+        "*hosts.yml",
+        "*service-account*.json",
+    ] {
+        rules.push(rule("read", pattern, "deny"));
+    }
     rules.extend(["grep", "glob", "todowrite"].map(|a| rule(a, "*", "allow")));
     rules
 }
@@ -616,6 +638,17 @@ impl Config {
             "OpenCode password",
         )?;
 
+        // OpenCode agents start from "allow everything", so a custom list that does not begin by denying everything
+        // would leave web tools, session search, subagents and more open in every session.
+        if let Some(rules) = &file.opencode.permissions {
+            let first = rules.first();
+            if !first.is_some_and(|r| r.action == "*" && r.resource == "*" && r.effect == "deny") {
+                bail!(
+                    "opencode.permissions must start with a rule that denies everything (action \"*\", resource \"*\", \
+                     effect \"deny\"), then allow back what you need; the built-in list is the safe default"
+                );
+            }
+        }
         let database = match file.storage.database {
             Some(p) => expand_home(&p, env),
             None => default_database_path(env),
@@ -629,6 +662,24 @@ impl Config {
             .find(|(_, dir)| database.starts_with(dir) || db_dir.starts_with(resolved(dir)))
         {
             bail!("storage.database must not be inside a project folder (it is inside project {name})");
+        }
+
+        // Likewise the bot token and OpenCode password: a project like `~/.config` would let a read-only session read
+        // them (and send them to the model provider and the chat).
+        let secret_places: Vec<PathBuf> = config_dir
+            .map(Path::to_path_buf)
+            .into_iter()
+            .chain(file.telegram.token_file.iter().map(|f| expand_home(f, env)))
+            .chain(file.opencode.password_file.iter().map(|f| expand_home(f, env)))
+            .collect();
+        for (name, dir) in &projects {
+            let dir = resolved(dir);
+            if secret_places.iter().any(|f| resolved(f).starts_with(&dir)) {
+                bail!(
+                    "project {name} contains the bridge's config or credential files; choose a narrower project folder \
+                     (a session that can read it could read the bot token and OpenCode password)"
+                );
+            }
         }
 
         Ok(Config {
@@ -761,6 +812,13 @@ mod tests {
             ("read", ".env", "deny"),
             ("read", "config/.env.local", "deny"),
             ("read", ".env.example", "allow"),
+            ("read", ".npmrc", "deny"),
+            ("read", "home/.netrc", "deny"),
+            ("read", ".ssh/id_ed25519", "deny"),
+            ("read", "certs/server.pem", "deny"),
+            ("read", "gh/hosts.yml", "deny"),
+            ("read", "credentials.json", "deny"),
+            ("read", "src/keys.rs", "allow"),
             ("grep", "TODO", "allow"),
             ("glob", "**/*.rs", "allow"),
             ("todowrite", "*", "allow"),
@@ -935,11 +993,22 @@ mod tests {
     #[test]
     fn custom_permissions_and_model() {
         let text = format!(
-            "{MINIMAL}\n[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude\"\n\n[[opencode.permissions]]\naction = \"edit\"\nresource = \"*\"\neffect = \"deny\"\n"
+            "{MINIMAL}\n[opencode.model]\nprovider_id = \"anthropic\"\nid = \"claude\"\n\n[[opencode.permissions]]\naction = \"*\"\nresource = \"*\"\neffect = \"deny\"\n\n[[opencode.permissions]]\naction = \"read\"\nresource = \"*\"\neffect = \"allow\"\n"
         );
         let cfg = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
-        assert_eq!(cfg.opencode.permissions.len(), 1);
+        assert_eq!(cfg.opencode.permissions.len(), 2);
         assert_eq!(cfg.opencode.model.unwrap().provider_id, "anthropic");
+    }
+
+    #[test]
+    fn a_rule_list_that_does_not_start_by_denying_everything_is_refused() {
+        // The old four-deny list from earlier example configs.
+        let old =
+            format!("{MINIMAL}\n[[opencode.permissions]]\naction = \"edit\"\nresource = \"*\"\neffect = \"deny\"\n");
+        let err = Config::parse(&old, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap_err();
+        assert!(err.to_string().contains("denies everything"), "{err}");
+        let empty = format!("{MINIMAL}\n[opencode]\npermissions = []\n");
+        assert!(Config::parse(&empty, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
     }
 
     #[test]
@@ -957,5 +1026,28 @@ mod tests {
         // An environment variable still wins.
         let cfg = Config::load(&cfg_path, &env(&[(BOT_TOKEN_ENV, "2:from-env")])).unwrap();
         assert_eq!(cfg.telegram.token.expose(), "2:from-env");
+    }
+
+    #[test]
+    fn a_project_that_contains_the_config_or_credential_files_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("dotconfig/opencode-telegram");
+        std::fs::create_dir_all(cfg_dir.join("credentials")).unwrap();
+        std::fs::write(cfg_dir.join("credentials").join(BOT_TOKEN_CREDENTIAL), "1:tok").unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let text = |project: &Path| {
+            format!(
+                "[telegram]\nallowed_user_id = 1\n[opencode]\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                project.display(),
+                dir.path().join("state/q.sqlite3").display()
+            )
+        };
+        std::fs::write(&cfg_path, text(&dir.path().join("dotconfig"))).unwrap();
+        let err = Config::load(&cfg_path, &env(&[])).unwrap_err();
+        assert!(err.to_string().contains("contains the bridge's config"), "{err}");
+        // A separate project folder is fine.
+        std::fs::create_dir(dir.path().join("proj")).unwrap();
+        std::fs::write(&cfg_path, text(&dir.path().join("proj"))).unwrap();
+        Config::load(&cfg_path, &env(&[])).unwrap();
     }
 }

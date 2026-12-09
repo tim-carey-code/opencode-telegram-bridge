@@ -1002,7 +1002,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Retry => {
-                let text = self.retry(who, update_id, chat, msg.message_id)?;
+                let text = self.retry(who, update_id, chat, msg.message_id).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Model(arg) => {
@@ -1213,6 +1213,17 @@ impl Bridge {
         };
         if running && !self.cfg.opencode.btw_during_turn {
             return "/btw is temporarily unavailable while a turn is running.".into();
+        }
+        // An admin's /btw runs on the session's model; if the owner has since narrowed their providers, don't use it.
+        if !who.is_owner() {
+            match self.oc.get_session(&session).await {
+                Ok(info) if info.model.as_ref().is_none_or(|m| who.may_use(&m.provider_id)) => {}
+                Ok(_) => {
+                    return "/btw: this session's model is no longer one you may use. Send a prompt to refresh it."
+                        .into();
+                }
+                Err(e) => return format!("/btw failed: {e}"),
+            }
         }
         self.tg.send_typing(chat).await;
         match self.oc.generate(&session, question).await {

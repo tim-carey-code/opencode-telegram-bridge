@@ -83,7 +83,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   that start with `* * deny` and allow back only `read` (not `.env` files), `grep`, `glob` and `todowrite`.
   OpenCode v2.4.6 agents start from "allow everything", so a list of denies would leave session search (reads every
   project's sessions), automations, session moves, worktree creation, subagents and web tools open. Nobody can
-  answer an `ask`, so nothing is left as `ask`. `/mode build` (src/bridge/mode.rs) is the only way to a
+  answer an `ask`, so nothing is left as `ask`. `read` is denied for `.env` files and other credential-looking names
+  (`.npmrc`, `.netrc`, keys, `credentials*`, `hosts.yml`...); `grep` is still allowed on everything, and `Config::load`
+  refuses a project folder that contains the config folder or credential files. `/mode build` (src/bridge/mode.rs) is the only way to a
   write-capable agent: it needs a confirmation tap, switches the agent and the session's rules together (the
   session rules come after the agent's), and is serialised with the queue worker by a per-session lock
   (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
