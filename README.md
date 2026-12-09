@@ -218,7 +218,7 @@ sent before the bridge existed.
 ### Watch dashboard
 
 ```sh
-OPENCODE_PASSWORD=$(opencode service get password) opencode-telegram watch
+opencode-telegram watch   # needs no bot token; finds the OpenCode password itself (credential, env, or `opencode service get password`), never printing it
 opencode-telegram watch --once   # print one plain-text snapshot and exit
 ```
 

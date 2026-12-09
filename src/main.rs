@@ -84,15 +84,20 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Process environment, plus a placeholder bot token so `watch` runs without one (it never reads the token).
-struct WatchEnv;
-
-impl config::CredentialSource for WatchEnv {
-    fn env(&self, key: &str) -> Option<String> {
-        config::ProcessEnv
-            .env(key)
-            .or_else(|| (key == config::BOT_TOKEN_ENV).then(|| "unused-by-watch".to_string()))
-    }
+/// The OpenCode password for `watch` when no credential, environment variable or file gives one: ask the
+/// OpenCode CLI for the service's own password, so nothing has to be typed or put on a command line. The
+/// output is never printed and the command's error output is discarded.
+fn password_from_opencode_cli() -> Option<config::Secret> {
+    let out = std::process::Command::new("opencode")
+        .args(["service", "get", "password"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim();
+    (!text.is_empty() && !text.contains(char::is_whitespace)).then(|| config::Secret::new(text.to_string()))
 }
 
 async fn real_main() -> Result<()> {
@@ -105,9 +110,12 @@ async fn real_main() -> Result<()> {
     }
     if args.command == "watch" {
         // Read-only: it never talks to Telegram, so it must not need the bot token.
-        let env = WatchEnv;
+        let env = config::ProcessEnv;
         let path = args.config.unwrap_or_else(|| config::default_config_path(&env));
-        let cfg = config::Config::load(&path, &env)?;
+        let mut cfg = config::Config::load_for_watch(&path, &env)?;
+        if cfg.opencode.password.is_none() {
+            cfg.opencode.password = password_from_opencode_cli();
+        }
         return watch::run(&cfg, args.once).await;
     }
     let env = config::ProcessEnv;
