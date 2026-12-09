@@ -24,7 +24,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 
 | File | Role |
 | --- | --- |
-| `src/main.rs` | CLI (`run`, `check`), logging, signal handling |
+| `src/main.rs` | CLI (`run`, `check`, `doctor`, `watch`), logging, signal handling |
+| `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
