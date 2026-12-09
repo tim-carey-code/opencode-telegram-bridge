@@ -1182,10 +1182,7 @@ async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
 
     // Owner-only commands and API-key models are refused.
     for cmd in ["/project other", "/projects", "/new", "/spawn hi"] {
-        assert_eq!(
-            send(705, ADMIN, cmd).await,
-            "Only the bot's owner can use that command."
-        );
+        assert_eq!(send(705, ADMIN, cmd).await, "Only the owner can do that.");
     }
     assert!(
         send(706, ADMIN, "/model haiku")
@@ -1627,6 +1624,48 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
             .iter()
             .any(|r| (r["action"] == "edit" || r["action"] == "shell") && r["effect"] == "allow"),
         "{rules}"
+    );
+}
+
+/// Admins only chat: their prompts tell the agent not to send them to commands, and /help says what to say.
+#[tokio::test]
+async fn admins_get_plain_words_instead_of_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(&dir.path().join("plain.sqlite3"), "").await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "fix the bug"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || !fake.prompts.lock().unwrap().is_empty()).await;
+    worker.abort();
+    let sent = fake.prompts.lock().unwrap()[0].2.clone();
+    assert!(
+        sent.starts_with("fix the bug\n\n[Note from the Telegram bridge"),
+        "{sent}"
+    );
+    assert!(sent.contains("Never tell them to type a slash command") && sent.contains("the owner can allow it"));
+
+    bridge
+        .handle_update(update(2, 777, 777, "private", "/help"))
+        .await
+        .unwrap();
+    let help = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        help.contains("Just mention me") && help.contains("other project"),
+        "{help}"
+    );
+    assert!(!help.contains("/mode") && !help.contains("/new"), "{help}");
+
+    bridge
+        .handle_update(update(3, 777, 777, "private", "/frobnicate"))
+        .await
+        .unwrap();
+    let unknown = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        unknown.contains("plain words") && !unknown.contains("/ask"),
+        "{unknown}"
     );
 }
 
@@ -2450,10 +2489,7 @@ async fn only_the_owner_manages_schedules() {
         .iter()
         .enumerate()
     {
-        assert_eq!(
-            say(10 + i as i64, 777, text).await,
-            "Only the bot's owner can use that command."
-        );
+        assert_eq!(say(10 + i as i64, 777, text).await, "Only the owner can do that.");
     }
     assert!(say(20, USER, "/schedules").await.contains("#1 · daily"), "still there");
     assert!(say(21, USER, "/unschedule 1").await.starts_with("Removed schedule #1"));
@@ -2855,7 +2891,13 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
         .handle_update(update(1, 777, 777, "private", "/issue 3"))
         .await
         .unwrap();
-    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
+    assert!(
+        sent_texts(&tg)
+            .await
+            .last()
+            .unwrap()
+            .contains("Only the owner can do that")
+    );
     assert!(
         Store::open(&dir.path().join("is1.sqlite3"))
             .unwrap()

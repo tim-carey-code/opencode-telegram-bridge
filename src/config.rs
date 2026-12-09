@@ -86,6 +86,8 @@ struct TelegramFile {
     /// The people who may use the bot: one owner, plus admins limited to one project each.
     #[serde(default)]
     users: Vec<UserFile>,
+    /// How the bot names the owner to admins ("ask Tim"). Else the owner entry's `name`, else "the owner".
+    owner_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -380,6 +382,8 @@ pub struct TelegramConfig {
     pub guests: Vec<Guest>,
     pub api_base: String,
     pub poll_timeout_secs: u64,
+    /// How admins are told who can change what they may do.
+    pub owner_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +634,22 @@ impl Config {
             [first, rest @ ..] if rest.iter().all(|o| o == first) => *first,
             _ => bail!("telegram: only one owner is allowed"),
         };
+        let owner_name = file
+            .telegram
+            .owner_name
+            .clone()
+            .or_else(|| {
+                file.telegram
+                    .users
+                    .iter()
+                    .find(|u| u.role == Role::Owner && !u.name.trim().is_empty())
+                    .map(|u| u.name.clone())
+            })
+            .map(|n| n.trim().to_string())
+            .unwrap_or_else(|| "the owner".to_string());
+        if owner_name.is_empty() || owner_name.chars().count() > 40 || owner_name.chars().any(char::is_control) {
+            bail!("telegram.owner_name must be 1-40 characters on one line");
+        }
         let mut guests: Vec<Guest> = Vec::new();
         for g in file.telegram.users.into_iter().filter(|u| u.role == Role::Admin) {
             if g.id <= 0 || g.id == owner || guests.iter().any(|o| o.id == g.id) {
@@ -809,6 +829,7 @@ impl Config {
                 guests,
                 api_base: file.telegram.api_base.trim_end_matches('/').to_string(),
                 poll_timeout_secs: file.telegram.poll_timeout_secs,
+                owner_name,
             },
             opencode: OpenCodeConfig {
                 url: file.opencode.url.trim_end_matches('/').to_string(),
@@ -884,6 +905,23 @@ mod tests {
         [opencode]
         project_dir = "/srv/project"
     "#;
+
+    #[test]
+    fn owner_name_comes_from_the_setting_or_the_owner_entry() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        assert_eq!(Config::parse(MINIMAL, &e).unwrap().telegram.owner_name, "the owner");
+        let set = MINIMAL.replace("allowed_user_id = 42", "allowed_user_id = 42\nowner_name = \" Tim \"");
+        assert_eq!(Config::parse(&set, &e).unwrap().telegram.owner_name, "Tim");
+        let entry = format!("{MINIMAL}\n[[telegram.users]]\nid = 42\nname = \"Sam\"\nrole = \"owner\"\n");
+        assert_eq!(Config::parse(&entry, &e).unwrap().telegram.owner_name, "Sam");
+        for bad in ["", "a\\nb", &"x".repeat(41)] {
+            let t = MINIMAL.replace(
+                "allowed_user_id = 42",
+                &format!("allowed_user_id = 42\nowner_name = \"{bad}\""),
+            );
+            assert!(Config::parse(&t, &e).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn build_issues_from_takes_github_logins_only() {

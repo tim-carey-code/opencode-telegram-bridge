@@ -141,6 +141,9 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
 - can't use `/project`, `/projects`, `/new` or `/spawn`;
 - starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
+- doesn't need any commands: they just mention the bot and say what they want. The agent is told not to send them
+  to commands, and to say plainly when something is blocked and that you can allow it (`telegram.owner_name` sets how
+  you are named; default "the owner"). Asking again or insisting doesn't change the rules.
 
 In a shared group, the bot answers in the group, so everyone there sees both the owner's and the admins' answers
 (queues, sessions and buttons stay separate). Keep prompts you want private to your own chat with the bot.
