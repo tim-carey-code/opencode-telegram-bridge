@@ -1823,6 +1823,60 @@ async fn an_answer_survives_a_telegram_outage_and_is_delivered_when_it_ends() {
     assert_eq!(last.state, store::State::Done, "the prompt is done, not failed");
 }
 
+#[tokio::test]
+async fn the_build_confirmation_warns_when_the_session_came_from_a_github_issue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("iw.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    assert!(!sent_texts(&tg).await.last().unwrap().contains("GitHub issue"));
+    // The current session is marked as seeded from an issue.
+    let s = Store::open(&dir.path().join("iw.sqlite3")).unwrap();
+    s.set("issue_session:ses_test", "1").unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("started from a GitHub issue"), "{text}");
+}
+
+#[tokio::test]
+async fn an_admins_btw_is_refused_when_the_sessions_model_is_no_longer_theirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("bt.sqlite3"), "").await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/session/[^/]+$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "id": "x", "location": {"directory": "/srv/other"},
+            "model": {"id": "gpt", "providerID": "anthropic"}}})))
+        .with_priority(1)
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/btw hello?"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("no longer one you may use"))
+    })
+    .await;
+    assert!(
+        !oc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path().ends_with("/generate")),
+        "nothing was generated on a model the admin may not use"
+    );
+}
+
 /// Sessions of two people in the same project, and failed prompts of both.
 async fn dashboard_fixture(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Store) {
     let (bridge, tg, oc, _fake) = admin_setup(db, "").await;
