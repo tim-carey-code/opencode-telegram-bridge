@@ -79,14 +79,14 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   and finishes a prompt only when an `idle` message follows it.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
-- **Plan by default, build only by explicit choice.** Every new session uses the `plan` agent plus session rules
+- **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules
   that start with `* * deny` and allow back only `read` (not `.env` files), `grep`, `glob` and `todowrite`.
   OpenCode v2.4.6 agents start from "allow everything", so a list of denies would leave session search (reads every
   project's sessions), automations, session moves, worktree creation, subagents and web tools open. Nobody can
   answer an `ask`, so nothing is left as `ask`. `read` is denied for `.env` files and other credential-looking names
   (`.npmrc`, `.netrc`, keys, `credentials*`, `hosts.yml`...); `grep` is still allowed on everything, and `Config::load`
   refuses a project folder that contains the config folder or credential files. `/mode build` (src/bridge/mode.rs) is the only way to a
-  write-capable agent: it needs a confirmation tap, switches the agent and the session's rules together (the
+  write-capable agent for people not configured as trusted (see "Trusted people" below): it needs a confirmation tap, switches the agent and the session's rules together (the
   session rules come after the agent's), and is serialised with the queue worker by a per-session lock
   (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
   mismatch to plan: a session stays in build only if its agent is build and its rules are exactly the build rules

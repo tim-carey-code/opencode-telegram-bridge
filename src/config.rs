@@ -641,10 +641,11 @@ impl Config {
                     && d.components()
                         .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
                     && d.components().count() > 3
+                    && d.components().collect::<PathBuf>().as_os_str() == d.as_os_str()
                     && !text.contains(['*', '?', '[', ']', '{', '}']);
                 if !plain {
                     bail!(
-                        "{who}: external_dirs entry {text:?} must be an absolute folder (not / or a top-level folder), without .. or wildcards"
+                        "{who}: external_dirs entry {text:?} must be an absolute folder (not / or a top-level folder), without .. or wildcards, written plainly (no trailing /, // or /./)"
                     );
                 }
             }
@@ -1160,6 +1161,9 @@ mod tests {
             "/",
             "/home",
             "/home/me",
+            "/srv/work/trees/",
+            "/srv/work//trees",
+            "/srv/work/./trees",
         ] {
             let t = user(&format!("build = \"full\"\nexternal_dirs = [\"{bad}\"]"));
             assert!(Config::parse(&t, &e).is_err(), "{bad}");
