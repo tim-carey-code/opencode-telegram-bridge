@@ -138,7 +138,9 @@ impl Bridge {
         let agents = self.oc.list_agents().await.map_err(|e| {
             if e.is_unauthorized() {
                 anyhow::anyhow!(
-                    "OpenCode rejected the credentials (check the opencode-password credential and opencode.username)"
+                    "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
+                     has one: show it with `opencode service get password` and store it as the opencode-password \
+                     credential (see README)"
                 )
             } else {
                 anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)

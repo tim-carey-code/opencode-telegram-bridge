@@ -45,7 +45,18 @@ in this order:
 2. An environment variable: `OPENCODE_TELEGRAM_BOT_TOKEN`, `OPENCODE_PASSWORD`.
 3. A file named by `telegram.token_file` / `opencode.password_file` in the config.
 
-The password is optional if your OpenCode service has no password. Create the credential files with:
+OpenCode V2 (checked against v2.4.6) never runs without a password. The background service generates one the first
+time it starts and saves it in its own config, so you can't have chosen one. Read it with:
+
+```sh
+opencode service get password
+```
+
+To pick your own instead, run `opencode service set password 'YOUR-PASSWORD'` and `opencode service restart`.
+(If you run `opencode serve` in a terminal rather than as the service, it uses `$OPENCODE_PASSWORD` or prints a
+random `server password …` line at startup.) The username is always `opencode`.
+
+Create the credential files with:
 
 ```sh
 umask 077

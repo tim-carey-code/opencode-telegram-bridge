@@ -18,6 +18,7 @@ poll_timeout_secs = 30
 url = "http://127.0.0.1:49374"
 # Basic auth username; OpenCode uses "opencode".
 username = "opencode"
+# The service always has a password; get it with `opencode service get password`.
 # Optional: read the password from this file instead of a systemd credential
 # or the OPENCODE_PASSWORD environment variable.
 # password_file = "~/.config/opencode-telegram/credentials/opencode-password"
