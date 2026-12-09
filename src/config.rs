@@ -166,17 +166,39 @@ fn default_btw() -> bool {
 }
 
 /// The rules applied on top of the agent's own permissions when the bridge
-/// creates its session. Nobody is at a terminal to answer an `ask`, so every
-/// restricted action is a hard `deny`.
+/// creates its session. OpenCode v2.4.6 agents start from "allow everything", so a list of denies
+/// would leave session search (reads every project's sessions), automations, session moves,
+/// worktree creation, subagents and web tools open. Instead everything is denied, then only the
+/// read-only tools are allowed back (OpenCode evaluates the last matching rule). Nobody is at a
+/// terminal to answer an `ask`, so nothing is left as `ask`: `.env` files are denied outright.
 pub fn default_permissions() -> Vec<PermissionRule> {
-    ["edit", "shell", "external_directory", "question"]
-        .into_iter()
-        .map(|action| PermissionRule {
-            action: action.into(),
-            resource: "*".into(),
-            effect: "deny".into(),
-        })
-        .collect()
+    let mut rules = vec![rule("*", "*", "deny")];
+    rules.extend(read_only_allows());
+    // Restated after the allows so nothing above can reopen them.
+    for action in ["edit", "shell", "external_directory", "question", "subagent"] {
+        rules.push(rule(action, "*", "deny"));
+    }
+    rules
+}
+
+/// What a read-only session may use: reading, searching and the todo list.
+fn read_only_allows() -> Vec<PermissionRule> {
+    let mut rules = vec![
+        rule("read", "*", "allow"),
+        rule("read", "*.env", "deny"),
+        rule("read", "*.env.*", "deny"),
+        rule("read", "*.env.example", "allow"),
+    ];
+    rules.extend(["grep", "glob", "todowrite"].map(|a| rule(a, "*", "allow")));
+    rules
+}
+
+fn rule(action: &str, resource: &str, effect: &str) -> PermissionRule {
+    PermissionRule {
+        action: action.into(),
+        resource: resource.into(),
+        effect: effect.into(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -534,9 +556,63 @@ mod tests {
             cfg.database,
             PathBuf::from("/home/u/.local/state/opencode-telegram/queue.sqlite3")
         );
-        let actions: Vec<_> = cfg.opencode.permissions.iter().map(|r| r.action.as_str()).collect();
-        assert_eq!(actions, ["edit", "shell", "external_directory", "question"]);
-        assert!(cfg.opencode.permissions.iter().all(|r| r.effect == "deny"));
+        assert_eq!(cfg.opencode.permissions, default_permissions());
+    }
+
+    /// OpenCode's last-match-wins evaluation with `*` globs (no match is an `ask`, which nobody can answer).
+    fn effect(rules: &[PermissionRule], action: &str, resource: &str) -> String {
+        let glob = |pattern: &str, text: &str| {
+            let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
+            let (pb, tb) = (pattern.as_bytes(), text.as_bytes());
+            while t < tb.len() {
+                if p < pb.len() && pb[p] == b'*' {
+                    star = Some(p);
+                    mark = t;
+                    p += 1;
+                } else if p < pb.len() && pb[p] == tb[t] {
+                    p += 1;
+                    t += 1;
+                } else if let Some(sp) = star {
+                    p = sp + 1;
+                    mark += 1;
+                    t = mark;
+                } else {
+                    return false;
+                }
+            }
+            pb[p..].iter().all(|&c| c == b'*')
+        };
+        rules
+            .iter()
+            .rev()
+            .find(|r| glob(&r.action, action) && glob(&r.resource, resource))
+            .map_or("ask".into(), |r| r.effect.clone())
+    }
+
+    #[test]
+    fn plan_rules_allow_only_reading_and_searching() {
+        let rules = default_permissions();
+        for (action, resource, want) in [
+            ("read", "src/main.rs", "allow"),
+            ("read", ".env", "deny"),
+            ("read", "config/.env.local", "deny"),
+            ("read", ".env.example", "allow"),
+            ("grep", "TODO", "allow"),
+            ("glob", "**/*.rs", "allow"),
+            ("todowrite", "*", "allow"),
+            ("edit", "x", "deny"),
+            ("shell", "ls", "deny"),
+            ("external_directory", "/etc/*", "deny"),
+            ("question", "*", "deny"),
+            ("subagent", "explore", "deny"),
+            ("opencode.session.search", "*", "deny"),
+            ("automation_create", "*", "deny"),
+            ("worktree_create", "*", "deny"),
+            ("webfetch", "https://x.test", "deny"),
+            ("execute", "*", "deny"),
+        ] {
+            assert_eq!(effect(&rules, action, resource), want, "{action} {resource}");
+        }
     }
 
     #[test]
