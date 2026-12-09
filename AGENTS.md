@@ -141,7 +141,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
   project, they see only their own prompts, sessions and cards, their models come only from their `providers`
-  (never an API-key provider unless the owner lists it), and `/project`, `/new` and `/spawn` are owner-only.
+  (never an API-key provider unless the owner lists it), and `/project`, `/projects`, `/new` and `/spawn` are owner-only (a `/projects` tap re-checks it).
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and

@@ -45,7 +45,8 @@ starts read-only (plan mode), and you can run several sessions side by side.
 | `/spawn #12` (or `/spawn 12`) | Owner only, like `/spawn <prompt>`. When the argument is just an issue number, the new read-only session is seeded with that GitHub issue (title and body) of the current project, read through the `gh` CLI that is already logged in on your PC; no GitHub token is stored by the bot. The issue text is passed as untrusted data. Needs `gh` installed and logged in. `/issue 12` still works as a hidden alias. Any other text after `/spawn` is a normal prompt. |
 | Open a pull request (button) | Owner only. After a build turn that left changes, the bot lists **every** changed file (untracked folders expanded, ignored files never) and any files **left out because they look secret**: by name (`.env`, keys, tokens, databases) or by content (private keys, well-known token formats, `NAME=value` lines that look like real secrets). The content check is a safety net that can miss things, so keep real secrets in `.gitignore`. Before pushing it also checks that the finished commit holds exactly the files the card listed. Only your tap does anything, and only if the folder still holds exactly what the card showed and no turn is queued or running. It then commits exactly the listed files on top of the current commit in a temporary index, pushes that as a new `telegram/<time>` branch and opens a pull request with the logged-in `gh`. Your working folder, index and checked-out branch are never touched, so a failed push loses nothing and the error names the branch. The title and description are written from the session's own work (following the repository's `.github/pull_request_template.md` if it has one), sent to you whole before you tap, and become the PR description; `Closes #N` is added only for a known issue, and the PR opens as a draft. New files that were already lying in the folder before the session started are shown as not included, and no card is offered when the branch already has an open PR. More than 60 files is refused. The bot reports CI in the chat for up to 30 minutes (and says so when the repository has no CI). If the folder is also an admin's project, the card says the list may include their edits. |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
-| `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
+| `/projects` | Lists the configured projects as buttons; tap one to switch. Owner only. |
+| `/project [name]` | Shows the current project, or switches to one by name. Each project keeps its own session. |
 
 ## Parallel sessions
 
@@ -137,7 +138,7 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
   the owner's buttons;
 - can pick only models from their `providers`, which you must list for each admin (for example
   `["claude-agent"]`, the owner's Claude plan through Claude Code). API-key providers stay the owner's unless you list them;
-- can't use `/project`, `/new` or `/spawn`;
+- can't use `/project`, `/projects`, `/new` or `/spawn`;
 - starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
   an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
 

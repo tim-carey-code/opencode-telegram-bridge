@@ -563,7 +563,23 @@ impl Bridge {
         }
     }
 
-    async fn project_inner(&self, who: &Who, arg: &str) -> Result<String> {
+    /// The project list for `/projects`, with the current one marked.
+    pub(super) fn projects_text(&self, who: &Who) -> Result<String> {
+        let current = self.current_dir(who)?;
+        let lines: Vec<String> = self
+            .cfg
+            .opencode
+            .projects
+            .iter()
+            .map(|(name, dir)| {
+                let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
+                format!("{mark} {name} ({})", dir.display())
+            })
+            .collect();
+        Ok(format!("Projects:\n{}\n\nTap one to switch.", lines.join("\n")))
+    }
+
+    pub(super) async fn project_inner(&self, who: &Who, arg: &str) -> Result<String> {
         let projects = &self.cfg.opencode.projects;
         let current = self.current_dir(who)?;
         let list = || {
@@ -577,12 +593,16 @@ impl Bridge {
                 .join("\n")
         };
         if arg.is_empty() {
+            let name = projects
+                .iter()
+                .find(|(_, d)| d.to_string_lossy() == current)
+                .map_or(current.as_str(), |(n, _)| n.as_str());
             let hint = if projects.len() > 1 {
-                "Switch with /project <name>."
+                "Send /projects to pick another with a tap, or /project <name> to switch by name."
             } else {
                 "Add more under [opencode.projects] in the bridge config to switch between them."
             };
-            return Ok(format!("Projects:\n{}\n\n{hint}", list()));
+            return Ok(format!("Current project: {name}\n\n{hint}"));
         }
         let Some((name, dir)) = projects.iter().find(|(n, _)| n.eq_ignore_ascii_case(arg)) else {
             return Ok(format!("No project named {arg:?}.\n\nProjects:\n{}", list()));

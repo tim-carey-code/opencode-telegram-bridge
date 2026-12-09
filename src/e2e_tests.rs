@@ -620,8 +620,9 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
         "queue"
     );
 
-    // /project lists and switches; the new session is created in the other directory.
-    assert!(send(126, "/project").await.contains("• other (/srv/other)"));
+    // /project shows the current one, /projects lists them; the new session is created in the other directory.
+    assert!(send(126, "/project").await.starts_with("Current project: p"));
+    assert!(send(1260, "/projects").await.contains("• other (/srv/other)"));
     assert!(send(127, "/project nope").await.starts_with("No project named"));
     assert!(
         send(128, "/project other")
@@ -648,6 +649,22 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
             .await
             .starts_with("Switched to p (/srv/p), resuming its session.")
     );
+
+    // /projects is a card: one button per project, the current one ticked; a tap switches.
+    send(130, "/projects").await;
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    let keys = &card["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(keys[0]["text"], "✅ p");
+    assert_eq!(
+        (keys[1]["text"].as_str(), keys[1]["callback_data"].as_str()),
+        (Some("other"), Some("c:j:1"))
+    );
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(131, USER, USER, card_id, "c:j:1"))
+        .await
+        .unwrap();
+    until(async || s.get(crate::store::KEY_PROJECT).unwrap().as_deref() == Some("/srv/other")).await;
 }
 
 #[tokio::test]
@@ -1048,7 +1065,7 @@ async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
     );
 
     // Owner-only commands and API-key models are refused.
-    for cmd in ["/project other", "/new", "/spawn hi"] {
+    for cmd in ["/project other", "/projects", "/new", "/spawn hi"] {
         assert_eq!(
             send(705, ADMIN, cmd).await,
             "Only the bot's owner can use that command."
