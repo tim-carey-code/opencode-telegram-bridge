@@ -143,12 +143,31 @@ Error messages and logs never print either value.
 ```sh
 opencode-telegram check   # verify config, bot token, OpenCode connection and agent, then exit
 opencode-telegram run     # run in the foreground
+opencode-telegram watch   # live read-only dashboard (see below)
 ```
 
 At startup the bridge checks the bot token (`getMe`), refuses to start if the bot already delivers updates to a
 webhook (long polling cannot run beside it), checks OpenCode auth and the configured agent (`GET /api/agent` in the
 project directory), and creates or reloads its session. On the very first start it skips Telegram messages that were
 sent before the bridge existed.
+
+### Watch dashboard
+
+```sh
+OPENCODE_PASSWORD=$(opencode service get password) opencode-telegram watch
+opencode-telegram watch --once   # print one plain-text snapshot and exit
+```
+
+`watch` is a live terminal view (refreshes every 3 seconds; `r` refreshes now, `q` or Esc quits) of: each person's
+project, `/model`, `/effort` and queued and active prompts; the turns running now; the bridge's sessions with mode
+(`plan` or `build`), model and whether they are running; and recent failed prompts with their errors.
+
+It is strictly read-only. It opens the SQLite queue with `SQLITE_OPEN_READ_ONLY`, calls only `GET` endpoints on
+OpenCode, and never sends a prompt or changes a mode, model or session. It needs the OpenCode password (from the
+environment, as above, or `password_file` in the config) but not the bot token, and never shows either: message
+text is cut to a 40-character one-line preview, and the token and password are scrubbed from everything it prints.
+Run it as the same user as the bridge so it finds the same database. The data lives in `src/snapshot.rs`, apart
+from the screen code in `src/watch.rs`.
 
 ### Run as a user service
 

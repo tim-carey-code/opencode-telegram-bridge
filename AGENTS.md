@@ -33,6 +33,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
+| `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
+| `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
 | `contrib/systemd/` | User service template |
 | `examples/config.example.toml` | Example config (placeholders only; a test parses it) |

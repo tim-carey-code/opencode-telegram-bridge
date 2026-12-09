@@ -474,6 +474,16 @@ impl Client {
         Ok(self.json::<R>(req, Self::SHORT).await?.data.contains_key(session))
     }
 
+    /// `GET /api/session/active`: the IDs of every session whose agent is running right now.
+    pub async fn active_sessions(&self) -> Result<Vec<String>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: serde_json::Map<String, Value>,
+        }
+        let req = self.request(reqwest::Method::GET, "/api/session/active");
+        Ok(self.json::<R>(req, Self::SHORT).await?.data.keys().cloned().collect())
+    }
+
     /// `POST /api/experimental/session/{id}/wait`: returns once the agent is idle,
     /// or with a timeout error after `timeout`.
     pub async fn wait_idle(&self, session: &str, timeout: Duration) -> Result<(), Error> {
