@@ -112,6 +112,9 @@ pub struct SessionInfo {
     pub title: Option<String>,
     pub location: Option<SessionLocation>,
     pub model: Option<SessionModel>,
+    /// The session's primary agent (`plan` or `build` for bridge sessions).
+    #[serde(default)]
+    pub agent: Option<String>,
     /// The session's own permission rules (applied after its agent's).
     #[serde(default)]
     pub permissions: Option<Vec<PermissionRule>>,
@@ -127,6 +130,8 @@ pub struct SessionLocation {
 pub struct SessionSummary {
     pub id: String,
     pub title: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
     pub time: SessionTimes,
     #[serde(default)]
     pub metadata: Option<Value>,
@@ -308,11 +313,28 @@ impl Client {
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 
+    /// `POST /api/session/{id}/agent`: switch the session's agent from its next model call on.
+    pub async fn set_agent(&self, session: &str, agent: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::POST, &format!("/api/session/{session}/agent"))
+            .json(&json!({ "agent": agent }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
     /// `PATCH /api/session/{id}`: replace the session's permission rules (applied after the agent's own).
     pub async fn set_permissions(&self, session: &str, rules: &[PermissionRule]) -> Result<(), Error> {
         let req = self
             .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
             .json(&json!({ "permissions": rules }));
+        self.send(req, Self::SHORT).await.map(|_| ())
+    }
+
+    /// `PATCH /api/session/{id}` with `archived: true`: hides the session from lists, keeps its history
+    /// (it stays openable in OpenCode itself).
+    pub async fn archive_session(&self, session: &str) -> Result<(), Error> {
+        let req = self
+            .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
+            .json(&json!({ "archived": true }));
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 

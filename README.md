@@ -27,9 +27,10 @@ dedicated, persistent session pinned to a configured project directory.
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
 | `/retry` | Queues the last finished prompt again. |
 | `/models [filter]` | Without a filter, a card with buttons: tap a provider, then a model (paged, current one ✅) to switch to it. With a filter, lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
-| `/sessions [n]` | Lists this project's Telegram sessions, with a number button per session, (newest activity first, current one ✅) or switches to session `n`. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. |
+| `/sessions [n]` | Lists this project's Telegram sessions, with a number button per session, (newest activity first, current one ✅) or switches to session `n`. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. **✖ Close a session…** (pick one, then confirm) stops its running turn, drops its waiting prompts and archives it through OpenCode: it disappears from `/sessions` but its history stays, and you can still open it in OpenCode. If it was your current session you move to your newest other one (or a fresh one). Everyone closes only their own sessions. |
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Without a level, a card with a button per level. Otherwise sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
+| `/mode [plan\|build]` | Switches the current session between read-only **plan** (the default, and what every new session starts in) and **build**. Build asks for a confirmation tap first. `/mode` shows buttons, `/mode build` goes straight to the confirmation, and `/status` and `/sessions` show which sessions are in build. See [Build mode](#build-mode). |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 
@@ -39,7 +40,7 @@ Every prompt belongs to a session: plain text goes to the current one, a reply g
 replied to, and `/spawn <prompt>` starts a new one. Each session runs its prompts one at a time, in order, so a
 follow-up always sees the answer before it. Different sessions run at the same time, up to `opencode.max_parallel`
 (default 3); more wait for a free slot. When several sessions are busy, answers start with 🧵 and the session's title,
-which OpenCode writes from the first prompt. Sessions stay read-only, so parallel turns can't edit the same files.
+which OpenCode writes from the first prompt. Sessions start read-only; if you put several in build mode, their parallel turns can edit the same files.
 Each running session uses your model quota at the same time.
 
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
@@ -56,8 +57,8 @@ The owner (`telegram.allowed_user_id`) can let other people in as **admins**, ea
 - can pick only models from their `providers` (default `["claude-agent"]`, the owner's Claude plan through Claude
   Code). API-key providers stay the owner's;
 - can't use `/project`, `/new` or `/spawn`;
-- uses the same read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
-  an admin a project that holds secrets.
+- starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
+  an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
 
 In a shared group, the bot answers in the group, so everyone there sees both the owner's and the admins' answers
 (queues, sessions and buttons stay separate). Keep prompts you want private to your own chat with the bot.
@@ -178,9 +179,42 @@ Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
 
 The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny everything
 (`* * deny`) and then allow only `read` (not `.env` files), `grep`, `glob` and `todowrite`. That also blocks session
-search, automations, subagents, worktrees and web tools, which OpenCode would otherwise allow. The bridge resets a
-session's rules to these before each prompt, so sessions made by an older version are fixed on their next prompt. They are hard denies because nobody can answer a permission prompt from
+search, automations, subagents, worktrees and web tools, which OpenCode would otherwise allow. `/mode` replaces these
+rules (see [Build mode](#build-mode)) and uses `POST /api/session/{id}/agent` and `PATCH /api/session/{id}`. The
+bridge checks a session's rules before each prompt, so sessions made by an older version are fixed on their next
+prompt, and any mismatch between a session's agent and its rules is resolved to plan. They are hard denies because
+nobody can answer a permission prompt from
 Telegram.
+
+## Build mode
+
+`/mode build` switches a session to OpenCode's `build` agent, after a confirmation tap, and `/mode plan` switches it
+back. New sessions (`/new`, `/spawn`, first start) always start in plan. A switch is refused while the session is
+running a turn. When a plan-mode answer says to "switch to a build agent", the bot adds a hint to send `/mode`
+(only for people who may use it).
+
+The bridge's plan sessions carry session rules that deny `edit` and `shell`, and OpenCode applies a session's rules
+after its agent's, so switching only the agent would leave build unable to build. `/mode` therefore also replaces
+the session's rules, in the order that never leaves the session more permissive than either end, and the bridge
+re-checks them before every prompt. What the rules allow depends on the person:
+
+| Who | Setting | Build mode allows |
+| --- | --- | --- |
+| Owner | always | File edits and shell commands. `external_directory` and `question` stay denied. Shell commands run as the OpenCode service's user, so OpenCode's path check cannot confine them to the project folder. |
+| Admin | `build = "edits"` | File edits inside their project folder, except dot files and folders (`.git`, `.opencode`, `.claude`, `.agents`, …) and `opencode.json[c]`, which OpenCode loads as config or which run on your next git command. No shell. `external_directory` denied. |
+| Admin | `build = "full"` | Same as the owner. Only for someone you'd give a shell on your machine. |
+| Admin | not set (default) | No build mode. |
+
+Build rules, like plan rules, deny everything and allow back only what is needed, so subagents, session search,
+automations and web tools stay off in build too.
+
+Things to know before enabling edits for an admin: **turn OpenCode's formatter off in their project** by putting
+`{"formatter": false}` in that project's `opencode.json` (the bridge's edit-only rules keep them from changing that
+file). Otherwise an admin who can write a `package.json` and a `prettier.config.mjs` can make OpenCode install and run
+prettier, which executes that config as your user. Beyond that, they can still change project files that you or your agents later
+trust, such as `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
+folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
+visible to everyone there.
 
 ## Files kept off GitHub
 

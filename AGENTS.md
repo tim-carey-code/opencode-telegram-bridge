@@ -29,6 +29,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
+| `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
@@ -48,12 +50,21 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   and finishes a prompt only when an `idle` message follows it.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
-- **Read-only by default.** Sessions use the `plan` agent plus session rules that start with `* * deny` and allow
-  back only `read` (not `.env` files), `grep`, `glob` and `todowrite`. OpenCode v2.4.6 agents start from "allow
-  everything", so a list of denies would leave session search (reads every project's sessions), automations, session
-  moves, worktree creation, subagents and web tools open. Nobody can answer an `ask` from Telegram, so nothing is
-  left as `ask`. The bridge resets a session's rules to these before each prompt. Don't add a way to switch to a
-  write-capable agent without the owner's explicit decision.
+- **Plan by default, build only by explicit choice.** Every new session uses the `plan` agent plus session rules
+  that start with `* * deny` and allow back only `read` (not `.env` files), `grep`, `glob` and `todowrite`.
+  OpenCode v2.4.6 agents start from "allow everything", so a list of denies would leave session search (reads every
+  project's sessions), automations, session moves, worktree creation, subagents and web tools open. Nobody can
+  answer an `ask`, so nothing is left as `ask`. `/mode build` (src/bridge/mode.rs) is the only way to a
+  write-capable agent: it needs a confirmation tap, switches the agent and the session's rules together (the
+  session rules come after the agent's), and is serialised with the queue worker by a per-session lock
+  (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
+  mismatch to plan: a session stays in build only if its agent is build and its rules are exactly the build rules
+  for that person. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
+  `subagent`, `external_directory` and `question` stay denied in every mode (a subagent copies its parent's rules
+  once and never updates them). The owner gets edit + shell; an admin gets only their `build` level (`none`
+  default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't
+  be confined to a folder, so never give it to an admin without the owner's explicit decision. Don't add other ways
+  to a write-capable agent.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`

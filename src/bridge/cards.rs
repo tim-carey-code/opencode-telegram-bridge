@@ -27,6 +27,14 @@ pub(super) enum Card {
     Effort { items: Vec<String> },
     /// Session IDs, in `/sessions` order.
     Sessions { items: Vec<String> },
+    /// Session IDs offered by "Close a session…".
+    CloseList { items: Vec<String> },
+    /// "Close this session?" for one session.
+    CloseConfirm { session: String },
+    /// Plan or build for one session.
+    Mode { session: String },
+    /// "Switch to build?" for one session.
+    ModeConfirm { session: String },
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -188,7 +196,19 @@ pub(super) fn session_buttons(ids: &[String], current: &str) -> (Vec<Vec<Button>
             button(format!("{mark}{}", i + 1), format!("c:s:{i}"))
         })
         .collect();
-    (rows(buttons, 5), Card::Sessions { items: ids.to_vec() })
+    let mut rows = rows(buttons, 5);
+    rows.push(vec![button("✖ Close a session…", "c:x:0".into())]);
+    (rows, Card::Sessions { items: ids.to_vec() })
+}
+
+/// Number buttons for choosing which session to close.
+fn close_list_buttons(ids: &[String]) -> Vec<Vec<Button>> {
+    let buttons = ids
+        .iter()
+        .enumerate()
+        .map(|(i, _)| button(format!("{}", i + 1), format!("c:k:{i}")))
+        .collect();
+    rows(buttons, 5)
 }
 
 /// Parse `c:<action>:<n>`.
@@ -205,7 +225,7 @@ fn parse_data(data: &str) -> Option<(char, usize)> {
 
 impl Bridge {
     /// Send a card and remember what it offers.
-    async fn send_card(
+    pub(super) async fn send_card(
         &self,
         who: &Who,
         chat: i64,
@@ -224,7 +244,15 @@ impl Bridge {
         }
     }
 
-    async fn edit(&self, who: &Who, chat: i64, message: i64, text: &str, rows: &[Vec<Button>], card: Option<&Card>) {
+    pub(super) async fn edit(
+        &self,
+        who: &Who,
+        chat: i64,
+        message: i64,
+        text: &str,
+        rows: &[Vec<Button>],
+        card: Option<&Card>,
+    ) {
         if let Err(e) = self.tg.edit_card(chat, message, text, rows).await {
             warn!("editing a card failed: {e}");
         }
@@ -291,7 +319,7 @@ impl Bridge {
             .take(super::commands::SESSIONS_SHOWN)
             .map(|s| s.id)
             .collect();
-        if ids.len() < 2 {
+        if ids.is_empty() {
             self.reply(chat, reply_to, &text).await;
             return Ok(());
         }
@@ -393,6 +421,72 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
+            (Card::Sessions { items }, 'x') => {
+                let list = self.sessions_inner(who, "").await?;
+                let rows = close_list_buttons(&items);
+                let text = format!("{list}\n\nWhich session do you want to close?");
+                self.edit(who, chat, message, &text, &rows, Some(&Card::CloseList { items }))
+                    .await;
+                Ok(())
+            }
+            (Card::CloseList { items }, 'k') => {
+                let Some(id) = items.get(n) else {
+                    return self.stale(who, chat, message, stale).await;
+                };
+                let label = self.session_label(id).await;
+                let text = format!(
+                    "Close {label}?\n\nIt stops its running turn and drops its waiting prompts. The session is \
+                     archived, not deleted: its history stays in OpenCode."
+                );
+                let rows = vec![vec![
+                    button("✅ Yes, close it", "c:y:0".into()),
+                    button("Cancel", "c:y:1".into()),
+                ]];
+                self.edit(
+                    who,
+                    chat,
+                    message,
+                    &text,
+                    &rows,
+                    Some(&Card::CloseConfirm { session: id.clone() }),
+                )
+                .await;
+                Ok(())
+            }
+            (Card::CloseConfirm { session }, 'y') => {
+                let text = if n == 0 {
+                    self.close_session(who, &session).await?
+                } else {
+                    "Cancelled. Nothing was closed.".into()
+                };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
+            (Card::Mode { session } | Card::ModeConfirm { session }, 'o')
+                if self.current_session(who).ok().as_deref() != Some(session.as_str()) =>
+            {
+                // The person moved to another session or project since this card was sent.
+                self.stale(who, chat, message, stale).await
+            }
+            (Card::Mode { session }, 'o') => {
+                if n == 1 {
+                    let (text, rows) = self.confirm_card(who, &session).await;
+                    self.edit(who, chat, message, &text, &rows, Some(&Card::ModeConfirm { session }))
+                        .await;
+                } else {
+                    let text = self.switch_mode(who, &session, false).await?;
+                    self.edit(who, chat, message, &text, &[], None).await;
+                }
+                Ok(())
+            }
+            (Card::ModeConfirm { session }, 'o') => {
+                let text = match n {
+                    2 => self.switch_mode(who, &session, true).await?,
+                    _ => "Cancelled. The session stays as it was.".into(),
+                };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
             _ => self.stale(who, chat, message, stale).await,
         }
     }
@@ -487,8 +581,9 @@ mod tests {
         );
         let ids: Vec<String> = (0..7).map(|i| format!("ses_{i}")).collect();
         let (rows, _) = session_buttons(&ids, "ses_5");
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[1][0], ("✅ 6".into(), "c:s:5".into()));
+        assert_eq!(rows[2][0], ("✖ Close a session…".into(), "c:x:0".into()));
     }
 
     #[test]
