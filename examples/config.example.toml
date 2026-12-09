@@ -68,6 +68,9 @@ btw_during_turn = true
 # How many sessions may run a turn at the same time. Each session still runs
 # its prompts one at a time, in order; /spawn starts another session.
 max_parallel = 3
+# Seconds a running turn may show no progress (no new text, no tool starting or finishing)
+# before the bot sends one warning that suggests /stop. 0 turns it off.
+silence_alert_secs = 300
 
 # Session permission rules, applied on top of the agent's own rules.
 # Nobody can answer an "ask" from Telegram, so restrictions are hard denies.

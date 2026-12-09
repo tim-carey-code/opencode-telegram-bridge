@@ -57,6 +57,7 @@ mod cards;
 mod close;
 mod commands;
 mod mode;
+mod silence;
 
 pub struct Bridge {
     cfg: Config,
@@ -1231,17 +1232,42 @@ impl Bridge {
     async fn wait_for_turn(&self, p: &Prompt, session: &str) -> TurnResult {
         let mut attempt = 0;
         let mut idle_polls = 0u32;
-        loop {
+        let limit = self.cfg.opencode.silence_alert_secs;
+        let mut silence = silence::Silence::new(
+            (limit > 0).then(|| Duration::from_secs(limit)),
+            std::time::Instant::now(),
+        );
+        let mut alert: Option<i64> = None;
+        // With the alert on, wake often enough to notice a stall; otherwise wait long.
+        let poll = Duration::from_secs(if limit > 0 { (limit / 3).clamp(1, 20) } else { 300 });
+        let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
-                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await?
-                    && let Some(r) = opencode::turn_result(&after)
+                let after = self.oc.messages_after(session, &p.oc_message_id).await?;
+                if let Some(after) = &after
+                    && let Some(r) = opencode::turn_result(after)
                 {
                     return Ok(Some(r));
                 }
+                let print = after.as_deref().map_or(0, silence::fingerprint);
+                match silence.observe(print, std::time::Instant::now()) {
+                    silence::Step::Alert(quiet) => {
+                        alert = self
+                            .tg
+                            .send_plain(p.chat_id, &silence::alert_text(quiet), Some(p.tg_message_id))
+                            .await
+                            .ok();
+                    }
+                    silence::Step::Resumed => {
+                        if let Some(id) = alert.take() {
+                            let _ = self.tg.delete_message(p.chat_id, id).await;
+                        }
+                    }
+                    silence::Step::Nothing => {}
+                }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
-                    // Long wait; a timeout just means "still running".
-                    match self.oc.wait_idle(session, Duration::from_secs(300)).await {
+                    // A timeout just means "still running".
+                    match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
                         Err(opencode::Error::Transport(_)) => {}
                         Err(e) => return Err(e),
@@ -1259,10 +1285,10 @@ impl Bridge {
             }
             .await;
             match step {
-                Ok(Some(r)) => return r,
+                Ok(Some(r)) => break r,
                 Ok(None) => attempt = 0,
                 Err(e) if e.is_not_found() => {
-                    return TurnResult {
+                    break TurnResult {
                         outcome: "failed".into(),
                         text: String::new(),
                         error: Some(format!("the session or prompt disappeared from OpenCode ({e})")),
@@ -1273,7 +1299,12 @@ impl Bridge {
                     backoff(&mut attempt).await;
                 }
             }
+        };
+        // The turn is over, so a stall warning is out of date.
+        if let Some(id) = alert.take() {
+            let _ = self.tg.delete_message(p.chat_id, id).await;
         }
+        result
     }
 }
 
