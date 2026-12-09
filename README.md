@@ -24,7 +24,8 @@ dedicated, persistent session pinned to a configured project directory.
 | `/queue` | Lists the running prompt and the waiting ones, numbered. |
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
 | `/retry` | Queues the last finished prompt again. |
-| `/models [filter]` | Lists the models OpenCode has available, grouped by provider, with the current one marked ✅. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
+| `/models [filter]` | Lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
+| `/sessions [n]` | Lists this project's Telegram sessions (newest activity first, current one ✅) or switches to session `n` when idle. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. |
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Shows or sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |

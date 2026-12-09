@@ -112,6 +112,33 @@ pub struct SessionInfo {
     pub model: Option<SessionModel>,
 }
 
+/// One entry of `GET /api/session`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: Option<String>,
+    pub time: SessionTimes,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionTimes {
+    pub updated: f64,
+}
+
+impl SessionSummary {
+    /// Sessions this bridge created carry `metadata.createdBy`. Others (from the TUI, say) may use a
+    /// write-capable agent, so the bridge never switches to them.
+    pub fn is_from_bridge(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get("createdBy"))
+            .and_then(Value::as_str)
+            == Some("opencode-telegram")
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionModel {
     pub id: String,
@@ -271,14 +298,12 @@ impl Client {
         &self,
         dir: &str,
         id: &str,
-        title: &str,
         agent: &str,
         model: Option<&ModelRef>,
         permissions: &[PermissionRule],
     ) -> Result<SessionInfo, Error> {
         let mut body = json!({
             "id": id,
-            "title": title,
             "agent": agent,
             "location": { "directory": dir },
             "permissions": permissions,
@@ -293,6 +318,30 @@ impl Client {
         }
         let req = self.request(reqwest::Method::POST, "/api/session").json(&body);
         Ok(self.json::<R>(req, Self::SHORT).await?.data)
+    }
+
+    /// `GET /api/session`: root sessions in `dir` that this bridge created, most recently updated first.
+    pub async fn list_sessions(&self, dir: &str) -> Result<Vec<SessionSummary>, Error> {
+        #[derive(Deserialize)]
+        struct R {
+            data: Vec<SessionSummary>,
+        }
+        let req = self.request(reqwest::Method::GET, "/api/session").query(&[
+            ("directory", dir),
+            ("order", "desc"),
+            ("limit", "50"),
+            ("parentID", "null"),
+            ("archived", "false"),
+        ]);
+        let mut list: Vec<SessionSummary> = self
+            .json::<R>(req, Self::SHORT)
+            .await?
+            .data
+            .into_iter()
+            .filter(SessionSummary::is_from_bridge)
+            .collect();
+        list.sort_by(|a, b| b.time.updated.total_cmp(&a.time.updated));
+        Ok(list)
     }
 
     pub async fn get_session(&self, session: &str) -> Result<SessionInfo, Error> {

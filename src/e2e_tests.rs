@@ -464,7 +464,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
     };
     let listed = send(118, "/models").await;
     assert!(
-        listed.starts_with("anthropic:\n")
+        listed.starts_with("anthropic (API key, billed per token):\n")
             && listed.contains("claude-sonnet-5-5 (Claude Sonnet 5.5)")
             && listed.contains("claude-haiku-5-5 (Claude Haiku 5.5)")
             && listed.ends_with("Switch with /model <name>, for example /model haiku."),
@@ -615,4 +615,59 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
         "one shared queue, mention stripped"
     );
     worker.abort();
+}
+
+#[tokio::test]
+async fn sessions_lists_bridge_sessions_and_switches_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.sqlite3");
+    let (bridge, tg, oc, _fake) = setup(&db).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_tui", "title": "From the TUI", "time": {"created": 1, "updated": 3}, "metadata": {}},
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "time": {"created": 1, "updated": 2}, "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    let send = async |id: i64, text: &str| {
+        bridge
+            .handle_update(update(id, USER, USER, "private", text))
+            .await
+            .unwrap();
+        sent_texts(&tg).await.last().unwrap().clone()
+    };
+    let listed = send(300, "/sessions").await;
+    assert!(
+        listed.contains("1. (untitled) ✅") && listed.contains("2. Old work") && !listed.contains("TUI"),
+        "{listed}"
+    );
+    let get = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/session" && r.method.as_str() == "GET")
+        .unwrap();
+    let query = get.url.query().unwrap_or("");
+    assert!(
+        query.contains("parentID=null") && query.contains("directory="),
+        "{query}"
+    );
+
+    assert!(send(301, "/sessions 9").await.starts_with("There is no session"));
+    assert_eq!(send(302, "/sessions 1").await, "Already on that session.");
+    send(303, "queued prompt").await;
+    assert!(send(304, "/sessions 2").await.starts_with("Not switching"));
+    let s = Store::open(&db).unwrap();
+    for p in s.pending().unwrap() {
+        s.finish(p.id, crate::store::State::Done, None).unwrap();
+    }
+    assert_eq!(send(305, "/sessions 2").await, "Switched to session: Old work");
+    assert_eq!(s.get(store::KEY_SESSION).unwrap().as_deref(), Some("ses_old"));
 }

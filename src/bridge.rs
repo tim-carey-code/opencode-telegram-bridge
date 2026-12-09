@@ -27,6 +27,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
     ("new", "Start a fresh session (only when idle)"),
+    ("sessions", "List this project's sessions, or switch: /sessions <n>"),
     ("help", "What this bot can do"),
 ];
 
@@ -44,7 +45,8 @@ mention the bot, or reply to one of its messages.\n\n\
 /effort [level|default] - show or set reasoning effort\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
-/new - start a fresh session (only when idle and the queue is empty)";
+/new - start a fresh session (only when idle and the queue is empty)\n\
+/sessions [n] - list this project's sessions, or switch to session n (only when idle)";
 
 mod commands;
 
@@ -70,6 +72,7 @@ enum Command<'a> {
     Retry,
     Model(&'a str),
     Models(&'a str),
+    Sessions(&'a str),
     Effort(&'a str),
     Compact,
     Project(&'a str),
@@ -99,6 +102,7 @@ fn parse_command(text: &str) -> Command<'_> {
         "retry" => Command::Retry,
         "model" => Command::Model(args),
         "models" => Command::Models(args),
+        "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
@@ -409,7 +413,7 @@ impl Bridge {
         let model = self.wanted_model()?;
         let info = self
             .oc
-            .create_session(dir, &id, "Telegram", &o.agent, model.as_ref(), &o.permissions)
+            .create_session(dir, &id, &o.agent, model.as_ref(), &o.permissions)
             .await
             .context("cannot create OpenCode session")?;
         info!(session = %info.id, "created OpenCode session");
@@ -577,6 +581,10 @@ impl Bridge {
             }
             Command::Model(arg) => {
                 let text = self.model_cmd(arg).await;
+                self.reply(chat, mid, &text).await;
+            }
+            Command::Sessions(arg) => {
+                let text = self.sessions_cmd(arg).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Models(arg) => {
