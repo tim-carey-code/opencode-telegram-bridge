@@ -167,7 +167,7 @@ fn file_checks(config_path: &Path, _cfg: &Config, env: &dyn CredentialSource) ->
     use std::os::unix::fs::PermissionsExt;
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(text) = std::fs::read_to_string(config_path)
-        && let Ok(v) = text.parse::<toml::Value>()
+        && let Ok(v) = toml::from_str::<toml::Value>(&text)
     {
         let home = env.env("HOME").map(PathBuf::from);
         for (table, key) in [("telegram", "token_file"), ("opencode", "password_file")] {
@@ -482,5 +482,32 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(by_name(&f, "credential files").level, Level::Warn);
         assert!(f.iter().all(|x| x.name != "Telegram bot"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_file_named_in_the_config_is_checked_for_loose_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "123:abc").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[telegram]\nallowed_user_id = 5\ntoken_file = \"{}\"\n[opencode]\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                token.display(),
+                proj.display(),
+                dir.path().join("q.sqlite3").display()
+            ),
+        )
+        .unwrap();
+        let f = diagnose(&cfg, &Env(vec![("PATH", String::new())])).await;
+        let c = by_name(&f, "credential files");
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.detail.contains("token"), "{c:?}");
     }
 }
