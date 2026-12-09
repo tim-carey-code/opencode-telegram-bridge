@@ -154,7 +154,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `/dashboard`, `/queue`) and `/stop` run in their own task. Anything that queues a prompt or changes state stays on the
   loop, so messages keep their order.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
-  allowed chats before anything happens, and handled off the poll loop. Button data is `c:<action>:<index>` into
+  allowed chats before anything happens, and handled off the poll loop, except taps that switch the project or session (`c:j`,
+  `c:s`), which run on it so a prompt sent right after lands where the tap switched to. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and

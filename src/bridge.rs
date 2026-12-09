@@ -811,7 +811,17 @@ impl Bridge {
 
     pub async fn handle_update(self: &Arc<Self>, update: Update) -> Result<()> {
         if let Some(cq) = update.callback_query {
-            // Off the poll loop, so a slow tap never holds up other messages.
+            // A tap that switches the project or the session stays on the poll loop, like `/project` and
+            // `/sessions <n>`: a prompt that arrives right after it must go to where the tap switched to.
+            if cq
+                .data
+                .as_deref()
+                .is_some_and(|d| d.starts_with("c:j:") || d.starts_with("c:s:"))
+            {
+                self.handle_callback(cq).await;
+                return Ok(());
+            }
+            // Others run off the poll loop, so a slow tap never holds up other messages.
             let this = Arc::clone(self);
             tokio::spawn(async move { this.handle_callback(cq).await });
             return Ok(());

@@ -575,8 +575,9 @@ impl Config {
             }
             if dir == project_dir {
                 projects[0].0 = name.clone();
-            } else if projects.iter().any(|(n, _)| n == name) {
-                bail!("duplicate project name {name:?}");
+            } else if projects.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                // Names are matched without regard to case (`/project app`), so `App` and `app` would collide.
+                bail!("duplicate project name {name:?} (names that differ only in case count as the same)");
             } else {
                 projects.push((name.clone(), dir));
             }
@@ -836,6 +837,14 @@ mod tests {
         [opencode]
         project_dir = "/srv/project"
     "#;
+
+    #[test]
+    fn project_names_that_differ_only_in_case_are_refused() {
+        let e = env(&[(BOT_TOKEN_ENV, "123:abc"), ("HOME", "/home/u")]);
+        let text = format!("{MINIMAL}\n[opencode.projects]\nApp = \"/srv/a\"\napp = \"/srv/b\"\n");
+        let err = Config::parse(&text, &e).unwrap_err().to_string();
+        assert!(err.contains("duplicate project name"), "{err}");
+    }
 
     #[test]
     fn minimal_config_uses_defaults() {

@@ -664,7 +664,16 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
         .handle_update(tap(131, USER, USER, card_id, "c:j:1"))
         .await
         .unwrap();
-    until(async || s.get(crate::store::KEY_PROJECT).unwrap().as_deref() == Some("/srv/other")).await;
+    // The switch is done when the tap has been handled, so a prompt sent right after goes to the new project.
+    assert_eq!(s.get(crate::store::KEY_PROJECT).unwrap().as_deref(), Some("/srv/other"));
+    send(132, "right after the tap").await;
+    let now = s.get(crate::store::KEY_SESSION).unwrap();
+    let queued = s.pending().unwrap();
+    assert_eq!(
+        queued.last().unwrap().session_id,
+        now,
+        "the prompt is bound to the new project's session"
+    );
 }
 
 #[tokio::test]
