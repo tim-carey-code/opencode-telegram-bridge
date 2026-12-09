@@ -364,8 +364,12 @@ can relax that, per person and never by name in the code:
   level) makes their new sessions start in build mode instead of plan. Schedules always start read-only, and so do
   sessions started from a GitHub issue, except the next point.
 - `build_issues_from = ["your-github-login"]` under `[opencode]` makes `/spawn #N` start in build mode, and ask the
-  model to do the work rather than propose it, when the issue was opened by one of those GitHub logins. Issues by
-  anyone else still start read-only, because their text could try to steer a model that can edit and run commands.
+  model to do the work rather than propose it, when the issue was opened by one of those GitHub logins, that account
+  has a role in the repository, and nobody else has edited its title or body (people with write access on GitHub can
+  edit anyone's issue). Otherwise it starts read-only and the reply says why, because the text could try to steer a
+  model that can edit and run commands. The reply shows the start of the issue so you can `/stop` it. List only
+  yourself, and remember that issues filed by scripts or agents using your `gh` login count as yours; text you pasted
+  into an issue from someone else runs too.
 - `external_dirs = ["/path/to/worktrees"]` (under `[opencode]` for you, or per admin, who then need `build = "full"`)
   lets their build sessions work in those folders as well, for example a folder of git worktrees. Plain absolute
   folders only, no wildcards.

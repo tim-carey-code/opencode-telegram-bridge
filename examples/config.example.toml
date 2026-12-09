@@ -95,7 +95,8 @@ progress_after_secs = 10
 # [[telegram.users]] (`start_in_build`, `external_dirs`; extra folders need build = "full").
 # owner_starts_in_build = false
 # external_dirs = ["/home/YOU/Projects/worktrees"]
-# GitHub logins whose issues `/spawn #N` starts in build mode (doing the work, not planning it). Owner only.
+# GitHub logins whose issues `/spawn #N` starts in build mode (doing the work, not planning it). Owner only, and
+# only when nobody else edited the issue. List only yourself; remove a login if that account is renamed.
 # build_issues_from = ["your-github-login"]
 
 # Other projects /project can switch between, by name. project_dir above is

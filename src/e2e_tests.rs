@@ -2725,6 +2725,98 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
     assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /spawn #"));
 }
 
+/// A stub `gh` in `dir` that answers the issue GraphQL query with `issue` (and `gh issue view` with the same issue).
+fn fake_gh(dir: &std::path::Path, issue: &Value) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let data = dir.join("issue.json");
+    std::fs::write(&data, issue.to_string()).unwrap();
+    let bin = dir.join("fake-gh");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"api graphql\"|\"issue view\") cat '{}' ;;\n  *) echo unexpected >&2; exit 1 ;;\nesac\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin.to_string_lossy().into_owned()
+}
+
+fn gql_issue(author: &str, editors: &[&str]) -> Value {
+    json!({
+        "number": 7, "title": "Add crowd swells", "body": "Make the crowd louder on big plays.", "url": "https://example.com/7",
+        "authorAssociation": "OWNER", "author": {"login": author},
+        "userContentEdits": {"totalCount": editors.len(), "nodes": editors.iter().map(|e| json!({"editor": {"login": e}})).collect::<Vec<_>>()},
+        "timelineItems": {"totalCount": 0, "nodes": []}
+    })
+}
+
+#[tokio::test]
+async fn a_listed_authors_issue_starts_in_build_and_becomes_current_and_an_edited_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    std::fs::create_dir(&proj).unwrap();
+    let proj_s = proj.to_string_lossy().into_owned();
+    let extra = "build_issues_from = [\"Tim\"]";
+
+    // Written wholly by the listed author: build, exactly the owner's build rules, "do the work", now current.
+    let (bridge, tg, oc, _fake) = setup_in(&dir.path().join("ib1.sqlite3"), "", extra, &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &["tim"])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    let body = created_session(&oc).await;
+    assert_eq!(body["agent"], "build");
+    assert_eq!(
+        serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap(),
+        body["permissions"],
+        "exactly the owner's build rules"
+    );
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        ack.contains("build mode") && ack.contains("Make the crowd louder"),
+        "{ack}"
+    );
+    let spawned = body["id"].as_str().unwrap().to_string();
+    let s = Store::open(&dir.path().join("ib1.sqlite3")).unwrap();
+    assert_eq!(
+        s.get(crate::store::KEY_SESSION).unwrap().as_deref(),
+        Some(spawned.as_str())
+    );
+    let seed = s.pending().unwrap().remove(0);
+    assert_eq!(seed.session_id.as_deref(), Some(spawned.as_str()));
+    assert!(
+        seed.text.contains("do the work") && seed.text.contains("don't read the issue's comments"),
+        "{}",
+        seed.text
+    );
+
+    // Someone else edited it: plan, and the reply says why.
+    let (bridge, tg, oc, _fake) = setup_in(&dir.path().join("ib2.sqlite3"), "", extra, &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &["nick", "tim"])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    assert_eq!(created_session(&oc).await["agent"], "plan");
+    let ack = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(ack.contains("plan mode, because it was edited by nick"), "{ack}");
+
+    // Not listed in the config at all: plan, through the plain issue read.
+    let (bridge, _tg, oc, _fake) = setup_in(&dir.path().join("ib3.sqlite3"), "", "", &proj_s).await;
+    bridge.set_gh(&fake_gh(dir.path(), &gql_issue("tim", &[])));
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "/spawn #7"))
+        .await
+        .unwrap();
+    assert_eq!(created_session(&oc).await["agent"], "plan");
+}
+
 #[tokio::test]
 async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
     let dir = tempfile::tempdir().unwrap();

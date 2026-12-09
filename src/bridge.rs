@@ -101,6 +101,8 @@ pub struct Bridge {
     session_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When this process started, for `/status`.
     started: std::time::Instant,
+    /// Another GitHub CLI to run for issues instead of `gh` (a stub script in tests).
+    gh: std::sync::OnceLock<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,7 +361,19 @@ impl Bridge {
             bot: std::sync::OnceLock::new(),
             session_locks: Default::default(),
             started: std::time::Instant::now(),
+            gh: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// The GitHub CLI used for issues.
+    fn gh(&self) -> &str {
+        self.gh.get().map_or("gh", String::as_str)
+    }
+
+    /// Use a stub `gh` (tests only).
+    #[cfg(test)]
+    pub fn set_gh(&self, bin: &str) {
+        let _ = self.gh.set(bin.to_string());
     }
 
     /// Check the bot token and the OpenCode connection, and make sure the session exists.
