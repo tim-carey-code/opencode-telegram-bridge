@@ -83,6 +83,10 @@ progress_after_secs = 10
 # Delete the bot's "Queued. Nothing ahead of it." notice once the answer has been delivered, so chats stay
 # tidy. The answer itself and your own messages are never deleted. false keeps the notices.
 # delete_acks = true
+# In group chats, answers longer than this many characters are sent as their first paragraphs plus the whole
+# answer as a file (answer.md), so a long reply doesn't flood the group. 0 turns it off. Private chats always get
+# the whole answer. At most 3000.
+# group_reply_max_chars = 1500
 
 # Session permission rules: leave unset. The built-in list denies everything, then allows back only reading
 # (not .env files), grep, glob and todowrite. A custom `[[opencode.permissions]]` list replaces it entirely and
