@@ -24,6 +24,8 @@ struct FakeOpenCode {
     held: Mutex<Vec<String>>,
     /// Each session's agent and permission rules, as set by `/agent` and `PATCH` (absent: plan, no rules).
     sessions: Mutex<std::collections::HashMap<String, (String, Value)>>,
+    /// The project folder every session reports as its location.
+    project_dir: Mutex<String>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -40,7 +42,10 @@ impl Respond for SessionState {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
-        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1}}))
+        let dir = self.0.project_dir.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(
+            json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
+        )
     }
 }
 
@@ -141,9 +146,19 @@ async fn setup_full(
     tg_extra: &str,
     extra: &str,
 ) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
+    setup_in(db, tg_extra, extra, "/srv/p").await
+}
+
+async fn setup_in(
+    db: &std::path::Path,
+    tg_extra: &str,
+    extra: &str,
+    project_dir: &str,
+) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
     let tg = MockServer::start().await;
     let oc = MockServer::start().await;
     let fake = Arc::new(FakeOpenCode::default());
+    *fake.project_dir.lock().unwrap() = project_dir.to_string();
 
     let ok = |v: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
     Mock::given(path("/bot123:test-token/getMe"))
@@ -221,7 +236,7 @@ async fn setup_full(
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"/srv/p\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
         oc.uri(),
         db.display()
@@ -2254,4 +2269,108 @@ async fn a_digest_that_could_not_be_sent_is_retried_and_not_counted_twice() {
     assert_eq!(store.get("digest_last").unwrap(), Some(slot.to_string()));
     assert_eq!(store.get("digest_cover").unwrap(), Some(later.to_string()));
     assert!(sent_texts(&tg).await.last().unwrap().starts_with("☀️ Morning digest"));
+}
+
+#[tokio::test]
+async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (proj, remote) = (dir.path().join("proj"), dir.path().join("remote.git"));
+    std::fs::create_dir(&proj).unwrap();
+    let git = |d: &std::path::Path, a: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(a)
+            .current_dir(d)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{a:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
+    git(&proj, &["init"]);
+    git(&proj, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    std::fs::write(proj.join("a.txt"), "1").unwrap();
+    git(&proj, &["add", "-A"]);
+    git(&proj, &["commit", "-m", "first"]);
+    git(&proj, &["push", "origin", "main"]);
+    // What the agent leaves behind: a new folder with a normal file and a secret, and an edit.
+    std::fs::create_dir(proj.join("newdir")).unwrap();
+    std::fs::write(proj.join("newdir/b.txt"), "2").unwrap();
+    std::fs::write(proj.join("newdir/.env"), "KEY=1").unwrap();
+    std::fs::write(proj.join("a.txt"), "edited").unwrap();
+
+    let db = dir.path().join("pr1.sqlite3");
+    let (bridge, tg, oc, fake) = setup_in(&db, "", "", proj.to_str().unwrap()).await;
+    bridge.startup_checks().await.unwrap();
+    for archived in ["false", "true"] {
+        Mock::given(method("GET"))
+            .and(path("/api/session"))
+            .and(wiremock::matchers::query_param("archived", archived))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": []})))
+            .mount(&oc)
+            .await;
+    }
+    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full)).unwrap();
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("build".into(), build));
+    bridge
+        .handle_update(update(1, USER, USER, "private", "make the change"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&tg).await.iter().any(|t| t.contains("would be committed"))).await;
+    until(async || Store::open(&db).unwrap().pending().unwrap().is_empty()).await;
+    worker.abort();
+    let card = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.contains("would be committed"))
+        .unwrap();
+    assert!(
+        card.contains("modified a.txt") && card.contains("added newdir/b.txt"),
+        "{card}"
+    );
+    assert!(card.contains("look secret") && card.contains("newdir/.env"), "{card}");
+    let card_id = 1000
+        + sent_texts(&tg)
+            .await
+            .iter()
+            .position(|t| t.contains("would be committed"))
+            .unwrap() as i64;
+    // Two taps at the same moment: one pull request attempt.
+    let (a, b) = tokio::join!(
+        bridge.handle_update(tap(5, USER, USER, card_id, "c:p:0")),
+        bridge.handle_update(tap(6, USER, USER, card_id, "c:p:0"))
+    );
+    a.unwrap();
+    b.unwrap();
+    until(async || {
+        bodies(&tg, "/editMessageText")
+            .await
+            .iter()
+            .any(|b| b["text"].as_str().unwrap_or("").contains("was pushed"))
+    })
+    .await;
+    let branches = git(
+        &remote,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/telegram/"],
+    );
+    assert_eq!(branches.lines().count(), 1, "{branches}");
+    let branch = branches.trim();
+    let tree = git(&remote, &["ls-tree", "-r", "--name-only", branch]);
+    assert!(tree.contains("newdir/b.txt") && tree.contains("a.txt"), "{tree}");
+    assert!(!tree.contains(".env"), "{tree}");
+    // The working folder is exactly as the agent left it.
+    assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "edited");
+    assert!(proj.join("newdir/.env").exists());
 }
