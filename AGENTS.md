@@ -29,6 +29,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
+| `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
@@ -44,6 +45,12 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
   a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
   before resubmitting. Don't generate a new ID for an existing prompt.
+- **Save the answer before sending it.** When a turn ends, its final text is stored under the prompt
+  (`answer:{id}`, `src/bridge/deliver.rs`) before anything goes to Telegram, and the number of pieces sent is kept in
+  `answer_sent:{id}`. After a restart an active prompt with a saved answer is not run or waited for again;
+  delivery resumes at the first unsent piece (at most the one piece in flight can repeat). A piece that fails four
+  times ends the prompt as failed, so a dead chat can't stall its session. Chunking (`Client::markdown_chunks`) must
+  stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
