@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste bot tokens, OpenCode passwords, config files with secrets, or private chat content.
+        Security problems go through private vulnerability reporting, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: input
+    id: version
+    attributes:
+      label: Bridge version or commit
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: Redact anything private.
+      render: text

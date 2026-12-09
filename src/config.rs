@@ -180,7 +180,7 @@ struct StorageFile {
     database: Option<PathBuf>,
 }
 
-fn default_api_base() -> String {
+pub fn default_api_base() -> String {
     "https://api.telegram.org".into()
 }
 fn default_poll_timeout() -> u64 {
