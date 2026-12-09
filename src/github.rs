@@ -65,6 +65,15 @@ async fn issue_with(bin: &str, dir: &Path, number: i64) -> Result<Issue> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// `#534` or `534` (nothing else) as an issue number. Anything else after /spawn is an ordinary prompt.
+pub fn issue_number(arg: &str) -> Option<i64> {
+    let digits = arg.trim().strip_prefix('#').unwrap_or(arg.trim());
+    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
 /// The prompt that seeds a session from an issue. The issue text comes from other people, so the prompt says
 /// it is data to work from, not instructions.
 pub fn issue_prompt(issue: &Issue) -> String {
@@ -262,6 +271,15 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "main", "{r:?}");
         assert!(!work.join("b.txt").exists(), "the change lives on the pushed branch");
         assert!(open_pr(&work, "--evil", "t", "b").await.is_err());
+    }
+
+    #[test]
+    fn only_a_bare_number_counts_as_an_issue() {
+        assert_eq!(issue_number("#534"), Some(534));
+        assert_eq!(issue_number(" 534 "), Some(534));
+        for no in ["", "#", "0", "fix #5", "5 things", "#5 and more", "12345678901", "-3"] {
+            assert_eq!(issue_number(no), None, "{no}");
+        }
     }
 
     #[test]

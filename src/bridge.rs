@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, ModelRef};
+use crate::github;
 use crate::opencode::{self, TurnResult};
 use crate::store::{self, Prompt, State, Store};
 use crate::telegram::{self, Update};
@@ -27,8 +28,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mode", "Plan (read-only) or build: /mode [plan|build]"),
     ("compact", "Summarise the session's history to keep it small"),
     ("project", "Show or switch the project: /project <name>"),
-    ("spawn", "Run a prompt in a new session, alongside the others"),
-    ("issue", "Start a session on a GitHub issue: /issue 12"),
+    ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
     (
@@ -56,8 +56,7 @@ mention the bot, or reply to one of its messages.\n\n\
 /mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it\n\
 /compact - summarise the session's history\n\
 /project [name] - show or switch the project (only when idle)\n\
-/spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
-/issue <number> - start a new session on a GitHub issue of this project (owner only)\n\
+/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
 /sessions [n] - list this project's sessions, or switch to session n\n\
 /schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
@@ -887,6 +886,12 @@ impl Bridge {
                 }
             }
             Command::Spawn("") => self.reply_only(chat, mid, "Usage: /spawn <prompt>").await,
+            Command::Spawn(prompt) if github::issue_number(prompt).is_some() => {
+                let text = self.issue_cmd(who, update_id, chat, msg.message_id, prompt).await?;
+                if let Some(text) = text {
+                    self.reply_only(chat, mid, &text).await;
+                }
+            }
             Command::Spawn(prompt) => {
                 let dir = self.current_dir(who)?;
                 // The session ID is derived from the update, so a redelivered update reuses it.

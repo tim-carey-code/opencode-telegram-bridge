@@ -2129,5 +2129,5 @@ async fn only_the_owner_can_start_a_session_from_an_issue() {
         .handle_update(update(2, USER, USER, "private", "/issue abc"))
         .await
         .unwrap();
-    assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /issue"));
+    assert!(sent_texts(&tg).await.last().unwrap().starts_with("Usage: /spawn #"));
 }

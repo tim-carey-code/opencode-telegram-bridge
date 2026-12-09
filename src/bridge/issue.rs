@@ -25,7 +25,7 @@ impl Bridge {
             .ok()
             .filter(|n| *n > 0)
         else {
-            return Ok(Some("Usage: /issue <number>, for example /issue 12".into()));
+            return Ok(Some("Usage: /spawn #12 (a GitHub issue number)".into()));
         };
         let dir = self.current_dir(who)?;
         let issue = match github::issue(std::path::Path::new(&dir), number).await {
