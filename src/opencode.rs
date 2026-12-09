@@ -401,17 +401,27 @@ impl Client {
 
     /// `POST /api/session/{id}/prompt`. The message `id` makes the call idempotent.
     /// `delivery: queue` never steers into a turn that is already running.
-    pub async fn prompt(&self, session: &str, message_id: &str, text: &str) -> Result<(), Error> {
-        let body = json!({
+    /// `files` are `PromptInput.FileAttachment` objects (see `attachments::Attachment::to_prompt_file`).
+    pub async fn prompt(&self, session: &str, message_id: &str, text: &str, files: &[Value]) -> Result<(), Error> {
+        let mut body = json!({
             "id": message_id,
             "text": text,
             "delivery": "queue",
             "metadata": { "source": "telegram" },
         });
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
         let req = self
             .request(reqwest::Method::POST, &format!("/api/session/{session}/prompt"))
             .json(&body);
-        self.send(req, Self::SHORT).await.map(|_| ())
+        // OpenCode decodes and resizes images before it answers.
+        let timeout = if files.is_empty() {
+            Self::SHORT
+        } else {
+            Duration::from_secs(120)
+        };
+        self.send(req, timeout).await.map(|_| ())
     }
 
     /// `GET /api/session/{id}/message/{messageID}`; `None` when the message isn't in history (yet).

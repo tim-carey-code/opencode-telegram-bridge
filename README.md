@@ -17,6 +17,7 @@ dedicated, persistent session pinned to a configured project directory.
 | --- | --- |
 | `/ask <prompt>` | Same as plain text; the reliable way to prompt the bot in a group. |
 | Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
+| Photo or file | Sent to the session with its caption as the prompt (see [Photos and files](#photos-and-files)). An album becomes one prompt. |
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
 | `/spawn <prompt>` | Runs the prompt in a brand-new session, alongside the others (see *Parallel sessions*). |
 | Reply to a bot message | Continues the session that message came from, even if another session is current. |
@@ -45,6 +46,40 @@ Each running session uses your model quota at the same time.
 
 Only the owner can use the buttons, in the private chat or an allowed group. A card stops working once used; send
 the command again for a fresh one.
+
+## Photos and files
+
+Send a photo, an album or a file, with or without a caption, and it goes to the session with the caption as the
+prompt. In a group, put the @mention or `/ask` in the caption, or send it as a reply to the bot; for an album, the
+mention on any one part is enough. A reply to one of the bot's answers continues that answer's session, as with text.
+
+| Accepted | Limit |
+| --- | --- |
+| Photos and images: JPEG, PNG, WebP, GIF | 10 MB each |
+| PDFs | 10 MB each |
+| UTF-8 text files (code, Markdown, CSV, JSON, logs, …) | 256 KB each |
+| Per message (an album holds up to 10) | 10 files, 20 MB together |
+
+The type is decided from the file's bytes, never from its name or the type Telegram reports, so a program named
+`notes.txt` is refused. Everything else is refused too: voice messages, audio, video, stickers, GIF animations,
+archives, Office documents and executables. When anything in a message is refused, **nothing** from it is queued,
+and the bot answers with the reason for each file. Captions that start with another command (`/status`, `/spawn`, …)
+are refused as well.
+
+How files reach the session:
+
+- Only the owner and admins can send them, in the same chats where they may send text. Files from anyone else, or
+  not meant for the bot, are never downloaded.
+- The bridge downloads each file, checks it, and stores it in its own SQLite database (in your state folder,
+  `chmod 600`), together with the prompt, before saying "Queued". The database may not be inside a project folder;
+  the bridge refuses to start if it is. No file is written anywhere else, and the file's name is only a label.
+- The worker sends the files to OpenCode inline, as `data:` URLs in the prompt's `files`, so the session never
+  reads them from disk. That is why they work in read-only plan sessions and for admins fenced to their project:
+  no file permission is involved, and nothing is ever run.
+- OpenCode hands images and PDFs to the model as attachments and text files as text. If the session's model
+  can't read images or PDFs, OpenCode tells the model so and it says so in its answer.
+- Files stay in OpenCode's session history (like any prompt) and are sent to the model provider. The bridge deletes
+  its own copy 7 days after the prompt ends; until then `/retry` sends the same files again.
 
 ## Sharing the bot
 
@@ -176,6 +211,7 @@ Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
 | Reconcile after restart | `GET /api/session/{id}/message/{msgID}` before resubmitting |
 | `/stop` | `POST /api/session/{id}/interrupt` |
 | `/btw` | `POST /api/session/{id}/generate` |
+| Photos and files | Telegram `getFile` and the file download, then `files: [{uri: "data:…;base64,…", name}]` in the prompt |
 
 The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny everything
 (`* * deny`) and then allow only `read` (not `.env` files), `grep`, `glob` and `todowrite`. That also blocks session

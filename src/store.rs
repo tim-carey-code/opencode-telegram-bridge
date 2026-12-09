@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::attachments::Attachment;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Queued,
@@ -74,6 +76,24 @@ pub struct Counts {
     pub waiting: u64,
 }
 
+/// One photo or file message, kept until its prompt is built. Album parts share a `group_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPart {
+    pub update_id: i64,
+    pub group_key: String,
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub tg_message_id: i64,
+    pub reply_to: Option<i64>,
+    /// The caption as accepted for the bot; `None` when this part was not itself meant for the bot
+    /// (an album part without the @mention in a group).
+    pub text: Option<String>,
+    /// The Telegram file reference, as JSON (see `bridge::media`).
+    pub file: String,
+    /// When the group may be built: a moment after its newest part, so the rest of an album can arrive.
+    pub ready_at: i64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -103,6 +123,27 @@ CREATE TABLE IF NOT EXISTS replies (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (chat_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+    prompt_id INTEGER NOT NULL,
+    idx       INTEGER NOT NULL,
+    name      TEXT    NOT NULL,
+    mime      TEXT    NOT NULL,
+    data      BLOB,
+    PRIMARY KEY (prompt_id, idx)
+);
+CREATE TABLE IF NOT EXISTS media_parts (
+    update_id     INTEGER PRIMARY KEY,
+    group_key     TEXT    NOT NULL,
+    chat_id       INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    tg_message_id INTEGER NOT NULL,
+    reply_to      INTEGER,
+    text          TEXT,
+    file          TEXT    NOT NULL,
+    ready_at      INTEGER NOT NULL,
+    done          INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS media_parts_open ON media_parts(done, group_key);
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -123,7 +164,7 @@ pub fn session_key(dir: &str) -> String {
     format!("session:{dir}")
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -138,7 +179,23 @@ impl Store {
             std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("cannot open queue database {}", path.display()))?;
-        Self::init(conn)
+        let store = Self::init(conn)?;
+        // It holds prompts and the files sent with them: readable by this user only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = path.as_os_str().to_owned();
+                p.push(suffix);
+                if let Ok(meta) = std::fs::symlink_metadata(&p)
+                    && meta.is_file()
+                {
+                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+                        .with_context(|| format!("cannot restrict {}", std::path::Path::new(&p).display()))?;
+                }
+            }
+        }
+        Ok(store)
     }
 
     #[cfg(test)]
@@ -185,6 +242,23 @@ impl Store {
         session_id: &str,
         user_id: i64,
     ) -> Result<Enqueued> {
+        self.enqueue_with_files(update_id, chat_id, tg_message_id, text, session_id, user_id, &[], None)
+    }
+
+    /// [`Self::enqueue`] with files, stored in the same transaction as the prompt. `group` names the
+    /// media parts the prompt was built from; they are marked done in that transaction too.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_with_files(
+        &self,
+        update_id: i64,
+        chat_id: i64,
+        tg_message_id: i64,
+        text: &str,
+        session_id: &str,
+        user_id: i64,
+        files: &[Attachment],
+        group: Option<&str>,
+    ) -> Result<Enqueued> {
         self.with(|conn| {
             let tx = conn.transaction()?;
             let now = now_ms();
@@ -200,6 +274,17 @@ impl Store {
                 [update_id],
                 row_to_prompt,
             )?;
+            if inserted == 1 {
+                for (i, f) in files.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO attachments (prompt_id, idx, name, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![prompt.id, i as i64, f.name, f.mime, f.data],
+                    )?;
+                }
+            }
+            if let Some(g) = group {
+                tx.execute("UPDATE media_parts SET done = 1 WHERE group_key = ?1", [g])?;
+            }
             let ahead: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM prompts WHERE state IN ('queued','active') AND id < ?1 AND session_id IS ?2",
                 params![prompt.id, prompt.session_id],
@@ -211,6 +296,108 @@ impl Store {
                 ahead: ahead as u64,
                 duplicate: inserted == 0,
             })
+        })
+    }
+
+    /// A prompt's files in order: empty when it has none, `None` when they were already deleted.
+    pub fn attachments(&self, prompt_id: i64) -> Result<Option<Vec<Attachment>>> {
+        let rows: Vec<(String, String, Option<Vec<u8>>)> = self.with(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT name, mime, data FROM attachments WHERE prompt_id = ?1 ORDER BY idx")?;
+            stmt.query_map([prompt_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        })?;
+        let mut out = Vec::new();
+        for (name, mime, data) in rows {
+            let (Some(data), Some(mime)) = (data, crate::attachments::stored_mime(&mime)) else {
+                return Ok(None);
+            };
+            out.push(Attachment { name, mime, data });
+        }
+        Ok(Some(out))
+    }
+
+    /// Keep a photo or file message until its group is built (once per Telegram update).
+    /// Pushes back the group's `ready_at`, so every part waits for the newest one.
+    pub fn stash_media(&self, part: &MediaPart) -> Result<()> {
+        self.with(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO media_parts
+                   (update_id, group_key, chat_id, user_id, tg_message_id, reply_to, text, file, ready_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    part.update_id,
+                    part.group_key,
+                    part.chat_id,
+                    part.user_id,
+                    part.tg_message_id,
+                    part.reply_to,
+                    part.text,
+                    part.file,
+                    part.ready_at
+                ],
+            )?;
+            tx.execute(
+                "UPDATE media_parts SET ready_at = MAX(ready_at, ?2) WHERE group_key = ?1 AND done = 0",
+                params![part.group_key, part.ready_at],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Groups of media parts whose wait is over (all of them with `all`), each in arrival order.
+    pub fn ready_media(&self, now: i64, all: bool) -> Result<Vec<Vec<MediaPart>>> {
+        let parts: Vec<MediaPart> = self.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT update_id, group_key, chat_id, user_id, tg_message_id, reply_to, text, file, ready_at
+                   FROM media_parts WHERE done = 0 ORDER BY update_id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(MediaPart {
+                    update_id: r.get(0)?,
+                    group_key: r.get(1)?,
+                    chat_id: r.get(2)?,
+                    user_id: r.get(3)?,
+                    tg_message_id: r.get(4)?,
+                    reply_to: r.get(5)?,
+                    text: r.get(6)?,
+                    file: r.get(7)?,
+                    ready_at: r.get(8)?,
+                })
+            })?
+            .collect()
+        })?;
+        let mut groups: Vec<Vec<MediaPart>> = Vec::new();
+        for p in parts {
+            match groups.iter_mut().find(|g| g[0].group_key == p.group_key) {
+                Some(g) => g.push(p),
+                None => groups.push(vec![p]),
+            }
+        }
+        groups.retain(|g| all || g.iter().all(|p| p.ready_at <= now));
+        Ok(groups)
+    }
+
+    /// Mark a group of media parts handled without a prompt (refused, or not meant for the bot).
+    pub fn finish_media(&self, group: &str) -> Result<()> {
+        self.with(|conn| {
+            conn.execute("UPDATE media_parts SET done = 1 WHERE group_key = ?1", [group])
+                .map(|_| ())
+        })
+    }
+
+    /// Delete the files of prompts that ended before `cutoff` (ms), and handled media parts. Their names
+    /// stay, so `/retry` can say the files are gone.
+    pub fn prune_files(&self, cutoff: i64) -> Result<()> {
+        self.with(|conn| {
+            conn.execute(
+                "UPDATE attachments SET data = NULL WHERE data IS NOT NULL AND prompt_id IN
+                   (SELECT id FROM prompts WHERE state IN ('done','failed','cancelled') AND updated_at < ?1)",
+                [cutoff],
+            )?;
+            conn.execute("DELETE FROM media_parts WHERE done = 1 AND ready_at < ?1", [cutoff])
+                .map(|_| ())
         })
     }
 

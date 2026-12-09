@@ -1645,3 +1645,6 @@ async fn an_admin_cannot_close_someone_elses_session() {
         .any(|r| r.method.as_str() == "PATCH" && r.url.path() == "/api/session/ses_owner");
     assert!(!patched);
 }
+
+/// Photos and files.
+mod media;

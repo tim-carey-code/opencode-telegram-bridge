@@ -292,9 +292,19 @@ impl Bridge {
             Some(s) => s,
             None => self.current_session(who)?,
         };
-        let q = self
-            .store
-            .enqueue(update_id, chat, tg_message_id, &last.text, &session, who.id)?;
+        let Some(files) = self.store.attachments(last.id)? else {
+            return Ok("Can't retry that prompt: the files sent with it were deleted after 7 days.".into());
+        };
+        let q = self.store.enqueue_with_files(
+            update_id,
+            chat,
+            tg_message_id,
+            &last.text,
+            &session,
+            who.id,
+            &files,
+            None,
+        )?;
         self.wake.notify_one();
         let place = match q.ahead {
             0 => "Nothing ahead of it.".to_string(),

@@ -81,6 +81,88 @@ pub struct Message {
     pub text: Option<String>,
     /// The message this one replies to (only its sender is read).
     pub reply_to_message: Option<Box<RepliedTo>>,
+    /// Text sent with a photo or file.
+    pub caption: Option<String>,
+    /// Set on each message of an album; the parts arrive as separate updates.
+    pub media_group_id: Option<String>,
+    /// A photo, in several sizes (smallest first).
+    pub photo: Option<Vec<PhotoSize>>,
+    pub document: Option<Document>,
+    /// Kinds of media the bridge refuses. Only their presence matters.
+    #[serde(flatten)]
+    pub unsupported: UnsupportedMedia,
+}
+
+impl Message {
+    /// Whether the message carries a photo or file the bridge may accept.
+    pub fn has_attachment(&self) -> bool {
+        self.photo.is_some() || self.document.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UnsupportedMedia {
+    // A GIF arrives as `animation` plus a `document`; it is refused as an animation.
+    animation: Option<serde::de::IgnoredAny>,
+    audio: Option<serde::de::IgnoredAny>,
+    video: Option<serde::de::IgnoredAny>,
+    video_note: Option<serde::de::IgnoredAny>,
+    voice: Option<serde::de::IgnoredAny>,
+    sticker: Option<serde::de::IgnoredAny>,
+    contact: Option<serde::de::IgnoredAny>,
+    location: Option<serde::de::IgnoredAny>,
+    poll: Option<serde::de::IgnoredAny>,
+}
+
+impl UnsupportedMedia {
+    /// A short name for the refused kind, if the message has one.
+    pub fn kind(&self) -> Option<&'static str> {
+        [
+            (self.animation.is_some(), "animations (GIFs)"),
+            (self.audio.is_some(), "audio files"),
+            (self.video.is_some(), "videos"),
+            (self.video_note.is_some(), "video messages"),
+            (self.voice.is_some(), "voice messages"),
+            (self.sticker.is_some(), "stickers"),
+            (self.contact.is_some(), "contacts"),
+            (self.location.is_some(), "locations"),
+            (self.poll.is_some(), "polls"),
+        ]
+        .into_iter()
+        .find_map(|(present, name)| present.then_some(name))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct PhotoSize {
+    pub file_id: String,
+    pub width: i64,
+    pub height: i64,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct Document {
+    pub file_id: String,
+    /// The sender's name for the file. Never used as a path.
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileInfo {
+    file_path: Option<String>,
+    file_size: Option<u64>,
+}
+
+/// Why a file could not be fetched from Telegram.
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    #[error("it is larger than {0} bytes")]
+    TooLarge(u64),
+    #[error(transparent)]
+    Telegram(#[from] Error),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -347,6 +429,58 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Download a file by its `file_id` (`getFile`, then the file URL), refusing anything over `max` bytes
+    /// without reading it all. Bots can download files up to 20 MB.
+    pub async fn download(&self, file_id: &str, max: u64) -> Result<Vec<u8>, DownloadError> {
+        let info: FileInfo = self
+            .call("getFile", json!({ "file_id": file_id }), Duration::from_secs(20))
+            .await?;
+        if info.file_size.is_some_and(|n| n > max) {
+            return Err(DownloadError::TooLarge(max));
+        }
+        // Telegram's own relative path, such as `photos/file_3.jpg`. Checked anyway, since it goes into a URL.
+        let path = info.file_path.unwrap_or_default();
+        let safe = !path.is_empty()
+            && !path.starts_with('/')
+            && !path.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+        if !safe {
+            return Err(Error::Api {
+                code: 0,
+                description: "Telegram returned no usable file path".into(),
+                retry_after: None,
+            }
+            .into());
+        }
+        let url = format!("{}/file/bot{}/{}", self.api_base, self.token.expose(), path);
+        let mut resp = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(transport)?;
+        if !resp.status().is_success() {
+            return Err(Error::Api {
+                code: i64::from(resp.status().as_u16()),
+                description: "file download failed".into(),
+                retry_after: None,
+            }
+            .into());
+        }
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err(DownloadError::TooLarge(max));
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+            if (data.len() + chunk.len()) as u64 > max {
+                return Err(DownloadError::TooLarge(max));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
     }
 
     pub async fn send_typing(&self, chat_id: i64) {
