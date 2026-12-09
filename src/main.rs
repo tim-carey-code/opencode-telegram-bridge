@@ -2,6 +2,7 @@
 
 mod bridge;
 mod config;
+mod markdown;
 mod opencode;
 mod store;
 mod telegram;

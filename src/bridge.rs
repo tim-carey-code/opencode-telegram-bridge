@@ -341,7 +341,7 @@ impl Bridge {
                 let question = question.to_string();
                 tokio::spawn(async move {
                     let text = this.btw(&question, chat).await;
-                    this.reply(chat, mid, &text).await;
+                    this.reply_markdown(chat, mid, &text).await;
                 });
             }
             Command::Help => self.reply(chat, mid, HELP).await,
@@ -351,6 +351,13 @@ impl Bridge {
             }
         }
         Ok(())
+    }
+
+    /// Send model output, rendering its Markdown.
+    async fn reply_markdown(&self, chat: i64, reply_to: Option<i64>, text: &str) {
+        if let Err(e) = self.tg.send_markdown(chat, text, reply_to).await {
+            error!("sending a Telegram message failed: {e}");
+        }
     }
 
     async fn reply(&self, chat: i64, reply_to: Option<i64>, text: &str) {
@@ -475,7 +482,7 @@ impl Bridge {
         self.tg.send_typing(p.chat_id).await;
         let result = self.wait_for_turn(&p, &session).await;
         let text = format_reply(&result);
-        self.reply(p.chat_id, Some(p.tg_message_id), &text).await;
+        self.reply_markdown(p.chat_id, Some(p.tg_message_id), &text).await;
         let state = if result.outcome == "failed" {
             State::Failed
         } else {

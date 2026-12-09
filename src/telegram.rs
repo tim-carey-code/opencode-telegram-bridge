@@ -6,9 +6,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::{Secret, TelegramConfig};
+use crate::markdown;
 
 /// Telegram's limit for one text message, in UTF-16 code units.
 pub const MAX_MESSAGE_LEN: usize = 4096;
+/// Markdown source per message, leaving room for the HTML tags it renders to.
+const MARKDOWN_CHUNK_LEN: usize = 3500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -161,36 +164,72 @@ impl Client {
     /// Send plain text (no parse mode), split into Telegram-sized messages.
     /// Retries on flood control.
     pub async fn send_text(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), Error> {
-        let chunks = split_message(text, MAX_MESSAGE_LEN);
+        for (i, chunk) in split_message(text, MAX_MESSAGE_LEN).iter().enumerate() {
+            let body = self.message_body(chat_id, chunk, if i == 0 { reply_to } else { None });
+            self.send_with_retry(body).await?;
+        }
+        Ok(())
+    }
+
+    /// Send Markdown (as a model writes it) rendered as Telegram HTML, split into
+    /// Telegram-sized messages. A chunk Telegram refuses to parse, or that grows
+    /// past the limit once rendered, is sent as plain text instead.
+    pub async fn send_markdown(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<(), Error> {
+        let chunks = markdown::balance_fences(split_message(text, MARKDOWN_CHUNK_LEN));
         for (i, chunk) in chunks.iter().enumerate() {
-            let mut body =
-                json!({ "chat_id": chat_id, "text": chunk, "link_preview_options": { "is_disabled": true } });
-            if i == 0
-                && let Some(id) = reply_to
-            {
-                body["reply_parameters"] = json!({ "message_id": id, "allow_sending_without_reply": true });
-            }
-            let mut attempts = 0;
-            loop {
-                attempts += 1;
-                match self
-                    .call::<Value>("sendMessage", body.clone(), Duration::from_secs(30))
-                    .await
-                {
-                    Ok(_) => break,
+            let reply_to = if i == 0 { reply_to } else { None };
+            let html = markdown::to_telegram_html(chunk);
+            if !html.trim().is_empty() && utf16_len(&html) <= MAX_MESSAGE_LEN {
+                let mut body = self.message_body(chat_id, &html, reply_to);
+                body["parse_mode"] = json!("HTML");
+                match self.send_with_retry(body).await {
+                    Ok(()) => continue,
                     Err(Error::Api {
-                        retry_after: Some(s), ..
-                    }) if attempts < 5 => {
-                        tokio::time::sleep(Duration::from_secs(s.min(60))).await;
-                    }
-                    Err(Error::Transport(_)) if attempts < 5 => {
-                        tokio::time::sleep(Duration::from_secs(2 * attempts)).await;
+                        code: 400, description, ..
+                    }) => {
+                        tracing::warn!(
+                            "Telegram refused the formatted reply ({description}); sending it as plain text"
+                        );
                     }
                     Err(e) => return Err(e),
                 }
             }
+            for (j, part) in split_message(chunk, MAX_MESSAGE_LEN).iter().enumerate() {
+                let body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
+                self.send_with_retry(body).await?;
+            }
         }
         Ok(())
+    }
+
+    fn message_body(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Value {
+        let mut body = json!({ "chat_id": chat_id, "text": text, "link_preview_options": { "is_disabled": true } });
+        if let Some(id) = reply_to {
+            body["reply_parameters"] = json!({ "message_id": id, "allow_sending_without_reply": true });
+        }
+        body
+    }
+
+    async fn send_with_retry(&self, body: Value) -> Result<(), Error> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self
+                .call::<Value>("sendMessage", body.clone(), Duration::from_secs(30))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(Error::Api {
+                    retry_after: Some(s), ..
+                }) if attempts < 5 => {
+                    tokio::time::sleep(Duration::from_secs(s.min(60))).await;
+                }
+                Err(Error::Transport(_)) if attempts < 5 => {
+                    tokio::time::sleep(Duration::from_secs(2 * attempts)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub async fn send_typing(&self, chat_id: i64) {
