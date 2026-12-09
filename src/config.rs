@@ -67,6 +67,9 @@ struct TelegramFile {
     #[serde(default = "default_poll_timeout")]
     poll_timeout_secs: u64,
     token_file: Option<PathBuf>,
+    /// Group chats (negative IDs) where the allowed user may also use the bot.
+    #[serde(default)]
+    allowed_chat_ids: Vec<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +158,7 @@ pub struct Config {
 pub struct TelegramConfig {
     pub token: Secret,
     pub allowed_user_id: i64,
+    pub allowed_chat_ids: Vec<i64>,
     pub api_base: String,
     pub poll_timeout_secs: u64,
 }
@@ -285,6 +289,9 @@ impl Config {
         if file.telegram.allowed_user_id <= 0 {
             bail!("telegram.allowed_user_id must be your positive numeric Telegram user ID");
         }
+        if let Some(id) = file.telegram.allowed_chat_ids.iter().find(|id| **id >= 0) {
+            bail!("telegram.allowed_chat_ids holds group chat IDs, which are negative (got {id})");
+        }
         if !(1..=50).contains(&file.telegram.poll_timeout_secs) {
             bail!("telegram.poll_timeout_secs must be between 1 and 50");
         }
@@ -355,6 +362,7 @@ impl Config {
             telegram: TelegramConfig {
                 token,
                 allowed_user_id: file.telegram.allowed_user_id,
+                allowed_chat_ids: file.telegram.allowed_chat_ids,
                 api_base: file.telegram.api_base.trim_end_matches('/').to_string(),
                 poll_timeout_secs: file.telegram.poll_timeout_secs,
             },
@@ -490,6 +498,19 @@ mod tests {
             cfg.opencode.projects,
             vec![("project".to_string(), PathBuf::from("/srv/project"))]
         );
+    }
+
+    #[test]
+    fn group_chat_ids_must_be_negative() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let text = MINIMAL.replace(
+            "allowed_user_id = 42",
+            "allowed_user_id = 42\nallowed_chat_ids = [-1001234]",
+        );
+        assert_eq!(Config::parse(&text, &e).unwrap().telegram.allowed_chat_ids, [-1001234]);
+        let text = MINIMAL.replace("allowed_user_id = 42", "allowed_user_id = 42\nallowed_chat_ids = [5]");
+        assert!(Config::parse(&text, &e).unwrap_err().to_string().contains("negative"));
+        assert!(Config::parse(MINIMAL, &e).unwrap().telegram.allowed_chat_ids.is_empty());
     }
 
     #[test]

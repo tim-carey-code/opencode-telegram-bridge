@@ -6,6 +6,10 @@
 # Your numeric Telegram user ID (ask @userinfobot). Only this user, in a private
 # chat with the bot, is accepted. Everything else is ignored.
 allowed_user_id = 123456789
+# Group chats where you can also use the bot (negative IDs). It still accepts
+# only your messages there, and only commands, @mentions and replies to it.
+# Send a message in the group and look for its chat_id in the bridge log.
+# allowed_chat_ids = [-1001234567890]
 # Long-polling timeout in seconds (1-50).
 poll_timeout_secs = 30
 # Optional: read the bot token from this file instead of a systemd credential

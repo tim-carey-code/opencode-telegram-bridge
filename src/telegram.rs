@@ -59,6 +59,13 @@ pub struct Message {
     pub from: Option<User>,
     pub chat: Chat,
     pub text: Option<String>,
+    /// The message this one replies to (only its sender is read).
+    pub reply_to_message: Option<Box<RepliedTo>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RepliedTo {
+    pub from: Option<User>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
