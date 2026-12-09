@@ -57,6 +57,7 @@ mod cards;
 mod close;
 mod commands;
 mod mode;
+mod progress;
 
 pub struct Bridge {
     cfg: Config,
@@ -1231,17 +1232,26 @@ impl Bridge {
     async fn wait_for_turn(&self, p: &Prompt, session: &str) -> TurnResult {
         let mut attempt = 0;
         let mut idle_polls = 0u32;
-        loop {
+        let secs = self.cfg.opencode.progress_after_secs;
+        let mut progress = progress::Progress::new(
+            (secs > 0).then(|| Duration::from_secs(secs)),
+            p.chat_id,
+            p.tg_message_id,
+        );
+        // With progress on, wake every few seconds to refresh it; otherwise wait long.
+        let poll = Duration::from_secs(if secs > 0 { 4 } else { 300 });
+        let result = loop {
             let step: Result<Option<TurnResult>, opencode::Error> = async {
-                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await?
-                    && let Some(r) = opencode::turn_result(&after)
-                {
-                    return Ok(Some(r));
+                if let Some(after) = self.oc.messages_after(session, &p.oc_message_id).await? {
+                    if let Some(r) = opencode::turn_result(&after) {
+                        return Ok(Some(r));
+                    }
+                    progress.update(&self.tg, &after).await;
                 }
                 if self.oc.is_running(session).await? {
                     idle_polls = 0;
-                    // Long wait; a timeout just means "still running".
-                    match self.oc.wait_idle(session, Duration::from_secs(300)).await {
+                    // A timeout just means "still running".
+                    match self.oc.wait_idle(session, poll).await {
                         Ok(()) => {}
                         Err(opencode::Error::Transport(_)) => {}
                         Err(e) => return Err(e),
@@ -1259,10 +1269,10 @@ impl Bridge {
             }
             .await;
             match step {
-                Ok(Some(r)) => return r,
+                Ok(Some(r)) => break r,
                 Ok(None) => attempt = 0,
                 Err(e) if e.is_not_found() => {
-                    return TurnResult {
+                    break TurnResult {
                         outcome: "failed".into(),
                         text: String::new(),
                         error: Some(format!("the session or prompt disappeared from OpenCode ({e})")),
@@ -1273,7 +1283,9 @@ impl Bridge {
                     backoff(&mut attempt).await;
                 }
             }
-        }
+        };
+        progress.finish(&self.tg).await;
+        result
     }
 }
 
