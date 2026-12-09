@@ -4,6 +4,7 @@ mod bridge;
 mod config;
 mod markdown;
 mod opencode;
+mod schedule;
 mod store;
 mod telegram;
 

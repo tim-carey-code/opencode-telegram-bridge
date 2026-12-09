@@ -31,6 +31,8 @@ dedicated, persistent session pinned to a configured project directory.
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Without a level, a card with a button per level. Otherwise sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/mode [plan\|build]` | Switches the current session between read-only **plan** (the default, and what every new session starts in) and **build**. Build asks for a confirmation tap first. `/mode` shows buttons, `/mode build` goes straight to the confirmation, and `/status` and `/sessions` show which sessions are in build. See [Build mode](#build-mode). |
+| `/schedule in 30m\|every 2h\|daily 09:00 <prompt>` | Owner only. Runs the prompt later or repeatedly (times are UTC; repeats are at least 5 minutes apart; at most 10 schedules). Each schedule has its own read-only plan session in the project it was created in, and answers come back as a reply to the `/schedule` message. If the bot was off, a due schedule runs once, not once per missed slot, and a run is skipped while the previous one is still waiting or running. |
+| `/schedules`, `/unschedule <n>` | List the schedules, or remove one (its session and history are kept). |
 | `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
 | `/project [name]` | Lists the configured projects or switches to one. Each project keeps its own session. |
 

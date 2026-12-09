@@ -30,6 +30,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("spawn", "Run a prompt in a new session, alongside the others"),
     ("new", "Start a fresh session"),
     ("sessions", "List this project's sessions, or switch: /sessions <n>"),
+    (
+        "schedule",
+        "Run a prompt later or repeatedly: /schedule daily 09:00 <prompt>",
+    ),
+    ("schedules", "List scheduled prompts"),
+    ("unschedule", "Remove a schedule: /unschedule <n>"),
     ("help", "What this bot can do"),
 ];
 
@@ -50,13 +56,16 @@ mention the bot, or reply to one of its messages.\n\n\
 /project [name] - show or switch the project (only when idle)\n\
 /spawn <prompt> - run a prompt in a new session, in parallel with the others\n\
 /new - start a fresh session for your next prompts\n\
-/sessions [n] - list this project's sessions, or switch to session n\n\n\
+/sessions [n] - list this project's sessions, or switch to session n\n\
+/schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
+/schedules, /unschedule <n> - list or remove schedules\n\n\
 Reply to one of the bot's answers to continue that answer's session.";
 
 mod cards;
 mod close;
 mod commands;
 mod mode;
+mod schedule;
 
 pub struct Bridge {
     cfg: Config,
@@ -86,6 +95,9 @@ enum Command<'a> {
     Models(&'a str),
     Sessions(&'a str),
     Effort(&'a str),
+    Schedule(&'a str),
+    Schedules,
+    Unschedule(&'a str),
     Mode(&'a str),
     Compact,
     Project(&'a str),
@@ -118,6 +130,9 @@ fn parse_command(text: &str) -> Command<'_> {
         "models" => Command::Models(args),
         "sessions" | "session" => Command::Sessions(args),
         "effort" => Command::Effort(args),
+        "schedule" => Command::Schedule(args),
+        "schedules" => Command::Schedules,
+        "unschedule" => Command::Unschedule(args),
         "mode" => Command::Mode(args),
         "compact" => Command::Compact,
         "project" => Command::Project(args),
@@ -257,6 +272,12 @@ fn new_session_id() -> String {
 }
 
 /// An error for a chat message: its cause chain, cut short so it always fits in one message.
+fn schedule_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 fn short_error(e: &anyhow::Error) -> String {
     let text = format!("That failed: {e:#}");
     if text.chars().count() <= 600 {
@@ -728,7 +749,12 @@ impl Bridge {
         let mid = Some(msg.message_id);
         let command = parse_command(text);
         if !who.is_owner()
-            && let Command::Project(_) | Command::New | Command::Spawn(_) = command
+            && let Command::Project(_)
+            | Command::New
+            | Command::Spawn(_)
+            | Command::Schedule(_)
+            | Command::Schedules
+            | Command::Unschedule(_) = command
         {
             self.reply_only(chat, mid, "Only the bot's owner can use that command.")
                 .await;
@@ -869,6 +895,18 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Mode(arg) => self.mode_cmd(who, chat, mid, arg).await?,
+            Command::Schedule(args) => {
+                let text = self.schedule_cmd(who, chat, msg.message_id, args)?;
+                self.reply_only(chat, mid, &text).await;
+            }
+            Command::Schedules => {
+                let text = self.schedules_text(who)?;
+                self.reply_only(chat, mid, &text).await;
+            }
+            Command::Unschedule(arg) => {
+                let text = self.unschedule(who, arg)?;
+                self.reply_only(chat, mid, &text).await;
+            }
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
@@ -1063,6 +1101,9 @@ impl Bridge {
         let mut running: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut tasks: tokio::task::JoinSet<(String, Result<()>)> = tokio::task::JoinSet::new();
         loop {
+            if let Err(e) = self.run_due_schedules(schedule_now()).await {
+                warn!("running due schedules failed: {e:#}");
+            }
             for p in self.store.runnable()? {
                 if running.len() >= self.cfg.opencode.max_parallel {
                     break;

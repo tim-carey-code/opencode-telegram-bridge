@@ -31,6 +31,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
+| `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
+| `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` |
@@ -65,6 +67,11 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't
   be confined to a folder, so never give it to an admin without the owner's explicit decision. Don't add other ways
   to a write-capable agent.
+- **Schedules are owner-only and plan-only.** `/schedule`, `/schedules` and `/unschedule` are owner-only (checked in
+  `dispatch` next to `/project`). A schedule runs in its own session, ID prefix `SCHEDULE_SESSION_PREFIX`, which
+  `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
+  through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
+  crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
