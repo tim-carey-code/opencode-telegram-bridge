@@ -136,7 +136,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
 pub(super) const SESSIONS_SHOWN: usize = 10;
 
 /// "5m ago" style age of a millisecond timestamp.
-fn ago(now_ms: f64, then_ms: f64) -> String {
+pub(super) fn ago(now_ms: f64, then_ms: f64) -> String {
     let mins = ((now_ms - then_ms) / 60_000.0).max(0.0) as u64;
     match mins {
         0 => "just now".into(),
@@ -146,7 +146,7 @@ fn ago(now_ms: f64, then_ms: f64) -> String {
     }
 }
 
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)

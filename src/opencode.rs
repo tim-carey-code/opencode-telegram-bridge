@@ -168,6 +168,8 @@ pub struct SessionInfo {
     /// The session's own permission rules (applied after its agent's).
     #[serde(default)]
     pub permissions: Option<Vec<PermissionRule>>,
+    #[serde(default)]
+    pub time: Option<SessionTimes>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

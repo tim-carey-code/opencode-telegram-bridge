@@ -505,6 +505,17 @@ pub async fn open_pr(dir: &Path, files: &[Entry], branch: &str, title: &str, bod
     Ok(url.trim().to_string())
 }
 
+/// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
+pub async fn current_branch(dir: &Path) -> Option<String> {
+    let top = top_of(dir).await.ok()?;
+    let b = run("git", &top, &["rev-parse", "--abbrev-ref", "HEAD"], &[], false)
+        .await
+        .ok()?
+        .trim()
+        .to_string();
+    (!b.is_empty() && b != "HEAD").then_some(b)
+}
+
 /// The URL of an open pull request whose head is the checked-out branch, if there is one.
 pub async fn open_pr_of_current_branch(dir: &Path) -> Result<Option<String>> {
     let top = top_of(dir).await?;

@@ -99,6 +99,8 @@ pub struct Bridge {
     /// One lock per session, held while a prompt is handed over and while `/mode` switches it, so a switch
     /// can't land between the "is a turn running?" check and a prompt starting.
     session_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When this process started, for `/status`.
+    started: std::time::Instant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -356,6 +358,7 @@ impl Bridge {
             wake: Notify::new(),
             bot: std::sync::OnceLock::new(),
             session_locks: Default::default(),
+            started: std::time::Instant::now(),
         }))
     }
 
@@ -987,7 +990,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Status => {
-                let text = self.status_text(who).await?;
+                let text = self.status_text(who, msg.chat.kind == "private").await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Stop(arg) => {
@@ -1113,7 +1116,7 @@ impl Bridge {
         }
     }
 
-    async fn status_text(&self, who: &Who) -> Result<String> {
+    async fn status_text(&self, who: &Who, private: bool) -> Result<String> {
         let pending = self.visible_pending(who)?;
         let session = self.current_session(who)?;
         let running = match self.oc.is_running(&session).await {
@@ -1138,7 +1141,8 @@ impl Bridge {
             n => format!("{n} prompts waiting."),
         };
         let mode = self.mode_line(who, &session).await;
-        let mut text = format!("{turn} {waiting}\n{mode}");
+        let about = self.status_details(who, &session, running.is_some(), private).await;
+        let mut text = format!("{turn} {waiting}\n{mode}\n\n{about}");
         // Other sessions with work, in the order they started.
         let mut others: Vec<(String, bool, usize)> = Vec::new();
         for p in pending.iter().filter(|p| !mine(p)) {
@@ -1171,6 +1175,91 @@ impl Bridge {
             }
         }
         Ok(text)
+    }
+
+    /// The details under `/status`: who you are, the project, branch, session, model and the bridge itself. An admin
+    /// gets only their own project and session, and never a folder path. The folder path and the open PR are shown
+    /// only to the owner in their private chat: in a group everyone can read the answer.
+    async fn status_details(&self, who: &Who, session: &str, opencode_ok: bool, private: bool) -> String {
+        let full = who.is_owner() && private;
+        let dir = self.current_dir(who).unwrap_or_default();
+        let mut lines = Vec::new();
+        let role = match &who.guest {
+            None => "owner".to_string(),
+            Some(g) => match g.build {
+                crate::config::BuildLevel::None => format!("{} (admin, plan only)", g.name),
+                crate::config::BuildLevel::Edits => format!("{} (admin, build: edits)", g.name),
+                crate::config::BuildLevel::Full => format!("{} (admin, build: full)", g.name),
+            },
+        };
+        lines.push(format!("👤 You: {role}"));
+        let project = match &who.guest {
+            Some(g) => g.project.0.clone(),
+            None => {
+                let name = self
+                    .cfg
+                    .opencode
+                    .projects
+                    .iter()
+                    .find(|(_, d)| d.to_string_lossy() == dir)
+                    .map(|(n, _)| n.clone());
+                match (name, full) {
+                    (Some(n), true) => format!("{n} ({dir})"),
+                    (Some(n), false) => n,
+                    (None, true) => dir.clone(),
+                    (None, false) => "(not one of the named projects)".into(),
+                }
+            }
+        };
+        lines.push(format!("📁 Project: {project}"));
+        let path = std::path::Path::new(&dir);
+        if let Some(branch) = crate::github::current_branch(path).await {
+            let mut line = format!("🌿 Branch: {branch}");
+            // Asking GitHub is the owner's business (`gh` is logged in as them), and it is slow, so it is capped.
+            if full
+                && let Ok(Ok(Some(url))) =
+                    tokio::time::timeout(Duration::from_secs(5), crate::github::open_pr_of_current_branch(path)).await
+            {
+                line.push_str(&format!(" · open PR {url}"));
+            }
+            lines.push(line);
+        }
+        if opencode_ok && let Ok(info) = self.oc.get_session(session).await {
+            let title = info
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| "(untitled)".to_string(), commands::preview);
+            let short: String = session.chars().take(16).collect();
+            let mut line = format!("💬 Session: {title} [{short}]");
+            if let Some(t) = &info.time {
+                line.push_str(&format!(" · active {}", commands::ago(commands::now_ms(), t.updated)));
+            }
+            lines.push(line);
+        }
+        if opencode_ok && let Ok(Some(m)) = self.session_model(session, &dir).await {
+            let effort = self
+                .store
+                .get(&who.key(store::KEY_EFFORT))
+                .ok()
+                .flatten()
+                .or(m.variant.clone())
+                .unwrap_or_else(|| "default".into());
+            lines.push(format!("🧠 Model: {}/{} · effort {effort}", m.provider_id, m.id));
+        }
+        let up = self.started.elapsed().as_secs();
+        let uptime = match up {
+            0..=3599 => format!("{}m", up / 60),
+            3600..=86_399 => format!("{}h {}m", up / 3600, up % 3600 / 60),
+            _ => format!("{}d {}h", up / 86_400, up % 86_400 / 3600),
+        };
+        lines.push(format!(
+            "⚙️ Bridge v{}, up {uptime} · OpenCode {}",
+            env!("CARGO_PKG_VERSION"),
+            if opencode_ok { "connected" } else { "unreachable" }
+        ));
+        lines.join("\n")
     }
 
     async fn stop(&self, who: &Who, arg: &str, picked: Option<String>) -> Result<String> {
