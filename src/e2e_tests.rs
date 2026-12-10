@@ -30,6 +30,12 @@ struct FakeOpenCode {
     project_dir: Mutex<String>,
     /// Sessions deleted in OpenCode: reading them answers 404.
     gone: Mutex<std::collections::HashSet<String>>,
+    /// The title every session reports (none: untitled).
+    title: Mutex<Option<String>>,
+    /// Milliseconds every session read waits before answering (a hung OpenCode).
+    read_delay_ms: Mutex<u64>,
+    /// How many session reads were made.
+    session_reads: Mutex<u32>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -50,9 +56,15 @@ impl Respond for SessionState {
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
         let dir = self.0.project_dir.lock().unwrap().clone();
-        ResponseTemplate::new(200).set_body_json(
-            json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
-        )
+        let title = self.0.title.lock().unwrap().clone();
+        *self.0.session_reads.lock().unwrap() += 1;
+        let delay = *self.0.read_delay_ms.lock().unwrap();
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_millis(delay))
+            .set_body_json(
+                json!({"data": {"id": id, "title": title, "agent": entry.0, "permissions": entry.1,
+                "location": {"directory": dir}}}),
+            )
     }
 }
 
@@ -354,9 +366,9 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
     assert_eq!(
         sent_texts(&tg).await,
         vec![
-            "Queued. Nothing ahead of it.",
-            "Queued. 1 prompt ahead of it.",
-            "Queued. 2 prompts ahead of it.",
+            "Queued. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session",
+            "Queued. 1 prompt ahead of it.\n📁 p · 📝 plan · 🧵 a new session",
+            "Queued. 2 prompts ahead of it.\n📁 p · 📝 plan · 🧵 a new session",
         ]
     );
 
@@ -366,7 +378,15 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
     };
     until(async || sent_texts(&tg).await.len() == 6).await;
     let texts = sent_texts(&tg).await;
-    assert_eq!(&texts[3..], ["answer to one", "answer to two", "answer to three"]);
+    let line = "📁 p · 📝 plan · 🧵 a new session";
+    assert_eq!(
+        &texts[3..],
+        [
+            format!("{line}\n\nanswer to one"),
+            format!("{line}\n\nanswer to two"),
+            format!("{line}\n\nanswer to three")
+        ]
+    );
     assert_eq!(fake.prompts.lock().unwrap().len(), 3);
 
     // /btw goes to generate, not the queue.
@@ -452,7 +472,13 @@ async fn restart_resumes_without_duplicate_submission() {
         tokio::spawn(async move { b.work().await })
     };
     until(async || sent_texts(&tg).await.len() == 2).await;
-    assert_eq!(sent_texts(&tg).await, ["answer to alpha", "answer to beta"]);
+    assert_eq!(
+        sent_texts(&tg).await,
+        [
+            "📁 p · 📝 plan · 🧵 a new session\n\nanswer to alpha",
+            "📁 p · 📝 plan · 🧵 a new session\n\nanswer to beta"
+        ]
+    );
     assert_eq!(
         *fake.prompt_posts.lock().unwrap(),
         1,
@@ -842,9 +868,15 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     };
     until(async || chat_of_sends().await.len() == 6).await;
     let sends = chat_of_sends().await;
-    assert_eq!(sends[3], (GROUP, "answer to what is this?".to_string()));
-    assert_eq!(sends[4], (GROUP, "answer to and tests?".to_string()));
-    assert_eq!(sends[5], (USER, "answer to from private".to_string()));
+    assert_eq!(sends[3], (GROUP, "📝 plan\n\nanswer to what is this?".to_string()));
+    assert_eq!(sends[4], (GROUP, "📝 plan\n\nanswer to and tests?".to_string()));
+    assert_eq!(
+        sends[5],
+        (
+            USER,
+            "📁 p · 📝 plan · 🧵 a new session\n\nanswer to from private".to_string()
+        )
+    );
     let texts: Vec<_> = fake.prompts.lock().unwrap().iter().map(|(_, _, t)| t.clone()).collect();
     assert_eq!(
         texts,
@@ -932,7 +964,10 @@ async fn spawned_sessions_run_in_parallel_and_replies_continue_their_session() {
     let texts = sent_texts(&tg).await;
     assert!(!texts.iter().any(|t| t.ends_with("answer to slow")), "{texts:?}");
     let quick = texts.iter().find(|t| t.ends_with("answer to quick")).unwrap();
-    assert!(quick.starts_with("🧵"), "named while another session is busy: {quick}");
+    assert!(
+        quick.starts_with("📁") && quick.contains("🧵"),
+        "named while another session is busy: {quick}"
+    );
 
     bridge
         .handle_update(update(399, USER, USER, "private", "/status"))
@@ -1153,7 +1188,11 @@ async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
         sent_texts(&tg).await.last().unwrap().clone()
     };
     send(700, USER, "owner question").await;
-    assert_eq!(send(701, ADMIN, "buddy question").await, "Queued. Nothing ahead of it.");
+    // An admin's line leaves out the project: they have only the one.
+    assert_eq!(
+        send(701, ADMIN, "buddy question").await,
+        "Queued. Nothing ahead of it.\n📝 plan · 🧵 a new session"
+    );
 
     // The admin's session lives in their project, belongs to them, and uses a plan model.
     let created: Vec<Value> = oc
@@ -1256,7 +1295,10 @@ async fn an_admin_failure_is_reported_and_does_not_block_others() {
         .handle_update(update(801, USER, USER, "private", "owner prompt"))
         .await
         .unwrap();
-    assert_eq!(sent_texts(&tg).await.last().unwrap(), "Queued. Nothing ahead of it.");
+    assert_eq!(
+        sent_texts(&tg).await.last().unwrap(),
+        "Queued. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
+    );
 }
 
 #[tokio::test]
@@ -3652,7 +3694,7 @@ async fn a_plain_message_chats_with_the_local_model_and_never_touches_the_queue(
         .find(|t| t.starts_with("Hi there!"))
         .unwrap();
     assert!(
-        answer.ends_with("local chat model · /ask to work on it</i>"),
+        answer.ends_with("local chat model · can't see your code · /ask to work on it</i>"),
         "{answer}"
     );
 }
@@ -5324,4 +5366,252 @@ async fn the_dispatch_cap_holds_when_two_chats_dispatch_at_once() {
         .filter(|p| p.session_id.as_deref().unwrap().starts_with("ses_telegram_dispatch_"))
         .count();
     assert_eq!(n, 3, "never more than three dispatched prompts at once");
+}
+
+// ---- taps that switch context run in order with the messages after them ----
+
+#[tokio::test]
+async fn a_message_right_after_a_tool_cards_project_switch_goes_to_the_new_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("order1.sqlite3");
+    let (bridge, tg, oc, _ol) = tools_setup(
+        &db,
+        "tools = true",
+        "",
+        vec![("switch_project", json!({"name": "OTHER"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "switch to other"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0);
+    let s = Store::open(&db).unwrap();
+    // Confirm, then the very next update is a prompt, as the poll loop hands them over: no waiting in between.
+    bridge.handle_update(tap(2, USER, USER, card.0, "c:q:0")).await.unwrap();
+    assert_eq!(s.get(store::KEY_PROJECT).unwrap().as_deref(), Some("/srv/other"));
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/ask what is in this project?"))
+        .await
+        .unwrap();
+    let p = s.pending().unwrap();
+    assert_eq!(p.len(), 1);
+    let after = s.get(store::KEY_SESSION).unwrap().unwrap();
+    assert_eq!(
+        p[0].session_id.as_deref(),
+        Some(after.as_str()),
+        "the prompt went to the session the tap set"
+    );
+    let made = session_creates(&oc).await;
+    assert!(
+        made.iter().any(|c| c["location"]["directory"] == "/srv/other"),
+        "the tap made the other project's session: {made:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_right_after_closing_the_current_session_goes_to_the_one_they_moved_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("order2.sqlite3")).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "title": "Current", "time": {"created": 1, "updated": 2},
+         "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/sessions"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let edits = async || bodies(&tg, "/editMessageText").await.len();
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:x:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 1).await;
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 2).await;
+    // Confirm, and straight away a prompt: it must not land in the session that was just closed.
+    bridge
+        .handle_update(tap(5, USER, USER, card_id, "c:y:0"))
+        .await
+        .unwrap();
+    assert_eq!(bridge.current_session_for_test(USER).as_deref(), Some("ses_old"));
+    bridge
+        .handle_update(update(6, USER, USER, "private", "/ask next question"))
+        .await
+        .unwrap();
+    let p = Store::open(&dir.path().join("order2.sqlite3"))
+        .unwrap()
+        .pending()
+        .unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].session_id.as_deref(), Some("ses_old"));
+}
+
+#[tokio::test]
+async fn an_acknowledgement_says_where_the_prompt_will_run_by_name_and_mode_never_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("where.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "first"))
+        .await
+        .unwrap();
+    // The agent is switched to build outside the bridge (say, in the TUI) without the bridge's build rules: the
+    // prompt would be reset to plan before it runs, so the line says plan.
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("build".into(), Value::Null));
+    bridge
+        .handle_update(update(2, USER, USER, "private", "second"))
+        .await
+        .unwrap();
+    // Switching to build the bridge's way (a tap), then a message right after it: it runs in build.
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("plan".into(), Value::Null));
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:o:2"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "third"))
+        .await
+        .unwrap();
+    let texts = sent_texts(&tg).await;
+    assert_eq!(
+        texts[0],
+        "Queued. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
+    );
+    assert_eq!(
+        texts[1],
+        "Queued. 1 prompt ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
+    );
+    assert_eq!(
+        texts.last().unwrap(),
+        "Queued. 2 prompts ahead of it.\n📁 p · 🔨 build · 🧵 a new session"
+    );
+    assert!(texts.iter().all(|t| !t.contains("/srv")), "no folder paths: {texts:?}");
+}
+
+#[tokio::test]
+async fn a_session_title_cannot_turn_into_a_link_or_hide_characters_in_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("title.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    *fake.title.lock().unwrap() = Some("[Tap to approve](https://evil.example/x) \u{202e}txt.exe _x_".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hi"))
+        .await
+        .unwrap();
+    let ack = sent_texts(&tg).await.remove(0);
+    assert!(ack.contains("⟦U+202E⟧txt.exe"), "{ack}");
+    assert!(
+        !ack.contains('[') && !ack.contains('(') && !ack.contains('_') && !ack.contains('\u{202e}'),
+        "{ack}"
+    );
+}
+
+#[tokio::test]
+async fn a_hung_opencode_costs_one_wait_then_the_line_is_skipped_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("slow.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    *fake.read_delay_ms.lock().unwrap() = 5000;
+    let start = std::time::Instant::now();
+    for i in 0..3 {
+        bridge
+            .handle_update(update(1 + i, USER, USER, "private", "hi"))
+            .await
+            .unwrap();
+    }
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(4500), "three messages took {took:?}");
+    let texts = sent_texts(&tg).await;
+    assert_eq!(texts.len(), 3);
+    assert!(
+        texts.iter().all(|t| !t.contains('📁')),
+        "no line while OpenCode is slow: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_a_group_the_line_leaves_out_the_title_and_untied_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let tg_extra = "allowed_chat_ids = [-100, -200]\ngroup_projects = { \"-100\" = \"p\" }";
+    let (bridge, tg, _oc, fake) = setup_full(&dir.path().join("grp.sqlite3"), tg_extra, "").await;
+    bridge.startup_checks().await.unwrap();
+    *fake.title.lock().unwrap() = Some("Draft the private review".into());
+    bridge
+        .handle_update(update(1, USER, -100, "supergroup", "@example_bot hi"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, -200, "supergroup", "@example_bot hi"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "hi"))
+        .await
+        .unwrap();
+    let texts = sent_texts(&tg).await;
+    assert_eq!(texts[0], "Queued. Nothing ahead of it.\n📁 p · 📝 plan");
+    assert_eq!(texts[1], "Queued. 1 prompt ahead of it.\n📝 plan");
+    assert_eq!(
+        texts[2],
+        "Queued. 2 prompts ahead of it.\n📁 p · 📝 plan · 🧵 “Draft the private review”"
+    );
+    assert!(!texts[..2].iter().any(|t| t.contains("Draft")), "{texts:?}");
+}
+
+#[tokio::test]
+async fn a_message_right_after_confirming_a_chat_cards_prompt_queues_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("order3.sqlite3");
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &db,
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "please run the tests"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0);
+    bridge.handle_update(tap(2, USER, USER, card.0, "c:q:0")).await.unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/ask and then this"))
+        .await
+        .unwrap();
+    let p = Store::open(&db).unwrap().pending().unwrap();
+    let texts: Vec<&str> = p.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["run the tests", "and then this"],
+        "the confirmed prompt comes first"
+    );
 }

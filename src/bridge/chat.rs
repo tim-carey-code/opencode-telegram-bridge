@@ -25,8 +25,8 @@ use crate::ollama::{self, ChatMessage, Host, Reply};
 /// Ends every chat answer, so it is never mistaken for OpenCode's work.
 fn label(host: Host) -> &'static str {
     match host {
-        Host::Ollama => "_local chat model · /ask to work on it_",
-        Host::OpenCode => "_chat model via OpenCode · /ask to work on it_",
+        Host::Ollama => "_💬 local chat model · can't see your code · /ask to work on it_",
+        Host::OpenCode => "_💬 chat model via OpenCode · can't see your code · /ask to work on it_",
     }
 }
 

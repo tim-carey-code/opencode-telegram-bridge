@@ -103,7 +103,10 @@ async fn a_photo_with_a_caption_is_sent_inline_once() {
         "no acknowledgement before the files are stored"
     );
     bridge.flush_media(false).await.unwrap();
-    assert_eq!(sent_texts(&tg).await, ["Queued with 1 file. Nothing ahead of it."]);
+    assert_eq!(
+        sent_texts(&tg).await,
+        ["Queued with 1 file. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session"]
+    );
 
     // Telegram delivers the update again (say, after a crash before the offset was saved): nothing new.
     bridge.handle_update(up).await.unwrap();
@@ -113,7 +116,10 @@ async fn a_photo_with_a_caption_is_sent_inline_once() {
 
     let w = worker(&bridge);
     until(async || sent_texts(&tg).await.len() == 2).await;
-    assert_eq!(sent_texts(&tg).await[1], "answer to what is this?");
+    assert_eq!(
+        sent_texts(&tg).await[1],
+        "📁 p · 📝 plan · 🧵 a new session\n\nanswer to what is this?"
+    );
     let bodies = prompt_bodies(&oc).await;
     assert_eq!(bodies.len(), 1);
     let files = bodies[0]["files"].as_array().unwrap();
@@ -180,7 +186,10 @@ async fn a_group_album_with_the_mention_on_one_part_becomes_one_prompt() {
     bridge.flush_media(false).await.unwrap();
     assert!(sent_texts(&tg).await.is_empty());
     bridge.flush_media(true).await.unwrap();
-    assert_eq!(sent_texts(&tg).await, ["Queued with 3 files. Nothing ahead of it."]);
+    assert_eq!(
+        sent_texts(&tg).await,
+        ["Queued with 3 files. Nothing ahead of it.\n📝 plan"]
+    );
 
     let w = worker(&bridge);
     until(async || prompt_bodies(&oc).await.len() == 1).await;
@@ -357,7 +366,10 @@ async fn files_survive_a_restart_before_their_prompt_is_built() {
     let (bridge2, tg2, _oc2, _fake2, _) = media_setup(dir.path(), vec![("p", JPEG.to_vec())]).await;
     bridge2.flush_media(true).await.unwrap();
     assert!(sent_texts(&tg).await.is_empty());
-    assert_eq!(sent_texts(&tg2).await, ["Queued with 1 file. Nothing ahead of it."]);
+    assert_eq!(
+        sent_texts(&tg2).await,
+        ["Queued with 1 file. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session"]
+    );
 }
 
 fn album_part(id: i64, chat: i64, kind: &str, group: &str, extra: Value) -> Update {
@@ -454,8 +466,8 @@ async fn late_album_parts_are_never_dropped() {
     assert_eq!(
         sent_texts(&tg).await,
         [
-            "Queued with 2 files. Nothing ahead of it.",
-            "Queued with 1 file. 1 prompt ahead of it."
+            "Queued with 2 files. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session",
+            "Queued with 1 file. 1 prompt ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
         ]
     );
 
@@ -481,14 +493,20 @@ async fn late_album_parts_are_never_dropped() {
         .await
         .unwrap();
     bridge.flush_media(true).await.unwrap();
-    assert_eq!(sent_texts(&tg).await[2], "Queued with 3 files. 2 prompts ahead of it.");
+    assert_eq!(
+        sent_texts(&tg).await[2],
+        "Queued with 3 files. 2 prompts ahead of it.\n📝 plan"
+    );
     // And a late part without the mention, after that album was built, still belongs to the bot.
     bridge
         .handle_update(album_part(13, GROUP, "supergroup", "g", json!({"photo": photo("p1")})))
         .await
         .unwrap();
     bridge.flush_media(true).await.unwrap();
-    assert_eq!(sent_texts(&tg).await[3], "Queued with 1 file. 3 prompts ahead of it.");
+    assert_eq!(
+        sent_texts(&tg).await[3],
+        "Queued with 1 file. 3 prompts ahead of it.\n📝 plan"
+    );
     assert_eq!(bridge.pending_count_for_test(), 4);
 }
 

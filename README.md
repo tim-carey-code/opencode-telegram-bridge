@@ -53,11 +53,14 @@ starts read-only (plan mode), and you can run several sessions side by side.
 Every prompt belongs to a session: plain text goes to the current one, a reply goes to the session of the message you
 replied to, and `/spawn <prompt>` starts a new one. Each session runs its prompts one at a time, in order, so a
 follow-up always sees the answer before it. Different sessions run at the same time, up to `opencode.max_parallel`
-(default 3); more wait for a free slot. When several sessions are busy, answers start with 🧵 and the session's title,
-which OpenCode writes from the first prompt. Sessions start read-only; if you put several in build mode, their parallel turns can edit the same files.
+(default 3); more wait for a free slot. Acknowledgements of queued prompts (plain text, `/ask`, files, a confirmed chat card) and every answer from OpenCode carry a short "where
+am I" line, `📁 project · 🔨 build · 🧵 “session title”` (📝 plan for read-only), so you can see where a prompt runs.
+It uses names, never folders; an admin's line leaves out the project because they have only
+one, and in a group it shows no title and names only the project that group is tied to. 📝 plan or 🔨 build is what the prompt will run as. The title is the one OpenCode writes from the first prompt, shown as plain text. If OpenCode is slow to answer, the line is skipped for 30 seconds. Answers from the chat model end with `💬 chat model`
+instead, so you can tell who answered. Sessions start read-only; if you put several in build mode, their parallel turns can edit the same files.
 Each running session uses your model quota at the same time.
 
-Buttons obey the same rules as commands: only the person a card belongs to can use it (the owner, or an admin for their own cards), in their private chat or an allowed group. A card stops working once used; send
+Buttons obey the same rules as commands: only the person a card belongs to can use it (the owner, or an admin for their own cards), in their private chat or an allowed group. A card stops working once used. A tap that switches your project or session (the `/projects` and `/sessions` buttons, a chat assistant's confirm cards, "Yes, build", closing your current session) is handled before the next message, so a message sent right after it goes to the new place. Send
 the command again for a fresh one.
 
 ## Photos and files

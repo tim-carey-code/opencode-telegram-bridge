@@ -18,6 +18,37 @@ pub(super) fn preview(text: &str) -> String {
     out
 }
 
+/// Text written by others (a session title comes from the first prompt, which can be an issue anyone filed) made
+/// safe to show inside the bridge's own messages: control characters become spaces, invisible ones (bidi overrides,
+/// zero-width) are written out as `⟦U+XXXX⟧`, and Markdown punctuation becomes a space so a title can't turn into a
+/// link or formatting, and `&` becomes a full-width `＆` so it can't start an HTML entity.
+pub(super) fn safe_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if super::chat_tools::invisible(c) {
+            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
+        } else if c == '&' {
+            // `&#10;` or `&#8238;` would become a line break or a bidi override once the text is rendered as HTML.
+            out.push('\u{ff06}');
+        } else if c.is_control()
+            || matches!(
+                c,
+                '[' | ']' | '(' | ')' | '*' | '_' | '`' | '~' | '\\' | '<' | '>' | '|'
+            )
+        {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first line of a session title, clipped and made safe ([`safe_text`]).
+pub(super) fn title_text(title: &str) -> String {
+    safe_text(&preview(title))
+}
+
 pub(super) fn label_of(m: &ModelRef) -> String {
     format!("{}/{}", m.provider_id, m.id)
 }
@@ -728,6 +759,16 @@ mod tests {
         }))
         .unwrap();
         assert!(!other.is_from_bridge() && list[0].is_from_bridge());
+    }
+
+    #[test]
+    fn text_written_by_others_cannot_become_markup_or_hidden_characters() {
+        assert_eq!(safe_text("[a](https://x.example) _b_ `c`"), "a https://x.example b c");
+        assert_eq!(safe_text("x\u{202e}y\nz"), "x⟦U+202E⟧y z");
+        // An entity would be decoded when the answer is rendered as HTML: a line break, a bidi override.
+        let t = safe_text("a&#10;b &#8238;c &amp; d");
+        assert!(!t.contains('&'), "{t}");
+        assert_eq!(t, "a＆#10;b ＆#8238;c ＆amp; d");
     }
 
     #[test]

@@ -273,7 +273,7 @@ impl Bridge {
     }
 
     /// The name a configured project goes by, for telling the owner where work was sent.
-    fn project_name_of(&self, dir: &str) -> String {
+    pub(super) fn project_name_of(&self, dir: &str) -> String {
         self.cfg
             .opencode
             .projects

@@ -33,6 +33,13 @@ impl Who {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 impl Bridge {
     /// The session rules for build mode for this person: their level, plus the extra folders the config gives them.
     pub(super) fn build_rules(&self, who: &Who, level: BuildLevel) -> Vec<crate::opencode::PermissionRule> {
@@ -108,6 +115,80 @@ impl Bridge {
     pub(super) async fn is_build(&self, session: &str) -> Result<bool> {
         let info = self.oc.get_session(session).await?;
         Ok(info.agent.as_deref() == Some(BUILD_AGENT))
+    }
+
+    /// Whether a prompt would run in build mode right now: the same decision as [`Self::reconcile_mode`] makes before
+    /// every prompt, without changing anything (a build agent without the right rules runs in plan).
+    fn would_build(&self, who: &Who, session: &str, info: &crate::opencode::SessionInfo) -> bool {
+        let level = if session.starts_with(super::schedule::SCHEDULE_SESSION_PREFIX) {
+            BuildLevel::None
+        } else {
+            who.build_level()
+        };
+        if info.agent.as_deref() != Some(BUILD_AGENT) || level == BuildLevel::None {
+            return false;
+        }
+        info.permissions.as_ref() == Some(&self.build_rules(who, level))
+            || (self.starts_in_build(who)
+                && info.permissions.is_some()
+                && info.permissions.as_ref() != Some(&self.cfg.opencode.permissions))
+    }
+
+    /// Whether the last "where am I" read timed out a moment ago, so OpenCode is probably hung.
+    pub(super) fn place_is_slow(&self) -> bool {
+        self.place_slow_until.load(std::sync::atomic::Ordering::Relaxed) > now_ms()
+    }
+
+    /// The "where am I" line for a session, names only (never a folder): `📁 project · 🔨 build · 🧵 “title”`.
+    /// The project is left out for an admin, who has just the one. In a group (`chat < 0`, where others read it)
+    /// the title is left out, and the project is named only for the project that group is tied to, since the
+    /// session may be one the owner started in private. One OpenCode read with a short cap; after a timeout no
+    /// read is made for 30 seconds, so a hung OpenCode can't hold up the poll loop on every message. Empty when
+    /// OpenCode can't answer, and callers then leave the line out.
+    pub(super) async fn place_line(&self, who: &Who, chat: i64, session: &str, with_title: bool) -> String {
+        if self.place_is_slow() {
+            return String::new();
+        }
+        let info = match tokio::time::timeout(std::time::Duration::from_secs(2), self.oc.get_session(session)).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(_)) => return String::new(),
+            Err(_) => {
+                self.place_slow_until
+                    .store(now_ms() + 30_000, std::sync::atomic::Ordering::Relaxed);
+                return String::new();
+            }
+        };
+        let group = chat < 0;
+        let mut parts = Vec::new();
+        if who.is_owner()
+            && let Some(loc) = &info.location
+        {
+            let tied = self
+                .cfg
+                .telegram
+                .group_projects
+                .iter()
+                .any(|(id, _, d)| *id == chat && d.to_string_lossy() == loc.directory);
+            if !group || tied {
+                parts.push(format!(
+                    "📁 {}",
+                    super::commands::safe_text(&self.project_name_of(&loc.directory))
+                ));
+            }
+        }
+        parts.push(if self.would_build(who, session, &info) {
+            "🔨 build".to_string()
+        } else {
+            "📝 plan".to_string()
+        });
+        if with_title && !group {
+            let title = match info.title.as_deref().map(str::trim) {
+                Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", super::commands::title_text(t)),
+                _ => "a new session".into(),
+            };
+            parts.push(format!("🧵 {title}"));
+        }
+        parts.join(" · ")
     }
 
     /// The `/status` line for the session's mode.
