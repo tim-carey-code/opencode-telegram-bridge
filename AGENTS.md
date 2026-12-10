@@ -26,7 +26,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | --- | --- |
 | `src/main.rs` | CLI (`run`, `check`, `doctor`, `watch`), logging, signal handling |
 | `src/setup.rs` | `setup`: the guided first run; writes config and credentials owner-only, never overwrites without `--force`, ends with `doctor` |
-| `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
+| `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears (`src/doctor/containers.rs`: each admin's container answers with its password, is locked down as `contrib/podman/person.container.in` sets it up, and can't reach the owner's OpenCode) |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/opencode.rs` | OpenCode V2 HTTP client, `Backends` (the owner's OpenCode and each admin's own), session ID namespaces (`session_owner`), turn-end detection (`turn_result`) |
@@ -55,8 +55,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `contrib/systemd/` | User service template |
+| `contrib/podman/` | Each non-owner's container: image (`Containerfile`, `extras/`), Quadlet template, `new-person.sh`, `update.sh`, `remove-person.sh`, `smoke-test.sh` (README is the setup guide). `smoke-test.sh` runs the exact command Quadlet makes from `person.container.in`, so a loosened template fails CI |
 | `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
-| `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
+| `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test"), `podman.yml` (builds the container images and runs `smoke-test.sh` when `contrib/podman` changes) and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
 | `examples/config.example.toml` | Example config (placeholders only; a test parses it) |
 
 ## Invariants to keep

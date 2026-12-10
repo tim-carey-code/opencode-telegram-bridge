@@ -150,7 +150,8 @@ namespace of their own (`ses_telegram_u<id>_…`), and treats whatever their Ope
 can control it): answers are capped in size, and their usage counts as theirs whatever it claims. It never runs `git`
 or `gh` in their folder. If their container is down, their messages are still saved; they and you are told once, and
 their prompts run when it is back. Each OpenCode has its own `max_parallel` slots, so a stopped or busy container
-never holds up yours. Setting up a container is described in `contrib/podman/README.md`.
+never holds up yours. [`contrib/podman/README.md`](contrib/podman/README.md) walks through it: installing Podman,
+building the image, and a script that sets each person up and prints their config entry.
 
 An admin:
 
@@ -292,8 +293,11 @@ files unless you add `--force`, and it never prints the token or the password. U
 `opencode-telegram doctor` is the first thing to run when something doesn't work. It reports each item as `ok`, `warn`
 or `FAIL`, with a one-line fix: the config file, the bot token (`getMe`, and whether a webhook blocks long polling),
 credential files other users can read, the OpenCode service, password and agent, project folders, and the optional
-tools (`opencode`, `gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
-anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
+tools (`opencode`, `gh`, `systemctl`). For each admin it also checks their container: Podman is rootless, their
+OpenCode answers with their password, the container is locked down the way `contrib/podman` sets it up (unprivileged
+user, no capabilities, read-only system files, port on 127.0.0.1 only, only their folders mounted, limits) and, from
+inside it, your OpenCode's port can't be reached. It changes nothing, never prints a credential, and exits with an
+error if anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
 
 ### Watch dashboard
 
