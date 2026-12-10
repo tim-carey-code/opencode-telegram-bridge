@@ -193,13 +193,27 @@ impl Bridge {
         } else {
             None
         };
+        let with_github = context.is_some();
         let shown = match context {
             Some(context) => format!("{context}\n\nMessage from {}:\n{text}", self.cfg.telegram.owner_name),
             None => text.to_string(),
         };
         messages.push(ChatMessage::user(shown));
         let specs = if tools_on { chat_tools::specs() } else { Vec::new() };
-        let result = self.chat_rounds(c, &mut messages, &specs, who, chat, reply_to).await;
+        let result = self
+            .chat_rounds(
+                c,
+                &mut messages,
+                &specs,
+                who,
+                chat,
+                reply_to,
+                chat_tools::Exchange {
+                    github: with_github,
+                    ..Default::default()
+                },
+            )
+            .await;
         typing.abort();
 
         match result {
@@ -225,6 +239,7 @@ impl Bridge {
 
     /// Ask the model, answering its tool calls (when `specs` has any) until it gives text. Only the final text goes
     /// into the history; tool results are untrusted text that stays in this one exchange.
+    #[allow(clippy::too_many_arguments)]
     async fn chat_rounds(
         &self,
         c: &Chat,
@@ -233,8 +248,8 @@ impl Bridge {
         who: &Who,
         chat: i64,
         reply_to: Option<i64>,
+        mut ex: chat_tools::Exchange,
     ) -> Result<String, ollama::Error> {
-        let mut proposed = false;
         for round in 0..chat_tools::MAX_ROUNDS {
             // The last round offers no tools, so the model has to answer in words.
             let offer = if round + 1 < chat_tools::MAX_ROUNDS { specs } else { &[] };
@@ -243,7 +258,7 @@ impl Bridge {
                 Reply::Calls(calls) => {
                     messages.push(ChatMessage::assistant_calls(calls.clone()));
                     for call in &calls {
-                        let out = self.run_tool(who, chat, reply_to, call, &mut proposed).await;
+                        let out = self.run_tool(who, chat, reply_to, call, &mut ex).await;
                         messages.push(ChatMessage::tool(&call.name, out));
                     }
                 }

@@ -169,15 +169,24 @@ fn prompt_arg(args: &Value) -> Result<String, String> {
     Ok(p)
 }
 
+/// What has happened so far while answering one message.
+#[derive(Default)]
+pub(super) struct Exchange {
+    /// A card was already sent for this message (one at a time).
+    pub proposed: bool,
+    /// Text from GitHub (fetched by the bridge) was put in front of the model for this message.
+    pub github: bool,
+}
+
 impl Bridge {
-    /// Run one tool call from the chat model. `proposed` says a card was already sent for this message.
+    /// Run one tool call from the chat model. `ex` records what this message has already caused.
     pub(super) async fn run_tool(
         &self,
         who: &Who,
         chat: i64,
         reply_to: Option<i64>,
         call: &ToolCall,
-        proposed: &mut bool,
+        ex: &mut Exchange,
     ) -> String {
         // Defence in depth: `chat_turn` only offers tools to the owner in their private chat.
         if !who.is_owner() || chat != who.id {
@@ -190,9 +199,12 @@ impl Bridge {
                 .await
                 .unwrap_or_else(|e| format!("Could not read the overview: {e:#}")),
             "list_projects" => self.project_names(who),
-            "recent_activity" => self.activity_tool(who, text_arg(args, "project").as_deref()).await,
+            "recent_activity" => {
+                ex.github = true;
+                self.activity_tool(who, text_arg(args, "project").as_deref()).await
+            }
             "ask_opencode" | "start_session" | "stop_work" | "switch_project" => {
-                if *proposed {
+                if ex.proposed {
                     return "Only one action can wait for confirmation at a time. Say you will do the rest after \
                             the owner confirms this one."
                         .into();
@@ -219,8 +231,8 @@ impl Bridge {
                 match action {
                     Err(e) => e,
                     Ok(action) => {
-                        *proposed = true;
-                        self.propose(who, chat, reply_to, action).await;
+                        ex.proposed = true;
+                        self.propose(who, chat, reply_to, action, ex.github).await;
                         "A confirmation card was sent to the owner. Nothing has happened yet: tell them to tap \
                          Confirm, and do not say it is done."
                             .into()
@@ -298,8 +310,8 @@ impl Bridge {
     }
 
     /// Send the owner a card for `action`. The text is written here, from the validated action.
-    async fn propose(&self, who: &Who, chat: i64, reply_to: Option<i64>, action: ToolAction) {
-        let text = match &action {
+    async fn propose(&self, who: &Who, chat: i64, reply_to: Option<i64>, action: ToolAction, after_github: bool) {
+        let mut text = match &action {
             ToolAction::Ask { prompt, session, build } => format!(
                 "The chat assistant wants to send this to OpenCode.\nProject: {}\nSession: {}\n{}\n\n{prompt}",
                 self.current_project_name(who).unwrap_or_else(|| "?".into()),
@@ -314,6 +326,12 @@ impl Bridge {
             ToolAction::Stop { all: true } => "The chat assistant wants to interrupt every running turn.".to_string(),
             ToolAction::Project { name } => format!("The chat assistant wants to switch the project to {name}."),
         };
+        if after_github {
+            // Text on GitHub is written by other people; make sure the owner asked for this.
+            text.push_str(
+                "\n\n⚠️ Proposed right after reading GitHub activity, which others write. Confirm only if you asked for this.",
+            );
+        }
         let rows = vec![vec![
             ("✅ Confirm".to_string(), "c:q:0".to_string()),
             ("Cancel".to_string(), "c:q:1".to_string()),

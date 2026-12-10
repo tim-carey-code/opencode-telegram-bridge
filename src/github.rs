@@ -789,13 +789,13 @@ pub async fn open_pr(
 }
 
 /// The newest commits on the repository's default branch, as GitHub has them (one `sha<TAB>date<TAB>author<TAB>subject`
-/// line each, at most 8). Read-only: `gh api` with fixed arguments in the project's repository; nothing comes from a
-/// model or a chat message. The text is written by others: callers clip and fence it.
-pub async fn recent_commits_with(bin: &str, dir: &Path) -> Result<Vec<String>> {
-    let top = top_of(dir).await?;
+/// line each, at most 8). Read-only: `gh api` with fixed arguments in the repository whose top folder is `top`
+/// (see [`top_of`]); nothing comes from a model or a chat message. The text is written by others: callers clip and
+/// fence it.
+pub async fn recent_commits_with(bin: &str, top: &Path) -> Result<Vec<String>> {
     let out = gh(
         bin,
-        &top,
+        top,
         &[
             "api",
             "repos/{owner}/{repo}/commits?per_page=8",
@@ -807,26 +807,19 @@ pub async fn recent_commits_with(bin: &str, dir: &Path) -> Result<Vec<String>> {
     Ok(out.lines().take(8).map(str::to_string).collect())
 }
 
-/// The most recently updated pull requests (open, merged or closed): `#n<TAB>STATE<TAB>draft?<TAB>date<TAB>title`,
-/// at most 8. Same rules as [`recent_commits_with`].
-pub async fn recent_prs_with(bin: &str, dir: &Path) -> Result<Vec<String>> {
-    let top = top_of(dir).await?;
+/// The most recently updated pull requests (open, merged or closed), read through the REST API so that who wrote
+/// each one is known: `#n<TAB>STATE<TAB>draft?<TAB>date<TAB>login<TAB>author_association<TAB>title`, at most 8. Same
+/// rules as [`recent_commits_with`]. Anyone on GitHub can open a pull request, so callers must show the title only
+/// for authors with a role in the repository (see `activity::pr_line`).
+pub async fn recent_prs_with(bin: &str, top: &Path) -> Result<Vec<String>> {
     let out = gh(
         bin,
-        &top,
+        top,
         &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            "8",
-            "--search",
-            "sort:updated-desc",
-            "--json",
-            "number,title,state,isDraft,updatedAt",
+            "api",
+            "repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=8",
             "--jq",
-            r##".[] | ["#" + (.number | tostring), .state, (if .isDraft then "draft" else "" end), .updatedAt[0:10], .title] | @tsv"##,
+            r##".[] | ["#" + (.number | tostring), (if .merged_at then "MERGED" else (.state | ascii_upcase) end), (if .draft then "draft" else "" end), .updated_at[0:10], (.user.login // "unknown"), (.author_association // "NONE"), .title] | @tsv"##,
         ],
     )
     .await?;
