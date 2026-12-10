@@ -17,7 +17,7 @@ usage() {
     cat <<'EOF'
 Usage: new-person.sh --name NAME --telegram-id ID [options]
 
-  --name NAME            short name, lowercase letters, digits, - or _ (the service is opencode-guest-NAME)
+  --name NAME            short name, lowercase letters, digits or _ (the service is opencode-guest-NAME)
   --telegram-id ID       their numeric Telegram user ID
   --repo URL             clone this repository as their copy of the project (skipped if --dir already exists)
   --dir PATH             their project folder (default: ~/opencode-guests/NAME/<repository name>)
@@ -151,8 +151,16 @@ if [[ -e "$dir" ]]; then
     case "$dir/" in
         "$guests_root"/?*) ;;
         *) [[ "$dir" == "$current_dir" ]] \
-            || die "$dir already exists outside $guests_root: the container would take over every file in it. Give a new folder, or move theirs under $guests_root" ;;
+            || die "$dir already exists outside $guests_root: the container would take over every file in it. Give a new folder, or clone it again from its URL (git clone --no-local) under $guests_root" ;;
     esac
+    # A plain local `git clone` shares object files with the repository it came from (hard links, or an alternates
+    # file), and the container would take ownership of those shared files too.
+    if [[ "$dir" != "$current_dir" ]]; then
+        shared="$(find "$dir" -xdev -type f -links +1 -print -quit 2>/dev/null || true)"
+        [[ -z "$shared" ]] || die "$dir shares files with another folder on this PC (such as $shared): clone it again from its URL (git clone --no-local)"
+        alt="$(find "$dir" -xdev -type f -path '*/objects/info/alternates' -print -quit 2>/dev/null || true)"
+        [[ -z "$alt" ]] || die "$dir borrows git objects from another repository ($alt): clone it again from its URL (git clone --no-local)"
+    fi
 else
     [[ -n "$repo" ]] || die "$dir doesn't exist and no --repo was given to clone into it"
     mkdir -p "$(dirname "$dir")"
