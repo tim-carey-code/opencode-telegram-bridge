@@ -188,7 +188,7 @@ async fn a_group_album_with_the_mention_on_one_part_becomes_one_prompt() {
     bridge.flush_media(true).await.unwrap();
     assert_eq!(
         sent_texts(&tg).await,
-        ["Queued with 3 files. Nothing ahead of it.\n📁 p · 📝 plan · 🧵 a new session"]
+        ["Queued with 3 files. Nothing ahead of it.\n📝 plan"]
     );
 
     let w = worker(&bridge);
@@ -495,7 +495,7 @@ async fn late_album_parts_are_never_dropped() {
     bridge.flush_media(true).await.unwrap();
     assert_eq!(
         sent_texts(&tg).await[2],
-        "Queued with 3 files. 2 prompts ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
+        "Queued with 3 files. 2 prompts ahead of it.\n📝 plan"
     );
     // And a late part without the mention, after that album was built, still belongs to the bot.
     bridge
@@ -505,7 +505,7 @@ async fn late_album_parts_are_never_dropped() {
     bridge.flush_media(true).await.unwrap();
     assert_eq!(
         sent_texts(&tg).await[3],
-        "Queued with 1 file. 3 prompts ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
+        "Queued with 1 file. 3 prompts ahead of it.\n📝 plan"
     );
     assert_eq!(bridge.pending_count_for_test(), 4);
 }

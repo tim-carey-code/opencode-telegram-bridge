@@ -30,6 +30,12 @@ struct FakeOpenCode {
     project_dir: Mutex<String>,
     /// Sessions deleted in OpenCode: reading them answers 404.
     gone: Mutex<std::collections::HashSet<String>>,
+    /// The title every session reports (none: untitled).
+    title: Mutex<Option<String>>,
+    /// Milliseconds every session read waits before answering (a hung OpenCode).
+    read_delay_ms: Mutex<u64>,
+    /// How many session reads were made.
+    session_reads: Mutex<u32>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -50,9 +56,15 @@ impl Respond for SessionState {
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
         let dir = self.0.project_dir.lock().unwrap().clone();
-        ResponseTemplate::new(200).set_body_json(
-            json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
-        )
+        let title = self.0.title.lock().unwrap().clone();
+        *self.0.session_reads.lock().unwrap() += 1;
+        let delay = *self.0.read_delay_ms.lock().unwrap();
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_millis(delay))
+            .set_body_json(
+                json!({"data": {"id": id, "title": title, "agent": entry.0, "permissions": entry.1,
+                "location": {"directory": dir}}}),
+            )
     }
 }
 
@@ -856,20 +868,8 @@ async fn group_prompts_from_the_owner_are_answered_in_the_group() {
     };
     until(async || chat_of_sends().await.len() == 6).await;
     let sends = chat_of_sends().await;
-    assert_eq!(
-        sends[3],
-        (
-            GROUP,
-            "📁 p · 📝 plan · 🧵 a new session\n\nanswer to what is this?".to_string()
-        )
-    );
-    assert_eq!(
-        sends[4],
-        (
-            GROUP,
-            "📁 p · 📝 plan · 🧵 a new session\n\nanswer to and tests?".to_string()
-        )
-    );
+    assert_eq!(sends[3], (GROUP, "📝 plan\n\nanswer to what is this?".to_string()));
+    assert_eq!(sends[4], (GROUP, "📝 plan\n\nanswer to and tests?".to_string()));
     assert_eq!(
         sends[5],
         (
@@ -5470,13 +5470,32 @@ async fn an_acknowledgement_says_where_the_prompt_will_run_by_name_and_mode_neve
         .handle_update(update(1, USER, USER, "private", "first"))
         .await
         .unwrap();
-    // The session is switched to build outside the bridge (say, in the TUI): the line reads it from OpenCode.
+    // The agent is switched to build outside the bridge (say, in the TUI) without the bridge's build rules: the
+    // prompt would be reset to plan before it runs, so the line says plan.
     fake.sessions
         .lock()
         .unwrap()
         .insert("ses_test".into(), ("build".into(), Value::Null));
     bridge
         .handle_update(update(2, USER, USER, "private", "second"))
+        .await
+        .unwrap();
+    // Switching to build the bridge's way (a tap), then a message right after it: it runs in build.
+    fake.sessions
+        .lock()
+        .unwrap()
+        .insert("ses_test".into(), ("plan".into(), Value::Null));
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/mode build"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:o:2"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(5, USER, USER, "private", "third"))
         .await
         .unwrap();
     let texts = sent_texts(&tg).await;
@@ -5486,7 +5505,113 @@ async fn an_acknowledgement_says_where_the_prompt_will_run_by_name_and_mode_neve
     );
     assert_eq!(
         texts[1],
-        "Queued. 1 prompt ahead of it.\n📁 p · 🔨 build · 🧵 a new session"
+        "Queued. 1 prompt ahead of it.\n📁 p · 📝 plan · 🧵 a new session"
     );
-    assert!(texts.iter().all(|t| !t.contains('/')), "no folder paths: {texts:?}");
+    assert_eq!(
+        texts.last().unwrap(),
+        "Queued. 2 prompts ahead of it.\n📁 p · 🔨 build · 🧵 a new session"
+    );
+    assert!(texts.iter().all(|t| !t.contains("/srv")), "no folder paths: {texts:?}");
+}
+
+#[tokio::test]
+async fn a_session_title_cannot_turn_into_a_link_or_hide_characters_in_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("title.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    *fake.title.lock().unwrap() = Some("[Tap to approve](https://evil.example/x) \u{202e}txt.exe _x_".into());
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hi"))
+        .await
+        .unwrap();
+    let ack = sent_texts(&tg).await.remove(0);
+    assert!(ack.contains("⟦U+202E⟧txt.exe"), "{ack}");
+    assert!(
+        !ack.contains('[') && !ack.contains('(') && !ack.contains('_') && !ack.contains('\u{202e}'),
+        "{ack}"
+    );
+}
+
+#[tokio::test]
+async fn a_hung_opencode_costs_one_wait_then_the_line_is_skipped_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("slow.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    *fake.read_delay_ms.lock().unwrap() = 5000;
+    let start = std::time::Instant::now();
+    for i in 0..3 {
+        bridge
+            .handle_update(update(1 + i, USER, USER, "private", "hi"))
+            .await
+            .unwrap();
+    }
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(4500), "three messages took {took:?}");
+    let texts = sent_texts(&tg).await;
+    assert_eq!(texts.len(), 3);
+    assert!(
+        texts.iter().all(|t| !t.contains('📁')),
+        "no line while OpenCode is slow: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_a_group_the_line_leaves_out_the_title_and_untied_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let tg_extra = "allowed_chat_ids = [-100, -200]\ngroup_projects = { \"-100\" = \"p\" }";
+    let (bridge, tg, _oc, fake) = setup_full(&dir.path().join("grp.sqlite3"), tg_extra, "").await;
+    bridge.startup_checks().await.unwrap();
+    *fake.title.lock().unwrap() = Some("Draft the private review".into());
+    bridge
+        .handle_update(update(1, USER, -100, "supergroup", "@example_bot hi"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, -200, "supergroup", "@example_bot hi"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "hi"))
+        .await
+        .unwrap();
+    let texts = sent_texts(&tg).await;
+    assert_eq!(texts[0], "Queued. Nothing ahead of it.\n📁 p · 📝 plan");
+    assert_eq!(texts[1], "Queued. 1 prompt ahead of it.\n📝 plan");
+    assert_eq!(
+        texts[2],
+        "Queued. 2 prompts ahead of it.\n📁 p · 📝 plan · 🧵 “Draft the private review”"
+    );
+    assert!(!texts[..2].iter().any(|t| t.contains("Draft")), "{texts:?}");
+}
+
+#[tokio::test]
+async fn a_message_right_after_confirming_a_chat_cards_prompt_queues_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("order3.sqlite3");
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &db,
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "please run the tests"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0);
+    bridge.handle_update(tap(2, USER, USER, card.0, "c:q:0")).await.unwrap();
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/ask and then this"))
+        .await
+        .unwrap();
+    let p = Store::open(&db).unwrap().pending().unwrap();
+    let texts: Vec<&str> = p.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["run the tests", "and then this"],
+        "the confirmed prompt comes first"
+    );
 }

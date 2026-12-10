@@ -18,6 +18,34 @@ pub(super) fn preview(text: &str) -> String {
     out
 }
 
+/// Text written by others (a session title comes from the first prompt, which can be an issue anyone filed) made
+/// safe to show inside the bridge's own messages: control characters become spaces, invisible ones (bidi overrides,
+/// zero-width) are written out as `⟦U+XXXX⟧`, and Markdown punctuation becomes a space so a title can't turn into a
+/// link or formatting.
+pub(super) fn safe_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if super::chat_tools::invisible(c) {
+            out.push_str(&format!("⟦U+{:04X}⟧", c as u32));
+        } else if c.is_control()
+            || matches!(
+                c,
+                '[' | ']' | '(' | ')' | '*' | '_' | '`' | '~' | '\\' | '<' | '>' | '|'
+            )
+        {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first line of a session title, clipped and made safe ([`safe_text`]).
+pub(super) fn title_text(title: &str) -> String {
+    safe_text(&preview(title))
+}
+
 pub(super) fn label_of(m: &ModelRef) -> String {
     format!("{}/{}", m.provider_id, m.id)
 }

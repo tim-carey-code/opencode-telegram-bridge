@@ -172,6 +172,8 @@ pub struct Bridge {
     activity_cache: activity::Cache,
     /// Held while the cap on dispatched prompts is checked and one is queued, so two chats can't both pass it.
     dispatch_lock: tokio::sync::Mutex<()>,
+    /// Until when (ms since the epoch) the "where am I" line is skipped because OpenCode just timed out.
+    place_slow_until: std::sync::atomic::AtomicI64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -439,6 +441,7 @@ impl Bridge {
             chat,
             activity_cache: Default::default(),
             dispatch_lock: Default::default(),
+            place_slow_until: Default::default(),
         }))
     }
 
@@ -838,7 +841,8 @@ impl Bridge {
                 format!("Queued{what} in {}. {place}", self.session_label(session).await)
             };
             // Where the prompt will run: project, plan or build, and (unless the text names it) the session.
-            let line = self.place_line(who, session, session == current).await;
+            self.wake.notify_one();
+            let line = self.place_line(who, chat, session, session == current).await;
             if !line.is_empty() {
                 ack = format!("{ack}\n{line}");
             }
@@ -1272,7 +1276,7 @@ impl Bridge {
     async fn session_label(&self, session: &str) -> String {
         match self.oc.get_session(session).await {
             Ok(info) => match info.title.as_deref().map(str::trim) {
-                Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", commands::preview(t)),
+                Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", commands::title_text(t)),
                 _ => "a new session".into(),
             },
             Err(_) => session.to_string(),
@@ -1718,10 +1722,10 @@ impl Bridge {
             .any(|o| o.session_id.as_deref() != Some(session.as_str()));
         let current = self.current_session(&who).unwrap_or_default();
         // Every answer says where it came from: project, plan or build, session.
-        let line = self.place_line(&who, &session, true).await;
+        let line = self.place_line(&who, p.chat_id, &session, true).await;
         if !line.is_empty() {
             text = format!("{line}\n\n{text}");
-        } else if others_busy || current != session {
+        } else if !self.place_is_slow() && p.chat_id >= 0 && (others_busy || current != session) {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
         let saved = deliver::Saved {
