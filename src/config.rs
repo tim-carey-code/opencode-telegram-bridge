@@ -37,6 +37,15 @@ impl Secret {
     }
 }
 
+// Compares the values, never printing them. Used to refuse a person's OpenCode password that equals another's.
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Secret {}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(<redacted>)")
@@ -104,8 +113,18 @@ struct UserFile {
     #[serde(default)]
     name: String,
     role: Role,
-    /// For admins: a project name from `[opencode.projects]` (or the default project's name).
+    /// For admins: a name for their project (default: the folder's name).
     project: Option<String>,
+    /// For admins: their own copy of the project, the folder their container mounts. Never one of the owner's folders.
+    project_dir: Option<PathBuf>,
+    /// For admins: their own OpenCode, running in their container, published on a loopback port of its own.
+    opencode_url: Option<String>,
+    /// For admins: the file holding their OpenCode's password (else the systemd credential
+    /// `opencode-password-<id>`, the environment variable `OPENCODE_PASSWORD_<id>`, or
+    /// `credentials/opencode-password-<id>` next to the config file).
+    opencode_password_file: Option<PathBuf>,
+    /// For admins: the name of their container (and of its systemd service), used in messages and by `doctor`.
+    container: Option<String>,
     /// Providers whose models the guest may use. Required: API-key providers bill the owner per token,
     /// so the owner must name them on purpose (for example `["claude-agent"]` for a Claude Code login).
     providers: Option<Vec<String>>,
@@ -390,8 +409,11 @@ pub struct TelegramConfig {
 pub struct Guest {
     pub id: i64,
     pub name: String,
-    /// Project name and directory; the guest's sessions always live here.
+    /// Project name and directory (their own copy, mounted in their container); the guest's sessions always live here.
     pub project: (String, PathBuf),
+    /// Their own OpenCode, inside their container. Everyone but the owner has one: the owner's OpenCode runs as the
+    /// owner, and a shell there can't be fenced to a folder.
+    pub opencode: GuestOpenCode,
     /// Providers the guest may use; any other model is refused.
     pub providers: Vec<String>,
     /// Starting model as `provider/model`.
@@ -400,6 +422,21 @@ pub struct Guest {
     pub build: BuildLevel,
     pub start_in_build: bool,
     pub external_dirs: Vec<PathBuf>,
+}
+
+/// Where an admin's own OpenCode listens and how to log in to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestOpenCode {
+    /// A loopback URL with a port no one else uses.
+    pub url: String,
+    pub password: Secret,
+    /// The container's name, which is also its systemd service's name.
+    pub container: String,
+}
+
+/// The systemd credential (and file under `credentials/`) holding an admin's OpenCode password.
+pub fn guest_password_credential(id: i64) -> String {
+    format!("{OPENCODE_PASSWORD_CREDENTIAL}-{id}")
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +488,42 @@ pub fn default_config_path(env: &dyn CredentialSource) -> PathBuf {
     }
     let home = env.env("HOME").unwrap_or_else(|| ".".into());
     PathBuf::from(home).join(".config/opencode-telegram/config.toml")
+}
+
+/// Why `dir` is one of the owner's own places that no admin may write, whatever the config lists: their home
+/// folder or a folder above it, a hidden folder in it (`~/.config`, `~/.local`, `~/.ssh`...), or the XDG config,
+/// data and state folders. `None`: none of these.
+fn owners_own_place(dir: &Path, env: &dyn CredentialSource) -> Option<&'static str> {
+    let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = resolved(dir);
+    let home = env
+        .env("HOME")
+        .filter(|h| h.starts_with('/'))
+        .map(|h| resolved(Path::new(&h)));
+    if let Some(home) = &home {
+        if home.starts_with(&dir) {
+            return Some("is or contains your home folder");
+        }
+        if let Ok(rest) = dir.strip_prefix(home)
+            && rest
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            return Some("is inside a hidden folder in your home");
+        }
+    }
+    let xdg = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]
+        .iter()
+        .filter_map(|k| env.env(k))
+        .filter(|v| v.starts_with('/'))
+        .map(|v| resolved(Path::new(&v)));
+    for x in xdg {
+        if x.starts_with(&dir) || dir.starts_with(&x) {
+            return Some("overlaps your XDG config, data or state folder");
+        }
+    }
+    None
 }
 
 fn default_database_path(env: &dyn CredentialSource) -> PathBuf {
@@ -663,14 +736,57 @@ impl Config {
             } else {
                 g.name.trim().to_string()
             };
-            let Some(project) = g.project else {
-                bail!("telegram.users: admin {name} needs a project");
-            };
-            let Some((_, dir)) = projects.iter().find(|(n, _)| *n == project) else {
+            // Everyone but the owner works in their own container, with their own OpenCode and their own copy of
+            // the project: the owner's OpenCode runs as the owner, and its shell can't be fenced to a folder.
+            let (Some(dir), Some(url), Some(container)) = (g.project_dir, g.opencode_url, g.container) else {
                 bail!(
-                    "telegram.users: {name}'s project {project:?} is not a configured project (known: {})",
-                    projects.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                    "telegram.users: admin {name} needs their own container: set project_dir (their own copy of the \
+                     project), opencode_url and container. Everyone but the owner runs in a container; see \
+                     the README (\"Sharing the bot\")"
                 );
+            };
+            let dir = expand_home(&dir, env);
+            if !dir.is_absolute() {
+                bail!("telegram.users: {name}'s project_dir must be an absolute path");
+            }
+            let project = match g.project {
+                Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+                _ => dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project".into()),
+            };
+            check_loopback(&url).with_context(|| format!("telegram.users: {name}'s opencode_url"))?;
+            let valid_container = !container.is_empty()
+                && container.len() <= 64
+                && container.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && container
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+            if !valid_container {
+                bail!(
+                    "telegram.users: {name}'s container {container:?} must be letters, digits, '_', '.' or '-' \
+                     (at most 64, starting with a letter or digit)"
+                );
+            }
+            let credential = guest_password_credential(g.id);
+            let password = resolve_secret(
+                env,
+                &credential,
+                &format!("{OPENCODE_PASSWORD_ENV}_{}", g.id),
+                g.opencode_password_file.as_deref(),
+                config_dir.map(|d| d.join("credentials").join(&credential)),
+                "admin OpenCode password",
+            )?;
+            let password = match password {
+                Some(p) => p,
+                // `watch` runs without the bridge's credentials; it shows that person's OpenCode as unreachable.
+                None if !need_token => Secret::new(""),
+                None => bail!(
+                    "telegram.users: no OpenCode password for {name}: provide the systemd credential {credential}, set \
+                     {OPENCODE_PASSWORD_ENV}_{}, or set opencode_password_file",
+                    g.id
+                ),
             };
             let providers = match g.providers {
                 Some(p) if !p.is_empty() => p,
@@ -684,7 +800,12 @@ impl Config {
             guests.push(Guest {
                 id: g.id,
                 name,
-                project: (project.clone(), dir.clone()),
+                project: (project, dir),
+                opencode: GuestOpenCode {
+                    url: url.trim_end_matches('/').to_string(),
+                    password,
+                    container,
+                },
                 providers,
                 model: g.model,
                 build: g.build,
@@ -817,6 +938,99 @@ impl Config {
             if secret_places.iter().any(|f| resolved(f).starts_with(&dir)) {
                 bail!(
                     "an external_dirs folder contains the bridge's config or credential files; choose a narrower folder"
+                );
+            }
+        }
+
+        // Each admin's container must be a wall of its own: its folders shared with nobody (it can write them, and
+        // whoever works there next would run what it left), its own port and its own password.
+        let port_of = |u: &str| url::Url::parse(u).ok().and_then(|u| u.port_or_known_default());
+        let owner_folders: Vec<PathBuf> = projects
+            .iter()
+            .map(|(_, d)| d.clone())
+            .chain(owner_external_dirs.iter().cloned())
+            .collect();
+        let overlaps = |a: &Path, b: &Path| {
+            let (a, b) = (resolved(a), resolved(b));
+            a.starts_with(&b) || b.starts_with(&a)
+        };
+        for (i, g) in guests.iter().enumerate() {
+            let theirs: Vec<&PathBuf> = std::iter::once(&g.project.1).chain(g.external_dirs.iter()).collect();
+            for d in &theirs {
+                if owner_folders.iter().any(|o| overlaps(d, o)) {
+                    bail!(
+                        "telegram.users: {}'s folder {} is, contains or is inside one of the owner's folders; give them \
+                         their own copy elsewhere",
+                        g.name,
+                        d.display()
+                    );
+                }
+                if let Some(why) = owners_own_place(d, env) {
+                    bail!(
+                        "telegram.users: {}'s folder {} {why}: their agent could plant settings or keys that run as \
+                         you. Give them a folder of their own, such as ~/opencode-guests/{}/<project>",
+                        g.name,
+                        d.display(),
+                        g.name
+                    );
+                }
+                // The database's folder also holds /undo's backups.
+                if database.starts_with(d) || overlaps(&db_dir, d) {
+                    bail!(
+                        "telegram.users: {}'s folder {} is, contains or is inside the database's folder",
+                        g.name,
+                        d.display()
+                    );
+                }
+                if secret_places.iter().any(|f| overlaps(f, d)) {
+                    bail!(
+                        "telegram.users: {}'s folder {} overlaps the bridge's config or credential files",
+                        g.name,
+                        d.display()
+                    );
+                }
+            }
+            for other in &guests[i + 1..] {
+                let shared = theirs.iter().any(|d| {
+                    std::iter::once(&other.project.1)
+                        .chain(other.external_dirs.iter())
+                        .any(|o| overlaps(d, o))
+                });
+                if shared {
+                    bail!(
+                        "telegram.users: {} and {} share a folder; each needs their own",
+                        g.name,
+                        other.name
+                    );
+                }
+                if port_of(&g.opencode.url) == port_of(&other.opencode.url) {
+                    bail!(
+                        "telegram.users: {} and {} use the same opencode_url port",
+                        g.name,
+                        other.name
+                    );
+                }
+                if g.opencode.container == other.opencode.container {
+                    bail!("telegram.users: {} and {} use the same container", g.name, other.name);
+                }
+                if !g.opencode.password.expose().is_empty() && g.opencode.password == other.opencode.password {
+                    bail!(
+                        "telegram.users: {} and {} have the same OpenCode password",
+                        g.name,
+                        other.name
+                    );
+                }
+            }
+            if port_of(&g.opencode.url) == port_of(&file.opencode.url) {
+                bail!(
+                    "telegram.users: {}'s opencode_url uses the owner's OpenCode port; it must be their container's",
+                    g.name
+                );
+            }
+            if !g.opencode.password.expose().is_empty() && password.as_ref() == Some(&g.opencode.password) {
+                bail!(
+                    "telegram.users: {}'s OpenCode password is the owner's; their container needs its own",
+                    g.name
                 );
             }
         }
@@ -1169,7 +1383,7 @@ mod tests {
 
     #[test]
     fn group_chat_ids_must_be_negative() {
-        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let e = env(&[(BOT_TOKEN_ENV, "1:a"), ("OPENCODE_PASSWORD_7", "pw7")]);
         let text = MINIMAL.replace(
             "allowed_user_id = 42",
             "allowed_user_id = 42\nallowed_chat_ids = [-1001234]",
@@ -1181,12 +1395,12 @@ mod tests {
 
         let with_guest = MINIMAL.replace(
             "allowed_user_id = 42",
-            "allowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"sam\"\nrole = \"admin\"\nproject = \"project\"\nproviders = [\"claude-agent\"]",
+            "allowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"sam\"\nrole = \"admin\"\nproject_dir = \"/srv/sam/project\"\nopencode_url = \"http://127.0.0.1:4801\"\ncontainer = \"otb-sam\"\nproviders = [\"claude-agent\"]",
         );
         let g = &Config::parse(&with_guest, &e).unwrap().telegram.guests[0];
         assert_eq!((g.id, g.name.as_str(), g.project.0.as_str()), (7, "sam", "project"));
         assert_eq!(g.providers, ["claude-agent"]);
-        assert!(Config::parse(&with_guest.replace("project = \"project\"", "project = \"nope\""), &e).is_err());
+        assert_eq!(g.opencode.password.expose(), "pw7");
         assert!(
             Config::parse(&with_guest.replace("id = 7", "id = 42"), &e).is_err(),
             "owner as admin"
@@ -1287,10 +1501,10 @@ mod tests {
     fn trusted_user_settings_are_validated() {
         let user = |extra: &str| {
             format!(
-                "{MINIMAL}\n[[telegram.users]]\nid = 5\nname = \"x\"\nrole = \"admin\"\nproject = \"project\"\nproviders = [\"p\"]\n{extra}\n"
+                "{MINIMAL}\n[[telegram.users]]\nid = 5\nname = \"x\"\nrole = \"admin\"\nproject_dir = \"/srv/x/project\"\nopencode_url = \"http://127.0.0.1:4801\"\ncontainer = \"otb-x\"\nproviders = [\"p\"]\n{extra}\n"
             )
         };
-        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let e = env(&[(BOT_TOKEN_ENV, "1:a"), ("OPENCODE_PASSWORD_5", "pw5")]);
         // OK: full build, start in build, a plain worktree folder.
         let ok = user("build = \"full\"\nstart_in_build = true\nexternal_dirs = [\"/srv/work/trees\"]");
         let cfg = Config::parse(&ok, &e).unwrap();
@@ -1324,5 +1538,162 @@ mod tests {
             "project_dir = \"/srv/project\"\nexternal_dirs = [\"/srv/work/trees\"]",
         );
         assert!(Config::parse(&fine, &e).is_ok());
+    }
+
+    #[test]
+    fn everyone_but_the_owner_needs_a_container_of_their_own() {
+        let admin = |id: i64, dir: &str, port: u16, container: &str| {
+            format!(
+                "[[telegram.users]]\nid = {id}\nname = \"u{id}\"\nrole = \"admin\"\nproject_dir = \"{dir}\"\nopencode_url = \"http://127.0.0.1:{port}\"\ncontainer = \"{container}\"\nproviders = [\"p\"]\n"
+            )
+        };
+        let cfg = |admins: &str, extra: &str| {
+            MINIMAL
+                .replace("allowed_user_id = 42", &format!("allowed_user_id = 42\n{admins}"))
+                .replace(
+                    "project_dir = \"/srv/project\"",
+                    &format!("project_dir = \"/srv/project\"\n{extra}"),
+                )
+        };
+        let e = env(&[
+            (BOT_TOKEN_ENV, "1:a"),
+            (OPENCODE_PASSWORD_ENV, "owner-pw"),
+            ("OPENCODE_PASSWORD_7", "pw7"),
+            ("OPENCODE_PASSWORD_8", "pw8"),
+        ]);
+        let two = format!(
+            "{}{}",
+            admin(7, "/srv/a/project", 4801, "otb-a"),
+            admin(8, "/srv/b/project", 4802, "otb-b")
+        );
+        let ok = Config::parse(&cfg(&two, ""), &e).unwrap();
+        assert_eq!(ok.telegram.guests[1].opencode.url, "http://127.0.0.1:4802");
+        assert_eq!(ok.telegram.guests[1].opencode.container, "otb-b");
+
+        let refused = |text: String, why: &str| {
+            let err = format!("{:#}", Config::parse(&text, &e).unwrap_err());
+            assert!(err.contains(why), "expected {why:?}, got {err}");
+        };
+        // The old form: an admin on one of the owner's projects, in the owner's OpenCode.
+        refused(
+            cfg(
+                "[[telegram.users]]\nid = 7\nrole = \"admin\"\nproject = \"project\"\nproviders = [\"p\"]\n",
+                "",
+            ),
+            "needs their own container",
+        );
+        // The owner's own places, listed in the config or not.
+        let home = env(&[
+            (BOT_TOKEN_ENV, "1:a"),
+            (OPENCODE_PASSWORD_ENV, "owner-pw"),
+            ("OPENCODE_PASSWORD_7", "pw7"),
+            ("HOME", "/home/owner"),
+            ("XDG_DATA_HOME", "/data/owner"),
+        ]);
+        let refused_home = |dir: &str, why: &str| {
+            let err = format!(
+                "{:#}",
+                Config::parse(&cfg(&admin(7, dir, 4801, "otb-a"), ""), &home).unwrap_err()
+            );
+            assert!(err.contains(why), "{dir}: expected {why:?}, got {err}");
+        };
+        refused_home("/home/owner", "home folder");
+        refused_home("/home", "home folder");
+        refused_home("/home/owner/.config/opencode", "hidden folder");
+        refused_home("/home/owner/.local/share/opencode", "hidden folder");
+        refused_home("/home/owner/.ssh", "hidden folder");
+        refused_home("/data/owner/x", "XDG");
+        Config::parse(
+            &cfg(&admin(7, "/home/owner/opencode-guests/u7/p", 4801, "otb-a"), ""),
+            &home,
+        )
+        .unwrap();
+        // ... and the database's folder, which also holds /undo's backups.
+        refused(
+            cfg(&admin(7, "/var/lib/x/guest", 4801, "otb-a"), "").replace(
+                "[telegram]",
+                "[storage]\ndatabase = \"/var/lib/x/q.sqlite3\"\n[telegram]",
+            ),
+            "database's folder",
+        );
+        // Their folder is, holds or sits in one of the owner's.
+        for dir in ["/srv/project", "/srv/project/sub", "/srv"] {
+            refused(cfg(&admin(7, dir, 4801, "otb-a"), ""), "owner's folders");
+        }
+        refused(
+            cfg(
+                &admin(7, "/srv/a/b/project", 4801, "otb-a"),
+                "external_dirs = [\"/srv/a/b\"]",
+            ),
+            "owner's folders",
+        );
+        // Two admins share a folder, a port or a container.
+        refused(
+            cfg(
+                &format!(
+                    "{}{}",
+                    admin(7, "/srv/a/project", 4801, "otb-a"),
+                    admin(8, "/srv/a/project/x", 4802, "otb-b")
+                ),
+                "",
+            ),
+            "share a folder",
+        );
+        refused(
+            cfg(
+                &format!(
+                    "{}{}",
+                    admin(7, "/srv/a/project", 4801, "otb-a"),
+                    admin(8, "/srv/b/project", 4801, "otb-b")
+                ),
+                "",
+            ),
+            "same opencode_url port",
+        );
+        refused(
+            cfg(
+                &format!(
+                    "{}{}",
+                    admin(7, "/srv/a/project", 4801, "otb-a"),
+                    admin(8, "/srv/b/project", 4802, "otb-a")
+                ),
+                "",
+            ),
+            "same container",
+        );
+        // The owner's port, a non-loopback address, a bad container name.
+        refused(
+            cfg(&admin(7, "/srv/a/project", 49374, "otb-a"), ""),
+            "owner's OpenCode port",
+        );
+        refused(
+            cfg(
+                &admin(7, "/srv/a/project", 4801, "otb-a").replace("127.0.0.1", "192.168.1.5"),
+                "",
+            ),
+            "loopback",
+        );
+        refused(cfg(&admin(7, "/srv/a/project", 4801, "otb a; rm"), ""), "container");
+        // No password, or the owner's, or another admin's.
+        let no_pw = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let err = Config::parse(&cfg(&admin(7, "/srv/a/project", 4801, "otb-a"), ""), &no_pw).unwrap_err();
+        assert!(err.to_string().contains("opencode-password-7"), "{err}");
+        let same = env(&[
+            (BOT_TOKEN_ENV, "1:a"),
+            (OPENCODE_PASSWORD_ENV, "pw"),
+            ("OPENCODE_PASSWORD_7", "pw"),
+        ]);
+        let err = Config::parse(&cfg(&admin(7, "/srv/a/project", 4801, "otb-a"), ""), &same).unwrap_err();
+        assert!(err.to_string().contains("is the owner's"), "{err}");
+        let twins = env(&[
+            (BOT_TOKEN_ENV, "1:a"),
+            ("OPENCODE_PASSWORD_7", "pw"),
+            ("OPENCODE_PASSWORD_8", "pw"),
+        ]);
+        let err = Config::parse(&cfg(&two, ""), &twins).unwrap_err();
+        assert!(err.to_string().contains("same OpenCode password"), "{err}");
+        // `watch` runs without credentials.
+        let w = Config::parse_inner(&cfg(&two, ""), &no_pw, false, None).unwrap();
+        assert_eq!(w.telegram.guests[0].opencode.password.expose(), "");
     }
 }

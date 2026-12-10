@@ -131,16 +131,37 @@ gap. If Telegram refuses it, it is tried again every few minutes until it goes t
 ## Sharing the bot
 
 The owner (`telegram.allowed_user_id`) can let other people in as **admins**, each listed under
-`[[telegram.users]]` with `role = "admin"` and one `project`. An admin:
+`[[telegram.users]]` with `role = "admin"`. **Everyone but the owner runs in a container of their own**: their own
+OpenCode, in a rootless Podman container that sees only their own copy of their project. Your OpenCode runs as you,
+and a shell there can reach your whole account (rules can fence the file tools, never a shell), so the bridge refuses
+an admin without one. Each admin entry names:
 
-- has their own queue, sessions, `/model` and `/effort`, in their project only, and can't see or continue the
+- `project_dir`: their own copy of the project (a separate clone, never one of your own folders: their agent can
+  write it, and you would run what it left there). The container mounts it at the same path. `project` optionally
+  names it;
+- `opencode_url`: their container's OpenCode, published on a loopback port of its own (`http://127.0.0.1:4801`);
+- `container`: the container's name, which is also its systemd service's;
+- their OpenCode's password: the systemd credential `opencode-password-<their user ID>`, the environment variable
+  `OPENCODE_PASSWORD_<their user ID>`, a file named in `opencode_password_file`, or
+  `credentials/opencode-password-<their user ID>` next to the config. It must differ from yours and everyone else's.
+
+The bridge sends their messages only to their OpenCode and yours only to yours, keeps their session IDs in a
+namespace of their own (`ses_telegram_u<id>_…`), and treats whatever their OpenCode answers as untrusted (their agent
+can control it): answers are capped in size, and their usage counts as theirs whatever it claims. It never runs `git`
+or `gh` in their folder. If their container is down, their messages are still saved; they and you are told once, and
+their prompts run when it is back. Each OpenCode has its own `max_parallel` slots, so a stopped or busy container
+never holds up yours. Setting up a container is described in `contrib/podman/README.md`.
+
+An admin:
+
+- has their own queue, sessions, `/model` and `/effort`, in their own project and OpenCode only, and can't see or continue the
   owner's sessions (a reply to someone else's answer starts nothing), cancel or stop the owner's prompts, or tap
   the owner's buttons;
 - can pick only models from their `providers`, which you must list for each admin (for example
-  `["claude-agent"]`, the owner's Claude plan through Claude Code). API-key providers stay the owner's unless you list them;
+  `["claude-agent"]`). Their OpenCode has only the provider credentials you put in their container;
 - can't use `/project`, `/projects` or `/spawn` (`/new` gives them a fresh session in their own project);
-- starts in the read-only `plan` agent, so they can read their project's files and nothing outside it. Don't give
-  an admin a project that holds secrets. Build mode is off for admins unless you set `build` (see below).
+- starts in the read-only `plan` agent. Build mode is off for admins unless you set `build` (see below); inside their
+  container, `build = "full"` (edits and shell) reaches only what the container holds.
 - doesn't need any commands: they just mention the bot and say what they want. The agent is told not to send them
   to commands, and to say plainly when something is blocked and that you can allow it (`telegram.owner_name` sets how
   you are named; default "the owner"). Asking again or insisting doesn't change the rules. A message that is only
@@ -348,19 +369,16 @@ re-checks them before every prompt. What the rules allow depends on the person:
 | --- | --- | --- |
 | Owner | always | File edits and shell commands. `external_directory` and `question` stay denied. Shell commands run as the OpenCode service's user, so OpenCode's path check cannot confine them to the project folder. |
 | Admin | `build = "edits"` | File edits inside their project folder, except dot files and folders (`.git`, `.opencode`, `.claude`, `.agents`, …) and `opencode.json[c]`, which OpenCode loads as config or which run on your next git command. No shell. `external_directory` denied. |
-| Admin | `build = "full"` | Same as the owner. Only for someone you'd give a shell on your machine. |
+| Admin | `build = "full"` | Edits and shell, inside their container: it sees only their own folders, their own OpenCode and the credentials you gave it. |
 | Admin | not set (default) | No build mode. |
 
 Build rules, like plan rules, deny everything and allow back only what is needed, so subagents, session search,
 automations and web tools stay off in build too.
 
-Things to know before enabling edits for an admin: **turn OpenCode's formatter off in their project** by putting
-`{"formatter": false}` in that project's `opencode.json` (the bridge's edit-only rules keep them from changing that
-file). Otherwise an admin who can write a `package.json` and a `prettier.config.mjs` can make OpenCode install and run
-prettier, which executes that config as your user. Beyond that, they can still change project files that you or your agents later
-trust, such as `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
-folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
-visible to everyone there.
+Things to know before enabling build for an admin: anything in their container can be read by their agent, including
+the provider and GitHub tokens you gave it, so give each person their own, revocable, capped credentials. Their
+folder is theirs: don't run anything from it on your own account without reviewing it (it can hold changed build
+scripts or git hooks). In a shared group, build-mode answers are visible to everyone there.
 
 ## Trusted people: start in build, extra folders
 

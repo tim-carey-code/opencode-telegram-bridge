@@ -135,7 +135,9 @@ mod usage;
 pub struct Bridge {
     cfg: Config,
     store: Store,
-    oc: opencode::Client,
+    /// The owner's OpenCode and each admin's own (in their container). Use [`Bridge::oc`] for a person's and
+    /// [`Bridge::oc_s`] for a session's; never assume the owner's.
+    backends: opencode::Backends,
     tg: telegram::Client,
     wake: Notify,
     bot: std::sync::OnceLock<BotIdentity>,
@@ -345,12 +347,28 @@ fn parse_model_label(label: &str) -> Option<ModelRef> {
     })
 }
 
-fn new_session_id() -> String {
+/// A new session ID in `who`'s namespace: an admin's start with `ses_telegram_u<id>_`, so the ID says whose
+/// OpenCode the session lives in (see [`opencode::session_owner`]).
+/// Whether an error came from OpenCode not answering (or answering 5xx/429), which may clear up on its own.
+fn is_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<opencode::Error>()
+            .is_some_and(opencode::Error::is_transient)
+    })
+}
+
+/// kv key prefix marking an admin's session whose ID is chosen but which their OpenCode doesn't have yet.
+const NOT_CREATED: &str = "not_created:";
+
+fn new_session_id(who: &Who) -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    format!("ses_telegram_{ms}")
+    match who.guest {
+        None => format!("ses_telegram_{ms}"),
+        Some(_) => format!("{}{}_{ms}", opencode::GUEST_SESSION_PREFIX, who.id),
+    }
 }
 
 /// An error for a chat message: its cause chain, cut short so it always fits in one message.
@@ -393,12 +411,12 @@ async fn backoff(attempt: &mut u32) {
 
 impl Bridge {
     pub fn new(cfg: Config, store: Store) -> Result<Arc<Self>> {
-        let oc = opencode::Client::new(&cfg.opencode)?;
+        let backends = opencode::Backends::new(&cfg)?;
         let tg = telegram::Client::new(&cfg.telegram)?;
         Ok(Arc::new(Self {
             cfg,
             store,
-            oc,
+            backends,
             tg,
             wake: Notify::new(),
             bot: std::sync::OnceLock::new(),
@@ -483,7 +501,7 @@ impl Bridge {
     }
 
     async fn list_agents_checked(&self, dir: &str) -> Result<Vec<opencode::AgentInfo>> {
-        self.oc.list_agents(dir).await.map_err(|e| {
+        self.backends.owner().list_agents(dir).await.map_err(|e| {
             if e.is_unauthorized() {
                 anyhow::anyhow!(
                     "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
@@ -521,6 +539,27 @@ impl Bridge {
     pub(crate) fn set_current_session_for_test(&self, user: i64, session: &str) {
         let who = self.who(user).unwrap();
         self.store.set(&who.key(store::KEY_SESSION), session).unwrap();
+    }
+
+    /// `who`'s OpenCode: the owner's own, or an admin's in their container.
+    pub(crate) fn oc(&self, who: &Who) -> &opencode::Client {
+        self.backends.of_user(Some(who.id))
+    }
+
+    /// The OpenCode `session` lives in, from its ID. Only use it for a session that [`Bridge::fits`] the person
+    /// acting on it (or one the owner acts on for someone, such as `/stop all`).
+    pub(crate) fn oc_s(&self, session: &str) -> &opencode::Client {
+        self.backends.of_session(session)
+    }
+
+    /// Whether `session` is in `who`'s namespace. An admin's sessions live in their own OpenCode and the owner's in
+    /// the owner's, so a session ID from anywhere else (an old reply, a list their OpenCode made up) is refused.
+    pub(crate) fn fits(&self, who: &Who, session: &str) -> bool {
+        match opencode::session_owner(session) {
+            opencode::SessionOwner::Owner => who.is_owner(),
+            opencode::SessionOwner::Guest(id) => !who.is_owner() && id == who.id,
+            opencode::SessionOwner::Nobody => false,
+        }
     }
 
     /// The lock that orders `/mode` switches and prompt hand-overs on one session.
@@ -570,7 +609,7 @@ impl Bridge {
                     Some(m) => Some(m),
                     // Nothing set: the first model OpenCode lists from an allowed provider.
                     None => self
-                        .oc
+                        .oc(who)
                         .list_models(dir)
                         .await?
                         .into_iter()
@@ -601,21 +640,25 @@ impl Bridge {
                 // Effort without a chosen model: keep the session's own model, change its variant.
                 if let Some(mut m) = self.session_model(session, dir).await? {
                     m.variant = Some(effort);
-                    self.oc
+                    self.oc_s(session)
                         .set_model(session, &m)
                         .await
                         .context("cannot set the session model")?;
                 }
                 return Ok(());
             }
-            match self.oc.default_model(dir).await {
+            match self.oc(who).default_model(dir).await {
                 Ok(Some(m)) => info!(model = %m.label(), "no model configured; OpenCode's default applies"),
                 Ok(None) => warn!("no model configured and OpenCode reports no default model"),
                 Err(e) => warn!("cannot read OpenCode's default model: {e}"),
             }
             return Ok(());
         };
-        let models = self.oc.list_models(dir).await.context("cannot list OpenCode models")?;
+        let models = self
+            .oc(who)
+            .list_models(dir)
+            .await
+            .context("cannot list OpenCode models")?;
         if !models.iter().any(|m| m.matches(&want)) {
             if self.store.get(&who.key(store::KEY_MODEL))?.is_some() {
                 warn!(model = %format!("{}/{}", want.provider_id, want.id), "the /model choice is no longer available; using the configured model");
@@ -633,7 +676,7 @@ impl Bridge {
                 names.join(", ")
             );
         }
-        self.oc
+        self.oc_s(session)
             .set_model(session, &want)
             .await
             .context("cannot set the session model")?;
@@ -643,14 +686,14 @@ impl Bridge {
 
     /// The model the session uses now, falling back to OpenCode's default.
     async fn session_model(&self, session: &str, dir: &str) -> Result<Option<ModelRef>> {
-        if let Some(m) = self.oc.get_session(session).await?.model {
+        if let Some(m) = self.oc_s(session).get_session(session).await?.model {
             return Ok(Some(ModelRef {
                 provider_id: m.provider_id,
                 id: m.id,
                 variant: m.variant.filter(|v| v != "default"),
             }));
         }
-        Ok(self.oc.default_model(dir).await?.map(|m| ModelRef {
+        Ok(self.oc_s(session).default_model(dir).await?.map(|m| ModelRef {
             provider_id: m.provider_id.clone(),
             id: m.ref_id().to_string(),
             variant: None,
@@ -672,7 +715,7 @@ impl Bridge {
     }
 
     async fn create_session(&self, who: &Who, dir: &str) -> Result<String> {
-        self.create_session_with_id(who, dir, &new_session_id()).await
+        self.create_session_with_id(who, dir, &new_session_id(who)).await
     }
 
     async fn create_session_with_id(&self, who: &Who, dir: &str, id: &str) -> Result<String> {
@@ -694,7 +737,7 @@ impl Bridge {
             (o.agent.as_str(), o.permissions.clone())
         };
         let info = self
-            .oc
+            .oc(who)
             .create_session(dir, id, agent, model.as_ref(), &rules, who.id)
             .await
             .context("cannot create OpenCode session")?;
@@ -713,8 +756,12 @@ impl Bridge {
             }
             self.store.set(&project_key, &dir)?;
         }
-        if let Some(id) = self.store.get(&who.key(store::KEY_SESSION))? {
-            match self.oc.get_session(&id).await {
+        if let Some(id) = self
+            .store
+            .get(&who.key(store::KEY_SESSION))?
+            .filter(|id| self.fits(who, id))
+        {
+            match self.oc_s(&id).get_session(&id).await {
                 Ok(_) => {
                     info!(session = %id, user = who.id, "using persisted OpenCode session");
                     return Ok(id);
@@ -734,46 +781,110 @@ impl Bridge {
     fn current_session(&self, who: &Who) -> Result<String> {
         self.store
             .get(&who.key(store::KEY_SESSION))?
+            // An admin's session from before they had their own container lives in the owner's OpenCode: a button
+            // tap must not reach it, even before their next message replaces it.
+            .filter(|id| self.fits(who, id))
             .context("no session yet (startup checks did not run, or this user has not sent a prompt)")
     }
 
-    /// An admin's first message creates their session, a new project assignment a new one, and so does a session
-    /// that no longer exists in OpenCode (so an admin who never types a command isn't stuck with a deleted one).
+    /// An admin's first message gets them a session, and a new project assignment a new one. A session their
+    /// OpenCode no longer has is created again under the same ID by the worker ([`Bridge::guest_session_ready`]), so
+    /// an admin who never types a command isn't stuck with a deleted one. When their container doesn't answer, only the ID is chosen and the worker creates the session before its first
+    /// prompt ([`Bridge::guest_session_ready`]), so a message sent while it is down is still saved.
     async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
-        if !who.is_owner() {
-            let dir = self.current_dir(who)?;
-            let stored = self.store.get(&who.key(store::KEY_SESSION))?;
-            let gone = match &stored {
-                Some(id) => matches!(self.oc.get_session(id).await, Err(e) if e.is_not_found()),
-                None => true,
-            };
-            if gone || self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() != Some(dir.as_str()) {
-                self.ensure_session(who).await?;
+        if who.is_owner() {
+            return Ok(());
+        }
+        let dir = self.current_dir(who)?;
+        let same_project = self.store.get(&who.key(store::KEY_PROJECT))?.as_deref() == Some(dir.as_str());
+        // A session from before they had their own container lives in the owner's OpenCode: it doesn't fit.
+        let stored = self
+            .store
+            .get(&who.key(store::KEY_SESSION))?
+            .filter(|id| self.fits(who, id));
+        // Their OpenCode isn't asked here: this runs on the poll loop, and a container that hangs would hold up
+        // everyone. The worker re-creates a session their OpenCode no longer has ([`Bridge::guest_session_ready`]).
+        let keep = stored.is_some() && same_project;
+        if !keep {
+            let id = new_session_id(who);
+            match self.create_session_with_id(who, &dir, &id).await {
+                Ok(_) => {}
+                Err(e) if is_transient(&e) => {
+                    warn!(session = %id, user = who.id, "an admin's OpenCode isn't answering; their session is created later: {e:#}");
+                    self.store.set(&format!("{NOT_CREATED}{id}"), "1")?;
+                }
+                Err(e) => return Err(e),
             }
+            self.store.set(&who.key(store::KEY_PROJECT), &dir)?;
+            self.store.set(&who.key(store::KEY_SESSION), &id)?;
+            self.store.set(&who.key(&store::session_key(&dir)), &id)?;
         }
         Ok(())
+    }
+
+    /// Before an admin's prompt runs: make sure its session exists in their OpenCode (creating it with their rules
+    /// and model if not), waiting while their container doesn't answer. `Ok(false)`: the prompt can't run and has been
+    /// failed with a reply.
+    async fn guest_session_ready(&self, who: &Who, p: &Prompt, session: &str) -> Result<bool> {
+        let mut attempt = 0;
+        loop {
+            let err = match self.oc_s(session).get_session(session).await {
+                Ok(info) => {
+                    // A reply to an answer from a project they no longer have.
+                    let dir = self.current_dir(who)?;
+                    if info.location.map(|l| l.directory).as_deref() == Some(dir.as_str()) {
+                        return Ok(true);
+                    }
+                    let text = "That answer is from a project you no longer work in. Send your message again \
+                                without replying to it.";
+                    self.store.finish(p.id, State::Failed, Some(text))?;
+                    self.reply(p.chat_id, Some(p.tg_message_id), text).await;
+                    return Ok(false);
+                }
+                Err(e) if e.is_not_found() => {
+                    let dir = self.current_dir(who)?;
+                    match self.create_session_with_id(who, &dir, session).await {
+                        Ok(_) => {
+                            self.store.delete(&format!("{NOT_CREATED}{session}"))?;
+                            return Ok(true);
+                        }
+                        Err(e) => e,
+                    }
+                }
+                Err(e) => e.into(),
+            };
+            if !is_transient(&err) {
+                let text = format!("Could not start the session: {err:#}");
+                self.store.finish(p.id, State::Failed, Some(&text))?;
+                self.reply(p.chat_id, Some(p.tg_message_id), &short_error(&anyhow::anyhow!(text)))
+                    .await;
+                return Ok(false);
+            }
+            warn!(user = who.id, "an admin's OpenCode isn't answering: {err:#}");
+            self.container_down(p).await;
+            backoff(&mut attempt).await;
+            // They may have said "stop" (which drops waiting prompts) while it was down.
+            if !self
+                .store
+                .pending()?
+                .iter()
+                .any(|q| q.id == p.id && q.state == State::Queued)
+            {
+                return Ok(false);
+            }
+        }
     }
 
     /// The session a new prompt goes to, and the person's current one. A reply to one of the bot's answers
     /// (`reply_to`) continues that answer's session.
     async fn prompt_session(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<(String, String)> {
-        let mut routed = match reply_to {
+        let routed = match reply_to {
             Some(r) => self.store.reply_session(chat, r, who.id, who.is_owner())?,
             None => None,
-        };
-        // An admin can't continue a session from a project they no longer have.
-        if let (Some(g), Some(s)) = (&who.guest, &routed) {
-            let dir = self
-                .oc
-                .get_session(s)
-                .await
-                .ok()
-                .and_then(|i| i.location)
-                .map(|l| l.directory);
-            if dir.as_deref() != Some(g.project.1.to_string_lossy().as_ref()) {
-                routed = None;
-            }
         }
+        .filter(|s| self.fits(who, s));
+        // An admin's OpenCode isn't asked here (this runs on the poll loop): the worker checks that the session is in
+        // their current project before the prompt runs ([`Bridge::guest_session_ready`]).
         let current = self.current_session(who)?;
         Ok((routed.unwrap_or(current.clone()), current))
     }
@@ -1197,7 +1308,7 @@ impl Bridge {
 
     /// A short name for a session: its title (OpenCode names it after the first prompt), else its ID.
     async fn session_label(&self, session: &str) -> String {
-        match self.oc.get_session(session).await {
+        match self.oc_s(session).get_session(session).await {
             Ok(info) => match info.title.as_deref().map(str::trim) {
                 Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", commands::preview(t)),
                 _ => "a new session".into(),
@@ -1209,7 +1320,7 @@ impl Bridge {
     async fn status_text(&self, who: &Who, private: bool) -> Result<String> {
         let pending = self.visible_pending(who)?;
         let session = self.current_session(who)?;
-        let running = match self.oc.is_running(&session).await {
+        let running = match self.oc_s(&session).is_running(&session).await {
             Ok(r) => Some(r),
             Err(e) => {
                 warn!("cannot read OpenCode activity: {e}");
@@ -1303,7 +1414,11 @@ impl Bridge {
         };
         lines.push(format!("📁 Project: {project}"));
         let path = std::path::Path::new(&dir);
-        if let Some(branch) = crate::github::current_branch(path).await {
+        // Never run git in an admin's folder: their container can write its `.git/config`, and git would run what
+        // it names as the bridge's user.
+        if who.is_owner()
+            && let Some(branch) = crate::github::current_branch(path).await
+        {
             let mut line = format!("🌿 Branch: {branch}");
             // Asking GitHub is the owner's business (`gh` is logged in as them), and it is slow, so it is capped.
             if full
@@ -1314,7 +1429,7 @@ impl Bridge {
             }
             lines.push(line);
         }
-        if opencode_ok && let Ok(info) = self.oc.get_session(session).await {
+        if opencode_ok && let Ok(info) = self.oc_s(session).get_session(session).await {
             let title = info
                 .title
                 .as_deref()
@@ -1381,7 +1496,7 @@ impl Bridge {
         };
         let mut stopped = 0;
         for session in &targets {
-            match self.oc.interrupt(session).await {
+            match self.oc_s(session).interrupt(session).await {
                 Ok(true) => stopped += 1,
                 Ok(false) => {}
                 Err(e) => return Ok(format!("Could not stop the turn: {e}")),
@@ -1438,7 +1553,7 @@ impl Bridge {
             Ok(s) => s,
             Err(e) => return format!("/btw failed: {e}"),
         };
-        let running = match self.oc.is_running(&session).await {
+        let running = match self.oc_s(&session).is_running(&session).await {
             Ok(r) => r,
             Err(e) => return format!("/btw failed: {e}"),
         };
@@ -1447,7 +1562,7 @@ impl Bridge {
         }
         // An admin's /btw runs on the session's model; if the owner has since narrowed their providers, don't use it.
         if !who.is_owner() {
-            match self.oc.get_session(&session).await {
+            match self.oc_s(&session).get_session(&session).await {
                 Ok(info) if info.model.as_ref().is_none_or(|m| who.may_use(&m.provider_id)) => {}
                 Ok(_) => {
                     return "/btw: this session's model is no longer one you may use. Send a prompt to refresh it."
@@ -1457,7 +1572,7 @@ impl Bridge {
             }
         }
         self.tg.send_typing(chat).await;
-        match self.oc.generate(&session, question).await {
+        match self.oc_s(&session).generate(&session, question).await {
             Ok(text) if text.trim().is_empty() => "btw: (no answer)".into(),
             Ok(text) => format!("btw: {text}"),
             Err(e) if running => {
@@ -1468,8 +1583,9 @@ impl Bridge {
         }
     }
 
-    /// Process the queue forever. Each session runs its prompts one at a time, in arrival order;
-    /// up to `opencode.max_parallel` sessions run at once.
+    /// Process the queue forever. Each session runs its prompts one at a time, in arrival order; up to
+    /// `opencode.max_parallel` sessions run at once in each OpenCode (the owner's, and each admin's own), so an admin's
+    /// busy or stopped container never holds up anyone else.
     pub async fn work(self: &Arc<Self>) -> Result<()> {
         let mut running: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut tasks: tokio::task::JoinSet<(String, Result<()>)> = tokio::task::JoinSet::new();
@@ -1481,13 +1597,15 @@ impl Bridge {
                 warn!("morning digest failed: {e:#}");
             }
             for p in self.store.runnable()? {
-                if running.len() >= self.cfg.opencode.max_parallel {
-                    break;
-                }
                 let session = match &p.session_id {
                     Some(s) => s.clone(),
                     None => self.current_session(&self.owner())?,
                 };
+                let backend = opencode::session_owner(&session);
+                let busy = running.iter().filter(|s| opencode::session_owner(s) == backend).count();
+                if busy >= self.cfg.opencode.max_parallel {
+                    continue;
+                }
                 if !running.insert(session.clone()) {
                     continue;
                 }
@@ -1524,6 +1642,17 @@ impl Bridge {
         if let Some(saved) = self.saved_answer(&p) {
             // The turn finished before a restart; only delivery is left.
             return self.deliver(&p, &saved).await;
+        }
+        // A prompt only ever runs in its own person's OpenCode (for example one queued before they had their own
+        // container, bound to a session in the owner's OpenCode, is not run there).
+        if !self.fits(&who, &session) {
+            let text = "This message was queued for a session that is no longer yours to use. Please send it again.";
+            self.store.finish(p.id, State::Failed, Some(text))?;
+            self.reply(p.chat_id, Some(p.tg_message_id), text).await;
+            return Ok(());
+        }
+        if !who.is_owner() && p.state == State::Queued && !self.guest_session_ready(&who, &p, &session).await? {
+            return Ok(());
         }
         if !who.is_owner() && p.state == State::Queued {
             // The owner may have narrowed this admin's providers since the session got its model.
@@ -1674,15 +1803,60 @@ impl Bridge {
         delivered
     }
 
+    /// An admin's container isn't answering: tell them, and the owner, once until it answers again. Their prompts stay
+    /// saved and run when it is back; nobody else waits for it (each OpenCode has its own parallel slots).
+    async fn container_down(&self, p: &Prompt) {
+        let Some(Who { guest: Some(g), .. }) = p.user_id.and_then(|u| self.who(u)) else {
+            return;
+        };
+        let key = format!("offline_notice:{}", g.id);
+        if !matches!(self.store.get(&key), Ok(None)) || self.store.set(&key, "1").is_err() {
+            return;
+        }
+        self.reply(
+            p.chat_id,
+            Some(p.tg_message_id),
+            "Your workspace isn't answering right now. Your message is saved and will run as soon as it's back.",
+        )
+        .await;
+        let c = &g.opencode.container;
+        self.reply(
+            self.cfg.telegram.allowed_user_id,
+            None,
+            &format!(
+                "{}'s container ({c}) isn't answering. Their messages are saved and run once it's back. To restart it: \
+                 systemctl --user restart {c}",
+                g.name
+            ),
+        )
+        .await;
+    }
+
+    fn container_answers(&self, p: &Prompt) {
+        if let Some(u) = p.user_id
+            && u != self.cfg.telegram.allowed_user_id
+        {
+            let _ = self.store.delete(&format!("offline_notice:{u}"));
+        }
+    }
+
     /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
     async fn submit(&self, p: &Prompt, session: &str, files: &[serde_json::Value]) -> Result<(), opencode::Error> {
         let mut attempt = 0;
         loop {
             let res = async {
-                if p.submitted && self.oc.get_message(session, &p.oc_message_id).await?.is_some() {
+                if p.submitted
+                    && self
+                        .oc_s(session)
+                        .get_message(session, &p.oc_message_id)
+                        .await?
+                        .is_some()
+                {
                     return Ok(());
                 }
-                self.oc.prompt(session, &p.oc_message_id, &p.text, files).await
+                self.oc_s(session)
+                    .prompt(session, &p.oc_message_id, &p.text, files)
+                    .await
             }
             .await;
             match res {
@@ -1692,10 +1866,12 @@ impl Bridge {
                     {
                         error!("cannot record submission: {e:#}");
                     }
+                    self.container_answers(p);
                     return Ok(());
                 }
                 Err(e) if e.is_transient() => {
                     warn!("submitting prompt {} failed, retrying: {e}", p.id);
+                    self.container_down(p).await;
                     backoff(&mut attempt).await;
                 }
                 Err(e) => return Err(e),
@@ -1737,7 +1913,7 @@ impl Bridge {
                         error: Some("dropped with /cancel stuck".into()),
                     }));
                 }
-                let after = self.oc.messages_after(session, &p.oc_message_id).await?;
+                let after = self.oc_s(session).messages_after(session, &p.oc_message_id).await?;
                 if let Some(after) = &after {
                     if let Some(r) = opencode::turn_result(after) {
                         return Ok(Some(r));
@@ -1767,11 +1943,11 @@ impl Bridge {
                     }
                     silence::Step::Nothing => {}
                 }
-                if self.oc.is_running(session).await? {
+                if self.oc_s(session).is_running(session).await? {
                     idle_polls = 0;
                     idle_since = None;
                     // A timeout just means "still running".
-                    match self.oc.wait_idle(session, poll).await {
+                    match self.oc_s(session).wait_idle(session, poll).await {
                         Ok(()) => {}
                         Err(opencode::Error::Transport(_)) => {}
                         Err(e) => return Err(e),
@@ -1794,7 +1970,11 @@ impl Bridge {
                     // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
                         match self.prompt_files(p) {
-                            Ok(files) => self.oc.prompt(session, &p.oc_message_id, &p.text, &files).await?,
+                            Ok(files) => {
+                                self.oc_s(session)
+                                    .prompt(session, &p.oc_message_id, &p.text, &files)
+                                    .await?
+                            }
                             Err(e) => warn!("cannot read the files of prompt {} to re-send it: {e:#}", p.id),
                         }
                     }

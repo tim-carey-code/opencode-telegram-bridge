@@ -30,6 +30,8 @@ struct FakeOpenCode {
     project_dir: Mutex<String>,
     /// Sessions deleted in OpenCode: reading them answers 404.
     gone: Mutex<std::collections::HashSet<String>>,
+    /// The folder each session was created in; a session not listed reports `project_dir`.
+    dirs: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -49,7 +51,8 @@ impl Respond for SessionState {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
-        let dir = self.0.project_dir.lock().unwrap().clone();
+        let dir = (self.0.dirs.lock().unwrap().get(&id).cloned())
+            .unwrap_or_else(|| self.0.project_dir.lock().unwrap().clone());
         ResponseTemplate::new(200).set_body_json(
             json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
         )
@@ -121,7 +124,7 @@ impl Respond for SendResponder {
 }
 
 /// POST /api/session: the owner's sessions are all `ses_test`; other users get the ID they asked for.
-struct SessionCreator;
+struct SessionCreator(Arc<FakeOpenCode>);
 impl Respond for SessionCreator {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -131,6 +134,10 @@ impl Respond for SessionCreator {
         } else {
             body["id"].as_str().unwrap().to_string()
         };
+        if let Some(dir) = body["location"]["directory"].as_str() {
+            self.0.dirs.lock().unwrap().insert(id.clone(), dir.to_string());
+        }
+        self.0.gone.lock().unwrap().remove(&id);
         ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
     }
 }
@@ -138,8 +145,40 @@ impl Respond for SessionCreator {
 struct NoEnv;
 impl CredentialSource for NoEnv {
     fn env(&self, key: &str) -> Option<String> {
-        (key == crate::config::BOT_TOKEN_ENV).then(|| "123:test-token".to_string())
+        if key == crate::config::BOT_TOKEN_ENV {
+            return Some("123:test-token".to_string());
+        }
+        // Each admin's own OpenCode password.
+        key.strip_prefix("OPENCODE_PASSWORD_")
+            .map(|id| format!("guest-password-{id}"))
     }
+}
+
+/// A loopback port that forwards every connection to `target`: an admin's "own" OpenCode for tests that only need
+/// it to be a different address (the config refuses an admin on the owner's port), while the requests still land on
+/// the one mock server those tests look at. Tests of the separation itself use a second mock server instead.
+async fn forward_to(target: &MockServer) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let to = *target.address();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// An admin entry for `[[telegram.users]]`: their own copy of the project at `dir`, their OpenCode at `GUEST_OC`
+/// (filled in by `setup_in`).
+fn admin_entry(id: i64, dir: &str, more: &str) -> String {
+    format!(
+        "[[telegram.users]]\nid = {id}\nrole = \"admin\"\nproject_dir = \"{dir}\"\nopencode_url = \"GUEST_OC\"\ncontainer = \"otb-{id}\"\n{more}"
+    )
 }
 
 async fn setup(db: &std::path::Path) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
@@ -156,6 +195,46 @@ async fn setup_full(
     extra: &str,
 ) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
     setup_in(db, tg_extra, extra, "/srv/p").await
+}
+
+/// The fake OpenCode's endpoints, on `oc`, backed by `fake`.
+async fn mount_opencode(oc: &MockServer, fake: &Arc<FakeOpenCode>) {
+    Mock::given(method("GET"))
+        .and(path("/api/agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "build"}, {"id": "plan"}]})))
+        .mount(oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session"))
+        .respond_with(SessionCreator(fake.clone()))
+        .mount(oc)
+        .await;
+    Mock::given(path_regex(r"^/api/session/ses_[^/]+(/agent)?$"))
+        .respond_with(SessionState(fake.clone()))
+        .mount(oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/prompt$"))
+        .respond_with(PromptResponder(fake.clone()))
+        .mount(oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/session/[^/]+/message$"))
+        .respond_with(MessagesResponder(fake.clone()))
+        .mount(oc)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/session/active"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+        .mount(oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/session/ses_test/generate"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"text": "side answer", "tokens": {}, "cost": 0}})),
+        )
+        .mount(oc)
+        .await;
 }
 
 async fn setup_in(
@@ -207,43 +286,13 @@ async fn setup_in(
         .mount(&tg)
         .await;
 
-    Mock::given(method("GET"))
-        .and(path("/api/agent"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "build"}, {"id": "plan"}]})))
-        .mount(&oc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/api/session"))
-        .respond_with(SessionCreator)
-        .mount(&oc)
-        .await;
-    Mock::given(path_regex(r"^/api/session/ses_[^/]+(/agent)?$"))
-        .respond_with(SessionState(fake.clone()))
-        .mount(&oc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/session/[^/]+/prompt$"))
-        .respond_with(PromptResponder(fake.clone()))
-        .mount(&oc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/api/session/[^/]+/message$"))
-        .respond_with(MessagesResponder(fake.clone()))
-        .mount(&oc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/session/active"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
-        .mount(&oc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/api/session/ses_test/generate"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"data": {"text": "side answer", "tokens": {}, "cost": 0}})),
-        )
-        .mount(&oc)
-        .await;
+    mount_opencode(&oc, &fake).await;
 
+    let tg_extra = if tg_extra.contains("GUEST_OC") {
+        tg_extra.replace("GUEST_OC", &forward_to(&oc).await)
+    } else {
+        tg_extra.to_string()
+    };
     let text = format!(
         "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
@@ -1125,9 +1174,15 @@ async fn models_card_picks_a_provider_then_a_model() {
 async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
     const ADMIN: i64 = 777;
     let dir = tempfile::tempdir().unwrap();
-    let tg_extra = "allowed_chat_ids = [-100]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]";
-    let extra = "[opencode.projects]\nother = \"/srv/other\"";
-    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("u.sqlite3"), tg_extra, extra).await;
+    let tg_extra = format!(
+        "allowed_chat_ids = [-100]\n{}",
+        admin_entry(
+            777,
+            "/srv/other",
+            "name = \"buddy\"\nproject = \"other\"\nproviders = [\"claude-agent\"]"
+        )
+    );
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("u.sqlite3"), &tg_extra, "").await;
     let models = json!({"data": [
         {"id": "claude-haiku-5-5", "modelID": "claude-haiku-5-5", "providerID": "anthropic", "name": "Haiku", "variants": []},
         {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}
@@ -1237,8 +1292,8 @@ async fn an_admin_failure_is_reported_and_does_not_block_others() {
     const ADMIN: i64 = 777;
     let dir = tempfile::tempdir().unwrap();
     // No provider of this admin lists a model, so their session can't be set up.
-    let tg_extra = "[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"p\"\nproviders = [\"gone\"]";
-    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("f.sqlite3"), tg_extra, "").await;
+    let tg_extra = admin_entry(777, "/srv/other", "providers = [\"gone\"]");
+    let (bridge, tg, oc, _fake) = setup_full(&dir.path().join("f.sqlite3"), &tg_extra, "").await;
     Mock::given(method("GET"))
         .and(path("/api/model"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
@@ -1275,12 +1330,9 @@ async fn an_admin_moved_to_another_project_gets_a_session_there() {
             .map(|b| b["location"]["directory"].clone())
             .collect()
     };
-    for (n, project) in ["other", "p"].iter().enumerate() {
-        let tg_extra = format!(
-            "[[telegram.users]]\nid = 777\nrole = \"admin\"\nproject = \"{project}\"\nproviders = [\"claude-agent\"]"
-        );
-        let extra = "[opencode.projects]\nother = \"/srv/other\"";
-        let (bridge, _tg, oc, _fake) = setup_full(&db, &tg_extra, extra).await;
+    for (n, project) in ["/srv/other", "/srv/other2"].iter().enumerate() {
+        let tg_extra = admin_entry(777, project, "providers = [\"claude-agent\"]");
+        let (bridge, _tg, oc, _fake) = setup_full(&db, &tg_extra, "").await;
         Mock::given(method("GET"))
             .and(path("/api/model"))
             .respond_with(ResponseTemplate::new(200).set_body_json(models.clone()))
@@ -1296,7 +1348,7 @@ async fn an_admin_moved_to_another_project_gets_a_session_there() {
             .handle_update(update(810 + n as i64, ADMIN, ADMIN, "private", "hi"))
             .await
             .unwrap();
-        let expected = if n == 0 { "/srv/other" } else { "/srv/p" };
+        let expected = if n == 0 { "/srv/other" } else { "/srv/other2" };
         assert_eq!(created_dirs(&oc).await, [json!(expected)], "project {project}");
     }
 }
@@ -1470,11 +1522,12 @@ async fn cancel_leaves_the_session_in_plan_and_a_new_session_starts_in_plan() {
 
 /// An admin in project "other" with the given extra settings (e.g. `build = "edits"`), models mocked.
 async fn admin_setup(db: &std::path::Path, build: &str) -> (Arc<Bridge>, MockServer, MockServer, Arc<FakeOpenCode>) {
-    let tg_extra = format!(
-        "[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]\n{build}"
+    let tg_extra = admin_entry(
+        777,
+        "/srv/other",
+        &format!("name = \"buddy\"\nproject = \"other\"\nproviders = [\"claude-agent\"]\n{build}"),
     );
-    let extra = "[opencode.projects]\nother = \"/srv/other\"";
-    let (bridge, tg, oc, fake) = setup_full(db, &tg_extra, extra).await;
+    let (bridge, tg, oc, fake) = setup_full(db, &tg_extra, "").await;
     let models = json!({"data": [
         {"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}
     ]});
@@ -1612,6 +1665,7 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
         .lock()
         .unwrap()
         .insert(session.clone(), fake.sessions.lock().unwrap()[&session].clone());
+    fake2.dirs.lock().unwrap().insert(session.clone(), "/srv/other".into());
     bridge
         .handle_update(update(3, 777, 777, "private", "hello"))
         .await
@@ -1634,9 +1688,9 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
 
 /// An admin can't use /new, so a session deleted in OpenCode must not trap them: their next message gets a new one.
 #[tokio::test]
-async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
+async fn an_admin_whose_session_was_deleted_in_opencode_gets_it_back() {
     let dir = tempfile::tempdir().unwrap();
-    let (bridge, tg, _oc, fake) = admin_setup(
+    let (bridge, tg, oc, fake) = admin_setup(
         &dir.path().join("gone.sqlite3"),
         "build = \"full\"\nstart_in_build = true",
     )
@@ -1647,22 +1701,35 @@ async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
         .unwrap();
     let old = bridge.current_session_for_test(777).unwrap();
     fake.gone.lock().unwrap().insert(old.clone());
+    // Their OpenCode isn't asked on the poll loop (a hung container would hold everyone up): the worker finds the
+    // session gone and creates it again, under the same ID, with their rules and folder.
     bridge
         .handle_update(update(2, 777, 777, "private", "second"))
         .await
         .unwrap();
-    let new = bridge.current_session_for_test(777).unwrap();
-    assert_ne!(old, new, "a new session replaces the deleted one");
+    assert_eq!(bridge.current_session_for_test(777).unwrap(), old);
     let w = bridge.clone();
     let worker = tokio::spawn(async move { w.work().await });
     until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
     worker.abort();
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .filter(|b| b["id"] == old.as_str())
+        .collect();
+    assert_eq!(created.len(), 2, "created again: {created:?}");
+    assert_eq!(created[1]["agent"], "build");
+    assert_eq!(created[1]["location"]["directory"], "/srv/other");
     assert!(
         fake.prompts
             .lock()
             .unwrap()
             .iter()
-            .any(|(s, _, t)| s == &new && t.starts_with("second"))
+            .any(|(s, _, t)| s == &old && t.starts_with("second"))
     );
 }
 
@@ -2187,6 +2254,7 @@ async fn an_admin_cannot_close_someone_elses_session() {
 }
 
 /// Photos and files.
+mod isolation;
 mod media;
 
 #[tokio::test]
@@ -3261,64 +3329,6 @@ async fn a_listed_authors_issue_starts_in_build_and_becomes_current_and_an_edite
         .await
         .unwrap();
     assert_eq!(created_session(&oc).await["agent"], "plan");
-}
-
-#[tokio::test]
-async fn usage_adds_up_cost_per_person_and_an_admin_sees_only_their_own() {
-    let dir = tempfile::tempdir().unwrap();
-    let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("us1.sqlite3"), "").await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as f64;
-    let sessions = json!({"cursor": {}, "data": [
-        {"id": "ses_mine", "time": {"created": 1, "updated": now}, "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}},
-        {"id": "ses_buddy", "time": {"created": 1, "updated": now}, "metadata": {"createdBy": "opencode-telegram", "telegramUser": 777}}
-    ]});
-    Mock::given(method("GET"))
-        .and(path("/api/session"))
-        .and(wiremock::matchers::query_param("archived", "false"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
-        .mount(&oc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/session"))
-        .and(wiremock::matchers::query_param("archived", "true"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": []})))
-        .mount(&oc)
-        .await;
-    for (id, cost) in [("ses_mine", 1.25), ("ses_buddy", 0.5)] {
-        let msg = json!({"cursor": {}, "data": [{
-            "id": "msg_1", "type": "assistant", "content": [],
-            "time": {"created": now},
-            "model": {"id": "sonnet", "providerID": "claude-agent"},
-            "cost": cost, "tokens": {"input": 2000, "output": 300, "reasoning": 0, "cache": {"read": 10, "write": 0}}
-        }]});
-        Mock::given(method("GET"))
-            .and(path(format!("/api/session/{id}/message")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(msg))
-            .with_priority(1)
-            .mount(&oc)
-            .await;
-    }
-    bridge
-        .handle_update(update(1, USER, USER, "private", "/usage"))
-        .await
-        .unwrap();
-    let owner = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(
-        owner.contains("Today: $1.75") && owner.contains("buddy: $0.50"),
-        "{owner}"
-    );
-    bridge
-        .handle_update(update(2, 777, 777, "private", "/usage"))
-        .await
-        .unwrap();
-    let admin = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(
-        admin.contains("Today: $0.50") && !admin.contains("1.25") && !admin.contains("buddy"),
-        "{admin}"
-    );
 }
 
 #[tokio::test]

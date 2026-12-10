@@ -106,7 +106,7 @@ fn buttons(build: bool) -> Vec<Vec<Button>> {
 impl Bridge {
     /// Whether the session runs the build agent now.
     pub(super) async fn is_build(&self, session: &str) -> Result<bool> {
-        let info = self.oc.get_session(session).await?;
+        let info = self.oc_s(session).get_session(session).await?;
         Ok(info.agent.as_deref() == Some(BUILD_AGENT))
     }
 
@@ -228,21 +228,25 @@ impl Bridge {
             .pending()?
             .iter()
             .any(|p| p.session_id.as_deref() == Some(session) && p.state == crate::store::State::Active);
-        if running || self.oc.is_running(session).await? {
+        if running || self.oc_s(session).is_running(session).await? {
             return Ok("This session is running a turn. Wait for it to finish (or /stop it), then switch.".into());
         }
         let label = self.session_label(session).await;
         if build {
             let dir = self.current_dir(who)?;
-            let agents = self.oc.list_agents(&dir).await.context("cannot list OpenCode agents")?;
+            let agents = self
+                .oc(who)
+                .list_agents(&dir)
+                .await
+                .context("cannot list OpenCode agents")?;
             if !agents.iter().any(|a| a.id == BUILD_AGENT) {
                 anyhow::bail!("OpenCode has no {BUILD_AGENT:?} agent in this project");
             }
-            self.oc
+            self.oc_s(session)
                 .set_agent(session, BUILD_AGENT)
                 .await
                 .context("cannot switch the agent")?;
-            self.oc
+            self.oc_s(session)
                 .set_permissions(session, &self.build_rules(who, level))
                 .await
                 .context("cannot set build permissions")?;
@@ -262,11 +266,11 @@ impl Bridge {
         // Agent first: if the second call fails, a plan agent with build rules is reset to plan by
         // `reconcile_mode`, whereas a build agent with the plan rules could be read as a trusted build session.
         let o = &self.cfg.opencode;
-        self.oc
+        self.oc_s(session)
             .set_agent(session, &o.agent)
             .await
             .context("cannot switch the agent back")?;
-        self.oc
+        self.oc_s(session)
             .set_permissions(session, &o.permissions)
             .await
             .context("cannot restore the read-only rules")?;
@@ -279,7 +283,7 @@ impl Bridge {
     /// the build agent with older rules that aren't the plan rules (it then gets exactly their current build rules).
     /// Returns whether it is in build mode.
     pub(super) async fn reconcile_mode(&self, who: &Who, session: &str) -> Result<bool> {
-        let info = self.oc.get_session(session).await?;
+        let info = self.oc_s(session).get_session(session).await?;
         // A schedule's session never builds, whatever its person may do.
         let level = if session.starts_with(super::schedule::SCHEDULE_SESSION_PREFIX) {
             BuildLevel::None
@@ -307,7 +311,7 @@ impl Bridge {
                 user = who.id,
                 "build session with old rules; applying the current build rules"
             );
-            self.oc
+            self.oc_s(session)
                 .set_permissions(session, &build_rules)
                 .await
                 .context("cannot set the session's permission rules")?;
@@ -325,7 +329,7 @@ impl Bridge {
                 session,
                 "plan session has other rules than the plan rules; resetting them"
             );
-            self.oc
+            self.oc_s(session)
                 .set_permissions(session, plan_rules)
                 .await
                 .context("cannot set the session's permission rules")?;

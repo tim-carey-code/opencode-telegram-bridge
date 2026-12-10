@@ -318,7 +318,7 @@ impl Bridge {
     pub(super) async fn effort_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
         let dir = self.current_dir(who)?;
         let current = self.session_model(&self.current_session(who)?, &dir).await?;
-        let models = self.oc.list_models(&dir).await?;
+        let models = self.oc(who).list_models(&dir).await?;
         let levels = current
             .as_ref()
             .and_then(|c| models.iter().find(|m| m.matches(c)))
