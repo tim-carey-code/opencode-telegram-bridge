@@ -139,5 +139,5 @@ progress_after_secs = 10
 # timeout_secs = 120
 # max_reply_tokens = 1024
 # context_tokens = 8192
-# system_prompt = "Extra instructions added after the built-in ones."
+# system_prompt = "Extra instructions added after the built-in ones (which already name the model and today's date)."
 # for_admins = false                  # true: admins' plain messages chat too (they use /ask for their project)

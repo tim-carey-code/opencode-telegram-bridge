@@ -30,7 +30,7 @@ const MAX_WAITING: usize = 3;
 pub(super) struct Chat {
     client: ollama::Client,
     cfg: OllamaConfig,
-    /// The built-in system prompt plus the owner's extra instructions.
+    /// A sample of the system prompt, used only to size the history budget (the date is filled in per request).
     system: String,
     /// Per (person, chat): the recent conversation. Held while the model answers, so one person's messages in
     /// one chat are answered in order.
@@ -53,10 +53,7 @@ impl Drop for Waiting<'_> {
 
 impl Chat {
     pub(super) fn new(cfg: &OllamaConfig) -> anyhow::Result<Self> {
-        let system = match &cfg.system_prompt {
-            Some(extra) => format!("{}\n\n{extra}", ollama::SYSTEM_PROMPT),
-            None => ollama::SYSTEM_PROMPT.to_string(),
-        };
+        let system = ollama::system_prompt(&cfg.model, "0000-00-00", cfg.system_prompt.as_deref());
         Ok(Self {
             client: ollama::Client::new(cfg)?,
             cfg: cfg.clone(),
@@ -171,7 +168,11 @@ impl Bridge {
         };
         let mut messages = vec![ChatMessage {
             role: "system",
-            content: c.system.clone(),
+            content: ollama::system_prompt(
+                &c.cfg.model,
+                &crate::schedule::format_utc(crate::store::now_ms())[..10],
+                c.cfg.system_prompt.as_deref(),
+            ),
         }];
         messages.extend(history.iter().cloned());
         messages.push(ChatMessage::user(text));
