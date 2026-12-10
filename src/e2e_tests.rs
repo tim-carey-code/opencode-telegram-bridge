@@ -2156,6 +2156,60 @@ async fn closing_a_session_from_the_sessions_card_archives_it_and_drops_its_wait
 }
 
 #[tokio::test]
+async fn several_sessions_can_be_closed_at_once_from_the_sessions_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("closemulti.sqlite3")).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_a", "title": "A", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_b", "title": "B", "time": {"created": 1, "updated": 2},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "title": "Current", "time": {"created": 1, "updated": 3},
+         "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/sessions"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let edits = async || bodies(&tg, "/editMessageText").await.len();
+    // Close a session… → Select several… → tick 1 and 2 (ses_test and ses_b, newest first) → Close selected.
+    for (n, data) in ["c:x:0", "c:m:0", "c:t:0", "c:t:1", "c:z:0"].iter().enumerate() {
+        bridge
+            .handle_update(tap(2 + n as i64, USER, USER, card_id, data))
+            .await
+            .unwrap();
+        until(async || edits().await == n + 1).await;
+    }
+    let confirm = bodies(&tg, "/editMessageText").await[4]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(confirm.starts_with("Close 2 sessions?"), "{confirm}");
+    let patched = async |id: &str| {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method.as_str() == "PATCH" && r.url.path() == format!("/api/session/{id}"))
+    };
+    assert!(!patched("ses_b").await, "nothing closed before confirming");
+    bridge
+        .handle_update(tap(9, USER, USER, card_id, "c:y:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 6).await;
+    assert!(patched("ses_b").await && patched("ses_test").await);
+    assert!(!patched("ses_a").await, "the unticked session stays open");
+}
+
+#[tokio::test]
 async fn an_admin_cannot_close_someone_elses_session() {
     let dir = tempfile::tempdir().unwrap();
     let (bridge, tg, oc, _fake) = admin_setup(&dir.path().join("cx.sqlite3"), "").await;

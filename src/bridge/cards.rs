@@ -34,6 +34,10 @@ pub(super) enum Card {
     CloseList { items: Vec<String> },
     /// "Close this session?" for one session.
     CloseConfirm { session: String },
+    /// Toggle buttons for closing several sessions at once; `selected` are indexes into `items`.
+    CloseMulti { items: Vec<String>, selected: Vec<usize> },
+    /// "Close these sessions?" for the chosen session IDs.
+    CloseMultiConfirm { items: Vec<String> },
     /// The dashboard; a tap refreshes it.
     Dashboard,
     /// Plan or build for one session.
@@ -236,7 +240,26 @@ fn close_list_buttons(ids: &[String]) -> Vec<Vec<Button>> {
         .enumerate()
         .map(|(i, _)| button(format!("{}", i + 1), format!("c:k:{i}")))
         .collect();
-    rows(buttons, 5)
+    let mut out = rows(buttons, 5);
+    out.push(vec![button("☑ Select several…", "c:m:0".into())]);
+    out
+}
+
+/// Toggle buttons for closing several sessions; a ticked number is selected.
+fn close_multi_buttons(count: usize, selected: &[usize]) -> Vec<Vec<Button>> {
+    let buttons = (0..count)
+        .map(|i| {
+            let mark = if selected.contains(&i) { "☑ " } else { "☐ " };
+            button(format!("{mark}{}", i + 1), format!("c:t:{i}"))
+        })
+        .collect();
+    let mut out = rows(buttons, 5);
+    out.push(vec![button("Select all", "c:a:0".into())]);
+    out.push(vec![
+        button(format!("✖ Close selected ({})", selected.len()), "c:z:0".into()),
+        button("Cancel", "c:z:1".into()),
+    ]);
+    out
 }
 
 /// Parse `c:<action>:<n>`.
@@ -544,6 +567,109 @@ impl Bridge {
                 .await;
                 Ok(())
             }
+            (Card::CloseList { items }, 'm') => {
+                let list = self.sessions_inner(who, "").await?;
+                let text = format!("{list}\n\nTap the sessions to close, then \"Close selected\".");
+                let rows = close_multi_buttons(items.len(), &[]);
+                let card = Card::CloseMulti {
+                    items,
+                    selected: Vec::new(),
+                };
+                self.edit(who, chat, message, &text, &rows, Some(&card)).await;
+                Ok(())
+            }
+            (Card::CloseMulti { items, mut selected }, 't' | 'a') => {
+                if action == 't' {
+                    if n >= items.len() {
+                        return self.stale(who, chat, message, stale).await;
+                    }
+                    match selected.iter().position(|&i| i == n) {
+                        Some(p) => {
+                            selected.remove(p);
+                        }
+                        None => selected.push(n),
+                    }
+                } else {
+                    selected = if selected.len() == items.len() {
+                        Vec::new()
+                    } else {
+                        (0..items.len()).collect()
+                    };
+                }
+                let list = self.sessions_inner(who, "").await?;
+                let text = format!("{list}\n\nTap the sessions to close, then \"Close selected\".");
+                let rows = close_multi_buttons(items.len(), &selected);
+                self.edit(
+                    who,
+                    chat,
+                    message,
+                    &text,
+                    &rows,
+                    Some(&Card::CloseMulti { items, selected }),
+                )
+                .await;
+                Ok(())
+            }
+            (Card::CloseMulti { items, selected }, 'z') => {
+                if n != 0 || selected.is_empty() {
+                    let text = if n != 0 {
+                        "Cancelled. Nothing was closed."
+                    } else {
+                        "Nothing was selected, so nothing was closed."
+                    };
+                    self.edit(who, chat, message, text, &[], None).await;
+                    return Ok(());
+                }
+                let mut chosen: Vec<String> = Vec::new();
+                for i in selected {
+                    if let Some(id) = items.get(i)
+                        && !chosen.contains(id)
+                    {
+                        chosen.push(id.clone());
+                    }
+                }
+                let mut labels = Vec::new();
+                for id in &chosen {
+                    labels.push(format!("• {}", self.session_label(id).await));
+                }
+                let text = format!(
+                    "Close {} sessions?\n\n{}\n\nEach stops its running turn and drops its waiting prompts. They are \
+                     archived, not deleted: their history stays in OpenCode.",
+                    chosen.len(),
+                    labels.join("\n")
+                );
+                let rows = vec![vec![
+                    button("✅ Yes, close them", "c:y:0".into()),
+                    button("Cancel", "c:y:1".into()),
+                ]];
+                self.edit(
+                    who,
+                    chat,
+                    message,
+                    &text,
+                    &rows,
+                    Some(&Card::CloseMultiConfirm { items: chosen }),
+                )
+                .await;
+                Ok(())
+            }
+            (Card::CloseMultiConfirm { items }, 'y') => {
+                let text = if n == 0 {
+                    let mut lines = Vec::new();
+                    for id in &items {
+                        // Each close re-checks that the session is still this person's.
+                        match self.close_session(who, id).await {
+                            Ok(t) => lines.push(t),
+                            Err(e) => lines.push(format!("Could not close a session: {e:#}")),
+                        }
+                    }
+                    lines.join("\n")
+                } else {
+                    "Cancelled. Nothing was closed.".into()
+                };
+                self.edit(who, chat, message, &text, &[], None).await;
+                Ok(())
+            }
             (Card::CloseConfirm { session }, 'y') => {
                 let text = if n == 0 {
                     self.close_session(who, &session).await?
@@ -724,6 +850,14 @@ mod tests {
                 assert!(data.len() <= 64);
             }
         }
+    }
+
+    #[test]
+    fn close_multi_buttons_show_ticks_and_count() {
+        let rows = close_multi_buttons(3, &[1]);
+        assert_eq!(rows[0][0], ("☐ 1".into(), "c:t:0".into()));
+        assert_eq!(rows[0][1], ("☑ 2".into(), "c:t:1".into()));
+        assert_eq!(rows.last().unwrap()[0], ("✖ Close selected (1)".into(), "c:z:0".into()));
     }
 
     #[test]
