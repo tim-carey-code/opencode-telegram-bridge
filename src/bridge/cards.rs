@@ -48,6 +48,9 @@ pub(super) enum Card {
     Undo { session: String, message_id: String },
     /// "Do what the chat assistant proposed?" (`chat_tools`): Confirm runs the stored action, once.
     Tool { action: super::chat_tools::ToolAction },
+    /// The "Send to OpenCode" button under a chat answer: the owner's own message, sent by their tap to a new read-only
+    /// plan session. `reply_to` is that message's ID (0: none).
+    SendToOpenCode { text: String, reply_to: i64 },
     /// "Push and open a PR?" after a build turn.
     OpenPr {
         session: String,
@@ -78,6 +81,9 @@ struct Stored {
     #[serde(flatten)]
     card: Card,
 }
+
+/// The label of the button under a chat answer.
+const SEND_BUTTON: &str = "▶ Send to OpenCode (plan, read-only)";
 
 fn card_key(chat: i64, message: i64) -> String {
     format!("card:{chat}:{message}")
@@ -326,6 +332,88 @@ impl Bridge {
         stored.user == who.id && stored.card.switches_context(action, n, &current)
     }
 
+    /// Whether a chat answer to `text` gets the "Send to OpenCode" button: only the owner, only where a read-only plan
+    /// session may start (their private chat, or a group tied to a project, as with the chat model's `dispatch`), and
+    /// only for a message `dispatch_plan` would accept.
+    pub(super) fn send_button_applies(&self, who: &Who, chat: i64, text: &str) -> bool {
+        let place =
+            chat == who.id || (chat < 0 && self.cfg.telegram.group_projects.iter().any(|(id, _, _)| *id == chat));
+        who.is_owner()
+            && place
+            && !text.trim().is_empty()
+            && text.chars().count() <= super::dispatch::MAX_TEXT
+            && !text.chars().any(super::chat_tools::invisible)
+    }
+
+    /// Send a chat answer with the "Send to OpenCode" button on its last message, and remember what the button does.
+    pub(super) async fn send_with_send_button(
+        &self,
+        who: &Who,
+        chat: i64,
+        reply_to: Option<i64>,
+        answer: &str,
+        text: &str,
+    ) {
+        let rows = vec![vec![button(SEND_BUTTON, "c:w:0".into())]];
+        let ids = self
+            .tg
+            .send_markdown_with_buttons(chat, answer, reply_to, &rows)
+            .await
+            .unwrap_or_else(|e| {
+                error!("sending a Telegram message failed: {e}");
+                Vec::new()
+            });
+        if let Some(last) = ids.last() {
+            let card = Card::SendToOpenCode {
+                text: text.to_string(),
+                reply_to: reply_to.unwrap_or(0),
+            };
+            if let Err(e) = self.store.set(&card_key(chat, *last), &stored(who, &card)) {
+                error!("cannot store a card: {e:#}");
+            }
+        }
+    }
+
+    /// A tap on "Send to OpenCode": queue the owner's own message, word for word, in a new plan session (the same code
+    /// as the chat model's `dispatch`: read-only whatever the owner's build settings, in the current project, or the
+    /// group's own project). The tap is the owner's decision; nothing the model wrote is sent.
+    async fn send_to_opencode_tap(
+        &self,
+        who: &Who,
+        chat: i64,
+        message: i64,
+        update_id: i64,
+        text: &str,
+        reply_to: i64,
+    ) -> Result<()> {
+        if !who.is_owner() {
+            return self
+                .stale(who, chat, message, "Only the bot's owner can use this button.")
+                .await;
+        }
+        // Once per button, even when two taps arrive together (taps run off the poll loop).
+        let claim = format!("sendcard:{chat}:{message}");
+        if !self.store.claim(&claim)? {
+            return Ok(());
+        }
+        let mid = (reply_to > 0).then_some(reply_to);
+        match self.dispatch_plan(who, chat, mid, update_id, text, None).await {
+            Ok(()) => {
+                // The acknowledgement is the bridge's own "Sent to OpenCode (plan, read-only) in <project>" reply.
+                if let Err(e) = self.tg.clear_keyboard(chat, message).await {
+                    warn!("removing a button failed: {e}");
+                }
+                self.store.delete(&card_key(chat, message))?;
+            }
+            Err(why) => {
+                // Nothing was sent: say why and keep the button, so it can be tapped again.
+                self.store.delete(&claim)?;
+                self.reply_only(chat, Some(message), &why).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Send a card and remember what it offers.
     pub(super) async fn send_card(
         &self,
@@ -524,6 +612,10 @@ impl Bridge {
         let stale = "This card is out of date. Send the command again.";
         match (card, action) {
             (Card::Tool { action }, 'q') => self.tool_tap(who, chat, message, update_id, action, n).await,
+            (Card::SendToOpenCode { text, reply_to }, 'w') => {
+                self.send_to_opencode_tap(who, chat, message, update_id, &text, reply_to)
+                    .await
+            }
             (Card::Providers { items }, 'p') => {
                 let Some(provider) = items.get(n) else {
                     return self.stale(who, chat, message, stale).await;

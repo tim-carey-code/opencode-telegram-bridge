@@ -206,6 +206,10 @@ async fn setup_in(
         .respond_with(ok(json!(true)))
         .mount(&tg)
         .await;
+    Mock::given(path("/bot123:test-token/editMessageReplyMarkup"))
+        .respond_with(ok(json!(true)))
+        .mount(&tg)
+        .await;
     Mock::given(path("/bot123:test-token/deleteMessage"))
         .respond_with(ok(json!(true)))
         .mount(&tg)
@@ -328,23 +332,40 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
     );
     assert!(body["id"].as_str().unwrap().starts_with("ses_"));
 
-    // The command menu is replaced with the bridge's own commands.
-    let menu = tg
+    // The command menus are replaced with the bridge's own: a short default one (groups, admins, everyone) and the
+    // owner's full one, set for the owner's chat only.
+    let menus: Vec<Value> = tg
         .received_requests()
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.url.path().ends_with("/setMyCommands"))
-        .expect("setMyCommands called");
-    let menu: Value = serde_json::from_slice(&menu.body).unwrap();
-    let names: Vec<_> = menu["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["command"].as_str().unwrap())
+        .filter(|r| r.url.path().ends_with("/setMyCommands"))
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
         .collect();
-    assert_eq!(names.len(), crate::bridge::COMMANDS.len());
-    assert!(names.contains(&"effort") && names.contains(&"queue"));
+    assert_eq!(menus.len(), 2, "{menus:?}");
+    let names = |m: &Value| -> Vec<String> {
+        m["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let default = menus.iter().find(|m| m.get("scope").is_none()).expect("a default menu");
+    assert_eq!(names(default), ["ask", "new", "status", "stop", "help"]);
+    let owner = menus
+        .iter()
+        .find(|m| m.get("scope").is_some())
+        .expect("the owner's menu");
+    assert_eq!(owner["scope"]["type"], "chat");
+    assert_eq!(owner["scope"]["chat_id"], USER);
+    let owner_names = names(owner);
+    assert_eq!(owner_names.len(), 18);
+    assert!(owner_names.contains(&"effort".to_string()) && owner_names.contains(&"spawn".to_string()));
+    assert!(
+        !owner_names.contains(&"queue".to_string()),
+        "folded commands are not in the menu"
+    );
 
     // Strangers and groups are ignored silently.
     bridge
@@ -3935,13 +3956,15 @@ async fn help_explains_the_routing_when_the_chat_model_is_on() {
         .await
         .unwrap();
     let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.starts_with("Where your messages go:"), "{text}");
+    assert!(text.contains("• plain text → chat with a small local model"), "{text}");
     assert!(
-        text.starts_with("Plain messages chat with a small local model"),
+        text.contains("/ask <prompt>, a photo or a file → OpenCode") && !text.contains("Send any text to queue it"),
         "{text}"
     );
+    // The commands follow, grouped, from the command table.
     assert!(
-        text.contains("/ask <prompt>") && !text.contains("Send any text to queue it"),
-        "{text}"
+        text.contains("\nWork\n") && text.contains("\nControl\n") && text.contains("(also /queue /dashboard /dash)")
     );
 }
 
@@ -3985,7 +4008,9 @@ async fn admins_keep_sending_plain_messages_to_opencode_unless_the_owner_lets_th
                 .unwrap();
             let help = sent_texts(&tg).await.last().unwrap().clone();
             assert!(
-                help.starts_with("Plain messages chat") && help.contains("start your message with /ask"),
+                help.starts_with("Where your messages go:")
+                    && help.contains("chat with a small local model")
+                    && help.contains("/ask <prompt>, a photo or a file → OpenCode"),
                 "{help}"
             );
             assert!(!help.contains("Just mention me"), "{help}");
@@ -4062,8 +4087,27 @@ async fn tools_setup_with(
     (bridge, tg, oc, ol)
 }
 
-/// The cards (messages with buttons) the bot sent: (message id, text, button data).
+/// The cards (messages with buttons) the bot sent: (message id, text, button data). The "Send to OpenCode" button
+/// under a chat answer is not a card here: see `send_buttons_sent`.
 async fn cards_sent(tg: &MockServer) -> Vec<(i64, String, Vec<String>)> {
+    all_buttons_sent(tg)
+        .await
+        .into_iter()
+        .filter(|(_, _, data)| data != &["c:w:0"])
+        .collect()
+}
+
+/// The chat answers that carry the "Send to OpenCode" button: (message id, text).
+async fn send_buttons_sent(tg: &MockServer) -> Vec<(i64, String)> {
+    all_buttons_sent(tg)
+        .await
+        .into_iter()
+        .filter(|(_, _, data)| data == &["c:w:0"])
+        .map(|(id, text, _)| (id, text))
+        .collect()
+}
+
+async fn all_buttons_sent(tg: &MockServer) -> Vec<(i64, String, Vec<String>)> {
     let mut out = Vec::new();
     for (i, b) in bodies(tg, "/sendMessage").await.iter().enumerate() {
         if let Some(rows) = b["reply_markup"]["inline_keyboard"].as_array() {
@@ -5614,4 +5658,344 @@ async fn a_message_right_after_confirming_a_chat_cards_prompt_queues_behind_it()
         ["run the tests", "and then this"],
         "the confirmed prompt comes first"
     );
+}
+
+// ---- command table, menus and the "Send to OpenCode" button ----
+
+fn group_tap(update_id: i64, from: i64, chat: i64, message_id: i64, data: &str) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "callback_query": {"id": format!("cq{update_id}"), "from": {"id": from, "is_bot": false},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "supergroup"}}, "data": data}
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_chat_answer_has_a_button_that_sends_the_owners_exact_words_to_a_plan_session() {
+    let dir = tempfile::tempdir().unwrap();
+    // The owner builds by default: the button's session must still be plan.
+    let (bridge, tg, oc, ol) = tools_setup_with(
+        &dir.path().join("b1.sqlite3"),
+        "owner_starts_in_build = true",
+        "",
+        "",
+        vec![],
+        "That sounds like a question for OpenCode.",
+    )
+    .await;
+    let words = "how does the sfx loader   work?  Please <b>check</b> `src/sfx.rs`";
+    bridge
+        .handle_update(update(5, USER, USER, "private", words))
+        .await
+        .unwrap();
+    until(async || !send_buttons_sent(&tg).await.is_empty()).await;
+    let sent = send_buttons_sent(&tg).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].1.starts_with("That sounds like a question for OpenCode."),
+        "{sent:?}"
+    );
+    let markup = bodies(&tg, "/sendMessage").await.pop().unwrap();
+    assert_eq!(
+        markup["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "▶ Send to OpenCode (plan, read-only)"
+    );
+    // Showing the button sends nothing: no session, nothing queued, nothing else asked of OpenCode.
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    assert_eq!(created_session_count(&oc).await, 1, "only the owner's ordinary session");
+    let before = created_session_count(&oc).await;
+    assert_eq!(chat_requests(&ol).await.len(), 1);
+
+    bridge
+        .handle_update(tap(6, USER, USER, sent[0].0, "c:w:0"))
+        .await
+        .unwrap();
+    until(async || bridge.pending_count_for_test() == 1).await;
+    // A second tap (or a double tap) does nothing more.
+    bridge
+        .handle_update(tap(7, USER, USER, sent[0].0, "c:w:0"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(bridge.pending_count_for_test(), 1);
+
+    // A new read-only session, whatever the owner's build setting, holding exactly the owner's words.
+    let creates = session_creates(&oc).await;
+    assert_eq!(creates.len(), before + 1, "{creates:?}");
+    let made = creates.last().unwrap();
+    assert_eq!(made["id"], "ses_telegram_dispatch_6");
+    assert_eq!(made["agent"], "plan");
+    assert_eq!(made["permissions"][0]["effect"], "deny");
+    for rule in made["permissions"].as_array().unwrap() {
+        let writes = matches!(rule["action"].as_str(), Some("edit" | "shell" | "external_directory"));
+        assert!(!(writes && rule["effect"] == "allow"), "{made}");
+    }
+    let q = Store::open(&dir.path().join("b1.sqlite3")).unwrap().pending().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].text, words);
+    assert_eq!(q[0].session_id.as_deref(), Some("ses_telegram_dispatch_6"));
+    assert_eq!(
+        q[0].tg_message_id, 50,
+        "the answer threads under the owner's own message"
+    );
+    // The bridge's own acknowledgement names the project and mode, and the button is gone.
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("Sent to OpenCode (plan, read-only)"))
+    })
+    .await;
+    let clears = bodies(&tg, "/editMessageReplyMarkup").await;
+    assert_eq!(clears.len(), 1, "{clears:?}");
+    assert_eq!(clears[0]["message_id"], sent[0].0);
+    assert_eq!(clears[0]["reply_markup"]["inline_keyboard"], json!([]));
+    // The chat model ran once: the tap never asked it anything.
+    assert_eq!(chat_requests(&ol).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_button_is_the_owners_alone_and_only_where_a_plan_session_may_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = -100;
+    let tied = -200;
+    let tg_extra = format!(
+        "allowed_chat_ids = [{group}, {tied}]\ngroup_projects = {{ \"{tied}\" = \"other\" }}\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]"
+    );
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir.path().join("b2.sqlite3"),
+        "for_admins = true",
+        &tg_extra,
+        vec![],
+        "A chat answer.",
+    )
+    .await;
+    // The owner: in the private chat and in a group tied to a project, but not in an untied group.
+    bridge
+        .handle_update(update(1, USER, USER, "private", "private question"))
+        .await
+        .unwrap();
+    until(async || send_buttons_sent(&tg).await.len() == 1).await;
+    bridge
+        .handle_update(update(2, USER, tied, "supergroup", "@example_bot tied question"))
+        .await
+        .unwrap();
+    until(async || send_buttons_sent(&tg).await.len() == 2).await;
+    bridge
+        .handle_update(update(3, USER, group, "supergroup", "@example_bot untied question"))
+        .await
+        .unwrap();
+    // Hidden characters in the message: nothing is offered that the dispatch path would refuse.
+    bridge
+        .handle_update(update(4, USER, USER, "private", "sneaky\u{202e} question"))
+        .await
+        .unwrap();
+    // An admin may chat (`for_admins`) but is never offered the button.
+    bridge
+        .handle_update(update(5, 777, 777, "private", "admin question"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .filter(|t| t.starts_with("A chat answer."))
+            .count()
+            == 5
+    })
+    .await;
+    assert_eq!(send_buttons_sent(&tg).await.len(), 2, "only the two the owner may use");
+
+    // An admin tapping the owner's button gets nothing: the card belongs to the owner.
+    let owner_button = send_buttons_sent(&tg).await[0].0;
+    bridge
+        .handle_update(tap(9, 777, 777, owner_button, "c:w:0"))
+        .await
+        .unwrap();
+    // The button in the tied group queues into that group's project, in plan.
+    let group_button = send_buttons_sent(&tg).await[1].0;
+    bridge
+        .handle_update(group_tap(10, USER, tied, group_button, "c:w:0"))
+        .await
+        .unwrap();
+    until(async || bridge.pending_count_for_test() == 1).await;
+    let q = Store::open(&dir.path().join("b2.sqlite3")).unwrap().pending().unwrap();
+    assert_eq!(q[0].text, "tied question");
+    assert_eq!(q[0].chat_id, tied);
+    assert!(
+        q[0].session_id
+            .as_deref()
+            .unwrap()
+            .starts_with("ses_telegram_dispatch_")
+    );
+}
+
+#[tokio::test]
+async fn a_refused_send_keeps_the_button_for_another_try() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _ol) = tools_setup(&dir.path().join("b3.sqlite3"), "", "", vec![], "answer").await;
+    // Three dispatched prompts are already waiting: the cap refuses a fourth.
+    let store = Store::open(&dir.path().join("b3.sqlite3")).unwrap();
+    for i in 0..3 {
+        store
+            .enqueue(
+                100 + i,
+                USER,
+                1,
+                "waiting",
+                &format!("ses_telegram_dispatch_{}", 100 + i),
+                USER,
+            )
+            .unwrap();
+    }
+    bridge
+        .handle_update(update(1, USER, USER, "private", "one more"))
+        .await
+        .unwrap();
+    until(async || !send_buttons_sent(&tg).await.is_empty()).await;
+    let button = send_buttons_sent(&tg).await[0].0;
+    bridge.handle_update(tap(2, USER, USER, button, "c:w:0")).await.unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("dispatched jobs are already waiting"))
+    })
+    .await;
+    // Nothing was sent, the button was not taken off, and tapping again after one finished would work.
+    assert!(bodies(&tg, "/editMessageReplyMarkup").await.is_empty());
+    assert_eq!(bridge.pending_count_for_test(), 3);
+    assert!(
+        store.claim(&format!("sendcard:{USER}:{button}")).unwrap(),
+        "the claim was released"
+    );
+}
+
+#[tokio::test]
+async fn the_menus_are_short_for_everyone_else_and_help_names_no_owner_only_command_to_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let ol = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "chatty"}})))
+        .mount(&ol)
+        .await;
+    let tg_extra = "[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]";
+    let extra = format!(
+        "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\nfor_admins = true\n",
+        ol.uri()
+    );
+    let (bridge, tg, oc, _f) = setup_full(&dir.path().join("m1.sqlite3"), tg_extra, &extra).await;
+    let models = json!({"data": [{"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}]});
+    Mock::given(method("GET"))
+        .and(path("/api/model"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(models))
+        .mount(&oc)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/session/[^/]+/model$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+
+    // Telegram got the short menu without a scope (everyone, groups, admins) and the long one for the owner's chat.
+    let menus = bodies(&tg, "/setMyCommands").await;
+    let default = menus.iter().find(|m| m.get("scope").is_none()).unwrap();
+    let short: Vec<&str> = default["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    for owner_only in ["spawn", "project", "schedule"] {
+        assert!(!short.contains(&owner_only), "{short:?}");
+    }
+    assert_eq!(short, ["ask", "new", "status", "stop", "help"]);
+    assert_eq!(
+        bodies(&tg, "/deleteMyCommands").await.len(),
+        3,
+        "old menus in the broad scopes are cleared"
+    );
+
+    // An admin's /help (with or without the chat model) names no owner-only command; the owner's names them all.
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/help"))
+        .await
+        .unwrap();
+    let admin_help = sent_texts(&tg).await.last().unwrap().clone();
+    for name in crate::bridge::owner_only_names_for_test() {
+        assert!(!admin_help.contains(&format!("/{name}")), "{name} in {admin_help}");
+    }
+    assert!(
+        admin_help.contains("a plain message → chat with a small local model"),
+        "{admin_help}"
+    );
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/help"))
+        .await
+        .unwrap();
+    let owner_help = sent_texts(&tg).await.last().unwrap().clone();
+    for name in crate::bridge::owner_only_names_for_test() {
+        assert!(
+            owner_help.contains(&format!("/{name}")),
+            "{name} missing from {owner_help}"
+        );
+    }
+    // Aliases are gated like the command they were folded into.
+    for (i, text) in [
+        "/issue 3",
+        "/projects",
+        "/schedules",
+        "/unschedule 1",
+        "/schedule",
+        "/spawn x",
+        "/project",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bridge
+            .handle_update(update(10 + i as i64, 777, 777, "private", text))
+            .await
+            .unwrap();
+        let reply = sent_texts(&tg).await.last().unwrap().clone();
+        assert_eq!(reply, "Only the owner can do that.", "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_bare_schedule_lists_the_schedules_and_the_old_names_still_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _f) = setup(&dir.path().join("s1.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/schedule"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().starts_with("No schedules."));
+    for (i, text) in [
+        "/schedules",
+        "/queue",
+        "/dashboard",
+        "/dash",
+        "/projects",
+        "/models",
+        "/session",
+        "/start",
+        "/code",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = sent_texts(&tg).await.len();
+        bridge
+            .handle_update(update(2 + i as i64, USER, USER, "private", text))
+            .await
+            .unwrap();
+        until(async || sent_texts(&tg).await.len() > before).await;
+        let reply = sent_texts(&tg).await.last().unwrap().clone();
+        assert!(!reply.starts_with("Unknown command"), "{text}: {reply}");
+    }
 }

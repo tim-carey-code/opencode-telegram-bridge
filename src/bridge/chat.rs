@@ -127,17 +127,13 @@ impl Bridge {
         }
     }
 
-    /// A short note for `/help`, when plain messages go to the chat model.
-    pub(super) fn chat_help_note(&self, who: &Who) -> Option<String> {
-        let c = self.chat.as_ref().filter(|_| self.chat_applies(who))?;
-        let who_is_it = match c.client.host() {
+    /// What the chat model is, for `/help`'s routing table.
+    pub(super) fn describe_chat(&self) -> Option<String> {
+        let c = self.chat.as_ref()?;
+        Some(match c.client.host() {
             Host::Ollama => format!("a small local model ({})", c.cfg.model),
             Host::OpenCode => format!("{} through OpenCode", c.cfg.model),
-        };
-        Some(format!(
-            "Plain messages chat with {who_is_it}, which has no coding tools and can't see your files. \
-             To work with OpenCode, use /ask <prompt> (or /code), reply to one of its answers, or send a photo or file."
-        ))
+        })
     }
 
     /// Forget this person's chat history, in every chat (`/new`).
@@ -268,8 +264,15 @@ impl Bridge {
                 drop(history);
                 // The label is added by the bridge, after the model's text, so a chat answer is never mistaken for
                 // OpenCode's (or for a "Queued" acknowledgement). It is not part of the history.
-                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{}", label(c.client.host())))
-                    .await;
+                let answer = format!("{answer}\n\n{}", label(c.client.host()));
+                // The owner gets a button under the answer that sends their own message, word for word, to a new
+                // read-only plan session (see `send_to_opencode_tap`): the way from "that's a coding question" to
+                // OpenCode without retyping it, and without the model deciding anything.
+                if self.send_button_applies(who, chat, text) {
+                    self.send_with_send_button(who, chat, reply_to, &answer, text).await;
+                } else {
+                    self.reply_markdown(chat, reply_to, &answer).await;
+                }
             }
             Err(e) => {
                 // The error text holds no URL and no message content; log it for the person running the bot.

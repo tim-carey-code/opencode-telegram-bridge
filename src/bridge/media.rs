@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use super::{Bridge, Command, parse_command, short_error};
+use super::{Bridge, Command, parse_command, registry, short_error};
 use crate::attachments::{self, ACCEPTED, Attachment, MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES};
 use crate::store::{self, MediaPart, Prompt};
 use crate::telegram::{self, DownloadError};
@@ -98,13 +98,17 @@ impl Bridge {
             None if !msg.has_attachment() => Some(format!("I accept text, and {ACCEPTED}")),
             None => None,
         };
-        let text = match text.as_deref().map(parse_command) {
+        let text = match text.as_deref() {
             None => None,
-            Some(Command::Prompt(t) | Command::Ask(t)) => Some(t.to_string()),
-            Some(_) => {
-                refused.get_or_insert_with(|| COMMAND_WITH_FILES.to_string());
-                Some(String::new())
-            }
+            // A plain caption, or one that starts a command a file may caption (`/ask`, `/code`: the command table).
+            Some(t) => match parse_command(t) {
+                Command::Prompt(p) => Some(p.to_string()),
+                Command::Ask(p) if registry::takes_files(t) => Some(p.to_string()),
+                _ => {
+                    refused.get_or_insert_with(|| COMMAND_WITH_FILES.to_string());
+                    Some(String::new())
+                }
+            },
         };
         if !album && let Some(why) = &refused {
             if text.is_some() {

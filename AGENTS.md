@@ -57,6 +57,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/media.rs` | Photos and files: intake, album grouping, download, refusals, `files` for the worker |
 | `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
+| `src/bridge/registry.rs` | The command table (`SPECS`, `ALIASES`): names, aliases, group, owner-only, menu, off-loop, caption rule, help text, from which the "/" menus, `/help`, `parse_command`, the owner gate and the off-loop list are all derived; also the routing table `/help` shows (`routes`) |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
@@ -137,6 +138,27 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   that it can't change anything alone; keep it honest if tools change.
   Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
   that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
+- **One command table.** Every command is a row in `src/bridge/registry.rs` (`SPECS`: about 18 visible commands in groups;
+  `ALIASES`: the older names, each keeping its own behaviour and inheriting the owner-only, off-loop and caption flags of
+  the command it was folded into). The Telegram menus, `/help`, `parse_command`, the owner gate in `dispatch`, the
+  off-loop list in `handle_update` and the photo-caption rule in `media.rs` read the table; never list command names
+  anywhere else. A new command is a row plus a `Command` variant and a `dispatch` arm; a test checks names are unique, every
+  old name still parses and aliases are gated like their parent. **Menus are cosmetic:** the default ("/" menu) is the short
+  one (ask, new, status, stop, help: only non-owner-only commands, enforced by `registry::menu`) and the full one is set for
+  the owner's private chat only (`Bridge::set_menus`); who may run a command is checked when it runs, never by the menu. An
+  admin's `/help` text still names no commands (except `/ask` when the chat model is on for admins); the short menu is the
+  one place an admin sees command names, and it holds only commands admins may use.
+- **`/help` shows the routing.** `registry::routes` is the one place that says where a plain message, `/ask`, a photo, a
+  reply and `/spawn` go, for this role and place (private chat or group, tied to a project or not, chat model on or off);
+  change it with the routing rules, not separately. Admin versions name no owner-only command.
+- **"Send to OpenCode" is the owner's tap, never a fallback.** Under a chat answer in the owner's private chat, or in a group
+  tied to a project (`send_button_applies`), the bridge adds a button (`Card::SendToOpenCode`, `c:w:0`) holding the owner's
+  own message text. The tap (owner only, once per button through `store.claim`, released if nothing was sent) calls
+  `dispatch_plan`: a NEW plan session (plan agent and rules whatever `owner_starts_in_build` says), the message queued word
+  for word, the same caps and refusals as the `dispatch` tool, in the group case only the group's own project. Never offered to
+  admins, never for text over `MAX_TEXT` or with invisible characters, never anything the model wrote. It does not change
+  the current session or project, so it may run off the poll loop. Do not widen it to build, to admins or to a model-chosen
+  text or project.
 - **Replies say where they came from.** Queued acknowledgements (`ack_queued`: plain prompts, `/ask`, files, confirmed chat cards) and OpenCode answers carry `place_line`:
   `📁 project · 🔨 build · 🧵 “title”`, read from OpenCode in one call with a 2 second cap; after a timeout no read is made for 30 seconds
   (`place_slow_until`), so a hung OpenCode can't hold the poll loop per message, and the line is simply left out. Mode is what

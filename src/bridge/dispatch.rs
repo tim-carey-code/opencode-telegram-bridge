@@ -24,7 +24,7 @@ pub(super) const SESSION_PREFIX: &str = "ses_telegram_dispatch_";
 /// Dispatched prompts that may wait or run at once.
 const MAX_PENDING: usize = 3;
 /// The longest message dispatched (Telegram's own limit is 4096).
-const MAX_TEXT: usize = 4000;
+pub(super) const MAX_TEXT: usize = 4000;
 /// Pull requests read for one message.
 const MAX_PRS: usize = 5;
 /// Characters of fetched pull request data in one prompt, split between the pull requests.

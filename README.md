@@ -18,6 +18,17 @@ starts read-only (plan mode), and you can run several sessions side by side.
 
 ## Telegram commands
 
+**18 commands**, in five groups (`/help` lists them that way): *Work* (`/ask`, `/btw`, `/spawn`, `/new`), *See*
+(`/status`, `/sessions`, `/usage`), *Control* (`/stop`, `/cancel`, `/retry`, `/undo`, `/compact`), *Settings*
+(`/project`, `/mode`, `/model`, `/effort`) and *Schedules* (`/schedule`), plus `/help`. Every older name still works,
+exactly as before, as an alias: `/code` (= `/ask`), `/issue` (= `/spawn #N`), `/queue` and `/dashboard` (= the queue and
+the dashboard, in the `/status` group), `/models`, `/projects`, `/schedules`, `/unschedule`, `/session` and `/start`.
+
+Telegram's "/" menu is short for everyone but the owner: **ask, new, status, stop, help** in groups and for admins, and
+all 18 only in the owner's private chat. The menu only hides commands from the list; each command still checks who
+runs it. `/help` starts with a table of where your messages go (private chat or group, owner or admin, chat model on or
+off), so nothing depends on guessing. The same table, in code, is `src/bridge/registry.rs`.
+
 | Input | Behaviour |
 | --- | --- |
 | `/ask <prompt>` (or `/code`) | Same as plain text; the reliable way to prompt the bot in a group. With the [local chat model](#local-chat-model) on, it is the way to send a prompt to OpenCode. |
@@ -121,6 +132,14 @@ everything that works with OpenCode is explicit: `/ask <prompt>` (or `/code`), a
 `/schedule`, …), a reply to one of OpenCode's answers (which continues that session), or a photo or file. There is no
 guessing from the wording of a message, so it is always clear where a message went. With the model off, nothing changes:
 plain text is a prompt for OpenCode.
+
+**"Send to OpenCode" button.** Under each chat answer the owner gets a button, **▶ Send to OpenCode (plan,
+read-only)**, so a question that turned out to be about the code doesn't have to be retyped. A tap sends *your own
+message*, word for word (never anything the model wrote), to a **new read-only plan session** in the current project
+(in a group: the project that group is tied to by `telegram.group_projects`; a group without one gets no button), the
+same way the chat assistant's `dispatch` does, and the bot says so ("Sent to OpenCode (plan, read-only) in …"). It is
+once per button, the owner's tap only, never offered to admins, and not offered for a message with invisible
+characters or over 4000 characters (use `/ask`). If the bot refuses (three such jobs are already waiting), the button stays.
 
 - The chat model has **no tools** and sees no files, projects, sessions or credentials. Each request holds the
   built-in system prompt, that person's last `history_turns` question-and-answer pairs in that chat, and the new
