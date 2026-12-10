@@ -2,7 +2,7 @@
 # Take away one person's container: stop it, delete its service, its secrets (tokens and password) and the bridge's
 # copy of the password. Their project folder and their container home (sessions, settings) are kept unless you ask.
 #
-#   contrib/podman/remove-person.sh --name nick --telegram-id 123456789 [--delete-home] [--delete-folder]
+#   contrib/podman/remove-person.sh --name sam --telegram-id 123456789 [--delete-home] [--delete-folder]
 #
 # Afterwards remove their [[telegram.users]] entry from the bridge's config and restart the bridge, and revoke the
 # tokens you gave them (Claude: claude.ai settings; GitHub: Settings > Developer settings > tokens), since a copy may

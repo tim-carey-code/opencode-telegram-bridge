@@ -335,15 +335,15 @@ mod tests {
     use crate::config::{BuildLevel, GuestOpenCode, Secret};
     use serde_json::json;
 
-    fn nick() -> Guest {
+    fn sam() -> Guest {
         Guest {
             id: 7,
-            name: "nick".into(),
-            project: ("game".into(), "/srv/guests/nick/game".into()),
+            name: "sam".into(),
+            project: ("game".into(), "/srv/guests/sam/game".into()),
             opencode: GuestOpenCode {
                 url: "http://127.0.0.1:4101".into(),
                 password: Secret::new("pw"),
-                container: "opencode-guest-nick".into(),
+                container: "opencode-guest-sam".into(),
             },
             providers: vec![],
             model: None,
@@ -368,7 +368,7 @@ mod tests {
             "Mounts": [
                 {"Type": "volume", "Source": "/home/u/.local/share/containers/storage/volumes/h/_data",
                  "Destination": "/home/agent"},
-                {"Type": "bind", "Source": "/srv/guests/nick/game", "Destination": "/srv/guests/nick/game"}
+                {"Type": "bind", "Source": "/srv/guests/sam/game", "Destination": "/srv/guests/sam/game"}
             ]
         })
     }
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_container_made_from_the_template_passes() {
-        let f = inspect_findings(&nick(), &as_made());
+        let f = inspect_findings(&sam(), &as_made());
         assert!(f.iter().all(|x| x.level == super::super::Level::Ok), "{:?}", levels(&f));
     }
 
@@ -432,7 +432,7 @@ mod tests {
         for (why, change) in cases {
             let mut v = as_made();
             change(&mut v);
-            let f = inspect_findings(&nick(), &v);
+            let f = inspect_findings(&sam(), &v);
             assert!(
                 f.iter()
                     .any(|x| x.level == super::super::Level::Fail && x.detail.contains(why)),
@@ -447,7 +447,7 @@ mod tests {
         let mut v = as_made();
         v["HostConfig"]["Memory"] = json!(0);
         v["Config"]["Labels"][VERSION_LABEL] = json!("2.5.0");
-        let f = inspect_findings(&nick(), &v);
+        let f = inspect_findings(&sam(), &v);
         assert!(
             !f.iter().any(|x| x.level == super::super::Level::Fail),
             "{:?}",

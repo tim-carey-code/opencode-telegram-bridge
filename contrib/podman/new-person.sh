@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Give one person their own OpenCode in a rootless Podman container, for opencode-telegram.
 #
-#   contrib/podman/new-person.sh --name nick --telegram-id 123456789 \
+#   contrib/podman/new-person.sh --name sam --telegram-id 123456789 \
 #       --repo https://github.com/you/project [--image localhost/opencode-guest-godot:latest]
 #
 # It makes their own copy of the project, a password shared only by the bridge and their container, Podman secrets
@@ -25,7 +25,7 @@ Usage: new-person.sh --name NAME --telegram-id ID [options]
   --port PORT            loopback port for their OpenCode (default: the first free one from 4101)
   --claude-token-file F  file holding a Claude token for them (from `claude setup-token`); asked for if not given
   --github-token-file F  file holding a GitHub token limited to their repository; asked for if not given
-  --secret NAME=FILE     any other variable their OpenCode needs, e.g. OPENAI_API_KEY=~/keys/nick-openai (repeatable)
+  --secret NAME=FILE     any other variable their OpenCode needs (such as OPENAI_API_KEY), read from FILE (repeatable)
   --git-name NAME        name on their commits
   --git-email EMAIL      email on their commits
   --memory SIZE          memory limit (default 4g)

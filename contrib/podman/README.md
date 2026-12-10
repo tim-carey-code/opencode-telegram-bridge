@@ -82,7 +82,7 @@ The container gets only the credentials you give it. Their agent can read every 
 there), so give each person their own, ones you can cap and revoke, never your main keys.
 
 - **Claude**, for the `claude-agent` provider: run `claude setup-token` on your PC and save the token it prints in a
-  file, such as `~/nick-claude-token` (`chmod 600` it). It runs on your Claude plan.
+  file, such as `~/sam-claude-token` (`chmod 600` it). It runs on your Claude plan.
   Two things to know before you do this:
   - Anthropic's consumer terms are written for the account holder's own use, so letting someone else use your plan
     this way may break them. Decide that for yourself.
@@ -98,30 +98,30 @@ there), so give each person their own, ones you can cap and revoke, never your m
   - **Permissions:** Contents (read and write), Pull requests (read and write), Metadata (read).
 
   Set an expiry date. Protect `main` with a ruleset that requires a pull request, so the token can't push to it.
-- **Other providers** (OpenAI, OpenRouter...): make a key just for them with a spending limit, and pass it with
-  `--secret OPENAI_API_KEY=~/nick-openai-key`.
+- **Other providers** (OpenAI, OpenRouter...): make a key just for them with a spending limit, save it in a file,
+  and pass it with the `--secret` option: the variable's name (such as `OPENAI_API_KEY`), `=`, and the file's path.
 
 ## 4. Give them a container
 
 ```sh
-contrib/podman/new-person.sh --name nick --telegram-id 123456789 \
+contrib/podman/new-person.sh --name sam --telegram-id 123456789 \
     --repo https://github.com/you/your-project \
     --image localhost/opencode-guest-godot:latest \
-    --claude-token-file ~/nick-claude-token --github-token-file ~/nick-github-token
+    --claude-token-file ~/sam-claude-token --github-token-file ~/sam-github-token
 ```
 
 It does all of this:
 
-1. It clones the repository into `~/opencode-guests/nick/your-project`. That is their own copy. Never point it at
+1. It clones the repository into `~/opencode-guests/sam/your-project`. That is their own copy. Never point it at
    your own checkout.
 2. It makes a password that only the bridge and their container know.
 3. It stores the tokens as Podman secrets (`podman secret ls`). They are never written into any file you'd commit.
-4. It starts the service `opencode-guest-nick`, which comes back by itself after a crash or a reboot.
+4. It starts the service `opencode-guest-sam`, which comes back by itself after a crash or a reboot.
 5. It checks the container answers.
 
 The token files can be deleted afterwards. If you leave out the token files, it asks for the tokens without showing
 what you type. If the repository uses Git LFS and `git-lfs` isn't installed on your PC, run
-`podman exec opencode-guest-nick git lfs pull` once.
+`podman exec opencode-guest-sam git lfs pull` once.
 
 It ends by printing a `[[telegram.users]]` block. Put it in the bridge's `config.toml` in place of their old entry,
 set `providers` and `build`, then:
@@ -153,7 +153,7 @@ pass again are kept.
 ## Taking a container away
 
 ```sh
-contrib/podman/remove-person.sh --name nick --telegram-id 123456789
+contrib/podman/remove-person.sh --name sam --telegram-id 123456789
 ```
 
 This stops the container and deletes its service, its tokens and its password. Their folder and their container
@@ -178,7 +178,7 @@ from `config.toml`, restart the bridge, and revoke the tokens you gave them.
 - use more than 4 GB of memory, 2 CPUs or 1024 processes, so it can't freeze your PC.
 
 The files in their folder belong to a user ID that only exists inside the container, so your own account can't
-change them directly. To look inside, use `podman unshare ls -la ~/opencode-guests/nick`. To edit there, use
+change them directly. To look inside, use `podman unshare ls -la ~/opencode-guests/sam`. To edit there, use
 `podman unshare`.
 
 Their agent can control its own OpenCode (it can read the password, which is in its environment). That is fine,
@@ -188,9 +188,9 @@ because that OpenCode only has their folder. The bridge treats whatever comes ba
 
 | Problem | Try |
 | --- | --- |
-| Is it running? | `systemctl --user status opencode-guest-nick` |
-| What did it say? | `journalctl --user -u opencode-guest-nick -n 50` |
-| Restart it | `systemctl --user restart opencode-guest-nick` |
-| A shell inside, as their agent sees it | `podman exec -it opencode-guest-nick bash` |
+| Is it running? | `systemctl --user status opencode-guest-sam` |
+| What did it say? | `journalctl --user -u opencode-guest-sam -n 50` |
+| Restart it | `systemctl --user restart opencode-guest-sam` |
+| A shell inside, as their agent sees it | `podman exec -it opencode-guest-sam bash` |
 | Check the image | `contrib/podman/smoke-test.sh localhost/opencode-guest:latest` |
 | "Resource limits are not supported" warning | Your system still uses cgroups v1. The limits then don't apply. Most current distributions use v2. |
