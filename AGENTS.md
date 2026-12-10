@@ -101,7 +101,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   imitate them. Never switch this to a session-based call without redoing the lockdown. This backend sends the chat text and (for the
   owner) fetched project context to the model's provider: keep the README privacy note true.
   **Chat tools (`[ollama] tools = true`)** are offered only to the owner: all in their private chat, only `dispatch` in an
-  allowed group, never to an admin (`tool_scope`; `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
+  allowed group that is tied to a project (`telegram.group_projects`), never to an admin (`tool_scope`; `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
   others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
   the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
   and only the owner's tap runs it, once (`store.claim`), through the same code as `/ask`, `/spawn`, `/stop` and `/project`.
@@ -111,12 +111,18 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   never anything the model wrote (the tool takes no text); the owner's current session is untouched. Refused: not the owner,
   empty or over 4000 characters, invisible Unicode, three dispatched prompts already pending (`MAX_PENDING`), one per message,
   and never together with a card for the same message. When it names pull requests (numbers only after `pr`/`prs`/`pull request`
-  or a `#`, at most five) the bridge reads them with fixed `gh pr view`/`gh pr diff` arguments and appends them after the
+  or a `#`, at most five) the bridge reads them with fixed `gh api repos/{owner}/{repo}/pulls/N` (facts, `/files`, diff) arguments (REST, so the author's
+  role is known; `gh pr view` has no such field) and appends them after the
   owner's words as clipped, `reveal`ed (invisible characters written out), nonce-fenced data written by others. After a
   dispatch the bridge's own ack is the whole reply (the model gets no more rounds). Scope (`chat_tools::Scope`, `tool_scope`):
-  the owner in the private chat gets every tool; the owner in an allowed group gets ONLY `dispatch` for the group's current
-  project (no `project` argument, no overview, activity, project list or cards, no activity context, a group-specific prompt) so
-  nothing private is read out to others; admins and everyone else get none. Never make a dispatched session build, never let the
+  the owner in the private chat gets every tool; the owner in an allowed group gets ONLY `dispatch`, and only if the group
+  has an entry in `telegram.group_projects` (config checks it is a listed group and a configured project): the work always runs in
+  THAT project, never the owner's private current project (a single global) and never one the model names (no `project` argument,
+  no overview, activity, project list or cards, no activity context, a group-specific prompt), PR data from authors without a
+  role in the repository is not passed on, so nothing private or stranger-written reaches an answer others read; admins and everyone
+  else get none. Links count only for the project's own repository (`resolve_links`). Every ack names the project. The cap is checked
+  again under `dispatch_lock` right before the enqueue (chats run side by side). The prompt is queued from the chat task, not the
+  poll loop (harmless: the session is always new). Never make a dispatched session build, never let the
   model supply the dispatched text or project in a group, and keep every other action behind a card.
   **Recent activity** (`bridge/activity.rs`): when the owner's tools-enabled message names a configured project (matched
   loosely by letters and digits, names of 4+ characters) or asks what has been happening, the bridge itself runs fixed read-only

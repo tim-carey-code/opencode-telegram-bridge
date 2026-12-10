@@ -270,6 +270,7 @@ pub async fn run(
         token: Secret::new(token.clone()),
         allowed_user_id: 0,
         allowed_chat_ids: Vec::new(),
+        group_projects: Vec::new(),
         guests: Vec::new(),
         api_base: opts.api_base.clone(),
         poll_timeout_secs: 5,

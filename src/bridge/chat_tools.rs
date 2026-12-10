@@ -59,7 +59,7 @@ fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 pub(super) enum Scope {
     /// The owner's private chat: every tool.
     Private,
-    /// The owner in an allowed group, where others read the answers: only `dispatch`, for the current project. The
+    /// The owner in an allowed group, where others read the answers: only `dispatch`, for the project the group is tied to. The
     /// activity, session and project tools, and the confirm cards, stay in the private chat so nothing of a project the
     /// group wasn't about is read out to it.
     Group,
@@ -219,10 +219,12 @@ impl Bridge {
         if !on || !who.is_owner() {
             return None;
         }
-        // Groups have negative chat IDs; `intake` already only lets the owner into the allowed ones.
+        // Groups have negative chat IDs; `intake` already only lets the owner into the allowed ones. A group gets
+        // `dispatch` only when it is tied to a project (`telegram.group_projects`): its work runs there, never in
+        // whatever project the owner last picked in the private chat.
         if chat == who.id {
             Some(Scope::Private)
-        } else if chat < 0 {
+        } else if chat < 0 && self.cfg.telegram.group_projects.iter().any(|(id, _, _)| *id == chat) {
             Some(Scope::Group)
         } else {
             None
