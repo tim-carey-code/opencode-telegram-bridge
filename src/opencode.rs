@@ -710,7 +710,18 @@ impl Client {
         let req = self
             .request(reqwest::Method::POST, "/api/experimental/generate/text")
             .json(&json!({ "prompt": prompt, "model": model_json(model) }));
-        Ok(self.json::<R>(req, timeout).await?.data.text)
+        let mut resp = self.send(req, timeout).await?;
+        // The answer of a chat model is short; never read more than a megabyte of it.
+        const LIMIT: usize = 1 << 20;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+            if body.len() + chunk.len() > LIMIT {
+                return Err(Error::Decode("the response is too large".into()));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let r: R = serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        Ok(r.data.text)
     }
 
     /// `POST /api/session/{id}/generate`: transient text from the session's context,

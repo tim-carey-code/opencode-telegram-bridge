@@ -138,7 +138,7 @@ progress_after_secs = 10
 # url = "http://127.0.0.1:11434"      # Ollama only; must be a loopback address
 # history_turns = 10                  # question-and-answer pairs remembered per person and chat (0 = none); kept in memory only
 # timeout_secs = 120
-# max_reply_tokens = 1024
+# max_reply_tokens = 1024             # Ollama only: OpenCode's text generation has no output limit setting
 # context_tokens = 8192
 # system_prompt = "Extra instructions added after the built-in ones (which already name the model and today's date)."
 # for_admins = false                  # true: admins' plain messages chat too (they use /ask for their project)

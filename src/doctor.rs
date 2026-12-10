@@ -209,7 +209,7 @@ async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> F
                 have.len(),
                 have.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ),
-            "connect the model's provider in OpenCode (opencode providers login), or set ollama.model to provider/model of one it lists",
+            "connect the model's provider in OpenCode (opencode providers login), or set ollama.model to provider/model of one it lists; the chat call uses OpenCode's global configuration, so a provider that only a project's opencode.json defines won't work for chat",
         ),
         Err(e) => warn(
             NAME,

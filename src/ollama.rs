@@ -50,6 +50,9 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     /// On a tool message: the function it answers.
     pub tool_name: Option<String>,
+    /// On a user message: data the bridge fetched for it (GitHub text and the like) and the sender's name. Not the
+    /// person's words, so a chat model reached through a text prompt gets it as its own data section.
+    pub context: Option<(String, String)>,
 }
 
 impl ChatMessage {
@@ -59,6 +62,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_name: None,
+            context: None,
         }
     }
     pub fn system(content: impl Into<String>) -> Self {
@@ -66,6 +70,13 @@ impl ChatMessage {
     }
     pub fn user(content: impl Into<String>) -> Self {
         Self::new("user", content)
+    }
+    /// A user message that came with fetched data (`context`); `sender` names who wrote `content`.
+    pub fn user_with_context(content: impl Into<String>, context: String, sender: &str) -> Self {
+        Self {
+            context: Some((context, sender.to_string())),
+            ..Self::new("user", content)
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new("assistant", content)
@@ -84,7 +95,11 @@ impl ChatMessage {
     }
 
     fn to_json(&self) -> Value {
-        let mut v = json!({"role": self.role, "content": self.content});
+        let content = match &self.context {
+            Some((context, sender)) => format!("{context}\n\nMessage from {sender}:\n{}", self.content),
+            None => self.content.clone(),
+        };
+        let mut v = json!({"role": self.role, "content": content});
         if !self.tool_calls.is_empty() {
             v["tool_calls"] = self
                 .tool_calls

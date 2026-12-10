@@ -154,6 +154,10 @@ plain text is a prompt for OpenCode.
   - **Privacy:** unlike Ollama, what you write to the chat model, and for the owner the project context the bridge adds
     (commit and PR titles, session titles, overview), goes to that model's provider. Don't enable it if that isn't
     acceptable.
+  - `max_reply_tokens` has no effect with this backend (OpenCode's text generation has no output limit setting, so
+    the provider's default applies; the bridge still cuts an answer to 8000 characters). The provider must be defined
+    in OpenCode's global configuration, not only in one project's `opencode.json`.
+  - With `for_admins = true` an admin's chat goes to the provider too, on your plan.
   - If OpenCode is down or can't use the model you are told so; the message is not sent to a coding session or to
     Ollama. `doctor` checks that OpenCode lists the model.
 - Settings: `backend` (`ollama`, or `opencode`), `url` (Ollama only, default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`

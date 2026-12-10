@@ -219,11 +219,10 @@ impl Bridge {
             None
         };
         let with_github = context.is_some();
-        let shown = match context {
-            Some(context) => format!("{context}\n\nMessage from {}:\n{text}", self.cfg.telegram.owner_name),
-            None => text.to_string(),
-        };
-        messages.push(ChatMessage::user(shown));
+        messages.push(match context {
+            Some(context) => ChatMessage::user_with_context(text, context, &self.cfg.telegram.owner_name),
+            None => ChatMessage::user(text),
+        });
         let specs = if tools_on { chat_tools::specs() } else { Vec::new() };
         let result = self
             .chat_rounds(
