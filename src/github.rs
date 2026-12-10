@@ -788,6 +788,51 @@ pub async fn open_pr(
     Ok(url.trim().to_string())
 }
 
+/// The newest commits on the repository's default branch, as GitHub has them (one `sha<TAB>date<TAB>author<TAB>subject`
+/// line each, at most 8). Read-only: `gh api` with fixed arguments in the project's repository; nothing comes from a
+/// model or a chat message. The text is written by others: callers clip and fence it.
+pub async fn recent_commits_with(bin: &str, dir: &Path) -> Result<Vec<String>> {
+    let top = top_of(dir).await?;
+    let out = gh(
+        bin,
+        &top,
+        &[
+            "api",
+            "repos/{owner}/{repo}/commits?per_page=8",
+            "--jq",
+            r#".[] | [.sha[0:7], .commit.author.date[0:10], (.commit.author.name // ""), (.commit.message | split("\n")[0])] | @tsv"#,
+        ],
+    )
+    .await?;
+    Ok(out.lines().take(8).map(str::to_string).collect())
+}
+
+/// The most recently updated pull requests (open, merged or closed): `#n<TAB>STATE<TAB>draft?<TAB>date<TAB>title`,
+/// at most 8. Same rules as [`recent_commits_with`].
+pub async fn recent_prs_with(bin: &str, dir: &Path) -> Result<Vec<String>> {
+    let top = top_of(dir).await?;
+    let out = gh(
+        bin,
+        &top,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "8",
+            "--search",
+            "sort:updated-desc",
+            "--json",
+            "number,title,state,isDraft,updatedAt",
+            "--jq",
+            r##".[] | ["#" + (.number | tostring), .state, (if .isDraft then "draft" else "" end), .updatedAt[0:10], .title] | @tsv"##,
+        ],
+    )
+    .await?;
+    Ok(out.lines().take(8).map(str::to_string).collect())
+}
+
 /// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
 pub async fn current_branch(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;

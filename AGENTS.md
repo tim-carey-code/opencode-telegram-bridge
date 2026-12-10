@@ -36,6 +36,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
 | `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[ollama]`); per person-and-chat in-memory history |
+| `src/bridge/activity.rs` | Recent commits, PRs and bot sessions of a configured project, fetched by the bridge for the owner's chat assistant (fixed `gh api` / `gh pr list` commands) |
 | `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[ollama] tools`): two read-only, four that only propose a confirm card (`Card::Tool`) |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
@@ -94,6 +95,14 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
   the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
   and only the owner's tap runs it, once (`store.claim`), through the same code as `/ask`, `/spawn`, `/stop` and `/project`.
+  **Recent activity** (`bridge/activity.rs`): when the owner's tools-enabled message names a configured project (matched
+  loosely by letters and digits, names of 4+ characters) or asks what has been happening, the bridge itself runs fixed read-only
+  commands in that project's folder (`gh api repos/{owner}/{repo}/commits`, `gh pr list`; `github::recent_*_with`) and reads the
+  bot's sessions, then puts the result in front of the model as clipped, fenced, untrusted context (also the `recent_activity`
+  tool). The only input is which configured project; nothing from a message reaches a command line. Commit and PR text is
+  written by others: one clipped line each, control and invisible characters stripped. If gh or git fails the block says
+  "unavailable" with a scrubbed reason. The system prompt (`ollama::ASSISTANT_PROMPT`) states the role, what it can see and
+  that it can't change anything alone; keep it honest if tools change.
   Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
   that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
