@@ -127,9 +127,18 @@ plain text is a prompt for OpenCode.
   `doctor` checks that Ollama is reachable and has the model; the bridge also logs it at startup.
 - The owner chats by default. Admins keep sending plain messages to OpenCode in their project unless you set
   `for_admins = true` (then they use `/ask` for their project). The URL must be a loopback address.
+- **Assistant tools (`tools = true`, owner only).** In your private chat (never a group, never for admins) the chat
+  model gets six small tools. Two only read: `overview` (the same sessions, queue and errors as `/dashboard`) and
+  `list_projects` (names, not folders). Four only *propose*: `ask_opencode` (`/ask`), `start_session` (`/spawn`),
+  `stop_work` (`/stop`) and `switch_project` (`/project`). A proposal sends you a card written by the bridge that shows
+  the exact action (for a prompt, all of it, at most 1500 characters), and nothing happens until you tap **Confirm**;
+  the tap runs the same code as the command. A card works once, one proposal per message, and **Cancel** discards it.
+  The model has no file, shell or git access, and what tools return is treated as untrusted text. So a wrong or
+  tricked model can at worst put a card in front of you. Example: "have opencode add a --verbose flag" produces a card
+  with that prompt; tap Confirm and it is queued as with `/ask`. Small models don't always pick the right tool; `/ask` always works.
 - Replies are produced by a small model and can be wrong; it is told to say so rather than pretend to act.
 - Settings: `url` (default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
-  (1024), `context_tokens` (8192), `system_prompt` (extra instructions), `for_admins` (false).
+  (1024), `context_tokens` (8192), `system_prompt` (extra instructions), `for_admins` (false), `tools` (false).
 
 ## Silence alert
 

@@ -33,28 +33,81 @@ fn transport(e: reqwest::Error) -> Error {
     }
 }
 
+/// A function the model asked to call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
 /// One message of the conversation sent to the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
-    /// `system`, `user` or `assistant`.
+    /// `system`, `user`, `assistant` or `tool`.
     pub role: &'static str,
     pub content: String,
+    /// On an assistant message: the calls it made.
+    pub tool_calls: Vec<ToolCall>,
+    /// On a tool message: the function it answers.
+    pub tool_name: Option<String>,
 }
 
 impl ChatMessage {
-    pub fn user(content: impl Into<String>) -> Self {
+    fn new(role: &'static str, content: impl Into<String>) -> Self {
         Self {
-            role: "user",
+            role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
         }
+    }
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
+    }
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new("user", content)
     }
     pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new("assistant", content)
+    }
+    pub fn assistant_calls(calls: Vec<ToolCall>) -> Self {
         Self {
-            role: "assistant",
-            content: content.into(),
+            tool_calls: calls,
+            ..Self::new("assistant", "")
         }
     }
+    pub fn tool(name: &str, content: impl Into<String>) -> Self {
+        Self {
+            tool_name: Some(name.to_string()),
+            ..Self::new("tool", content)
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = json!({"role": self.role, "content": self.content});
+        if !self.tool_calls.is_empty() {
+            v["tool_calls"] = self
+                .tool_calls
+                .iter()
+                .map(|c| json!({"function": {"name": c.name, "arguments": c.arguments}}))
+                .collect();
+        }
+        if let Some(n) = &self.tool_name {
+            v["tool_name"] = json!(n);
+        }
+        v
+    }
 }
+
+/// What the model answered: text, or calls to make first.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Text(String),
+    Calls(Vec<ToolCall>),
+}
+
+/// At most this many calls from one reply are honoured.
+pub const MAX_CALLS: usize = 3;
 
 /// The most of an Ollama reply the bridge reads. Anything else answering on that port could send any size.
 const MAX_BODY_BYTES: usize = 1 << 20;
@@ -114,6 +167,20 @@ struct ChatResponse {
 struct ResponseMessage {
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<ResponseCall>,
+}
+
+#[derive(Deserialize)]
+struct ResponseCall {
+    function: ResponseFunction,
+}
+
+#[derive(Deserialize)]
+struct ResponseFunction {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
 }
 
 #[derive(Deserialize)]
@@ -150,14 +217,18 @@ impl Client {
         &self.model
     }
 
-    /// Ask the model for the next assistant message. `messages` starts with the system message.
-    pub async fn chat(&self, messages: &[ChatMessage]) -> Result<String, Error> {
-        let body = json!({
+    /// Ask the model for the next assistant message. `messages` starts with the system message. With `tools`
+    /// (Ollama function specs) the model may answer with calls instead of text.
+    pub async fn chat(&self, messages: &[ChatMessage], tools: &[Value]) -> Result<Reply, Error> {
+        let mut body = json!({
             "model": self.model,
             "stream": false,
-            "messages": messages.iter().map(|m| json!({"role": m.role, "content": m.content})).collect::<Vec<_>>(),
+            "messages": messages.iter().map(ChatMessage::to_json).collect::<Vec<_>>(),
             "options": {"num_predict": self.num_predict, "num_ctx": self.num_ctx},
         });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
         let resp = self
             .http
             .post(format!("{}/api/chat", self.base))
@@ -180,11 +251,31 @@ impl Client {
         }
         let body = read_limited(resp, MAX_BODY_BYTES).await?;
         let parsed: ChatResponse = serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))?;
-        let text = cut_answer(&strip_thinking(&parsed.message.map(|m| m.content).unwrap_or_default()));
+        let message = parsed.message.unwrap_or(ResponseMessage {
+            content: String::new(),
+            tool_calls: Vec::new(),
+        });
+        if !tools.is_empty() && !message.tool_calls.is_empty() {
+            let calls = message
+                .tool_calls
+                .into_iter()
+                .take(MAX_CALLS)
+                .map(|c| ToolCall {
+                    name: c.function.name,
+                    // Some models send the arguments as a JSON string.
+                    arguments: match c.function.arguments {
+                        Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
+                        other => other,
+                    },
+                })
+                .collect();
+            return Ok(Reply::Calls(calls));
+        }
+        let text = cut_answer(&strip_thinking(&message.content));
         if text.trim().is_empty() {
             return Err(Error::Decode("the model returned no text".into()));
         }
-        Ok(text)
+        Ok(Reply::Text(text))
     }
 
     /// The names of the models Ollama has (`GET /api/tags`), for `doctor`.

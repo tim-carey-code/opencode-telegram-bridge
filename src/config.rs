@@ -86,6 +86,9 @@ struct OllamaFile {
     /// Let admins chat too. Off: an admin's plain messages keep going to OpenCode in their project.
     #[serde(default)]
     for_admins: bool,
+    /// Let the owner's private chat use a few bridge tools (see README, "Chat assistant tools"). Off by default.
+    #[serde(default)]
+    tools: bool,
 }
 
 impl Default for OllamaFile {
@@ -100,6 +103,7 @@ impl Default for OllamaFile {
             max_reply_tokens: default_ollama_reply_tokens(),
             context_tokens: default_ollama_context(),
             for_admins: false,
+            tools: false,
         }
     }
 }
@@ -445,6 +449,8 @@ pub struct OllamaConfig {
     pub max_reply_tokens: u32,
     pub context_tokens: u32,
     pub for_admins: bool,
+    /// The owner's private chat may use the assistant tools (`bridge::chat_tools`).
+    pub tools: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -989,6 +995,7 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
         max_reply_tokens: f.max_reply_tokens,
         context_tokens: f.context_tokens,
         for_admins: f.for_admins,
+        tools: f.tools,
     }))
 }
 
