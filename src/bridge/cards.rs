@@ -50,7 +50,14 @@ pub(super) enum Card {
     Tool { action: super::chat_tools::ToolAction },
     /// The "Send to OpenCode" button under a chat answer: the owner's own message, sent by their tap to a new read-only
     /// plan session. `reply_to` is that message's ID (0: none).
-    SendToOpenCode { text: String, reply_to: i64 },
+    SendToOpenCode {
+        text: String,
+        reply_to: i64,
+        /// In the private chat: the folder of the project the owner was in when they asked. The tap refuses if they
+        /// moved to another project since. Empty in a group, where the project is the group's own.
+        #[serde(default)]
+        dir: String,
+    },
     /// "Push and open a PR?" after a build turn.
     OpenPr {
         session: String,
@@ -364,9 +371,15 @@ impl Bridge {
                 Vec::new()
             });
         if let Some(last) = ids.last() {
+            let dir = if chat == who.id {
+                self.current_dir(who).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let card = Card::SendToOpenCode {
                 text: text.to_string(),
                 reply_to: reply_to.unwrap_or(0),
+                dir,
             };
             if let Err(e) = self.store.set(&card_key(chat, *last), &stored(who, &card)) {
                 error!("cannot store a card: {e:#}");
@@ -377,6 +390,7 @@ impl Bridge {
     /// A tap on "Send to OpenCode": queue the owner's own message, word for word, in a new plan session (the same code
     /// as the chat model's `dispatch`: read-only whatever the owner's build settings, in the current project, or the
     /// group's own project). The tap is the owner's decision; nothing the model wrote is sent.
+    #[allow(clippy::too_many_arguments)]
     async fn send_to_opencode_tap(
         &self,
         who: &Who,
@@ -385,6 +399,7 @@ impl Bridge {
         update_id: i64,
         text: &str,
         reply_to: i64,
+        dir: &str,
     ) -> Result<()> {
         if !who.is_owner() {
             return self
@@ -394,6 +409,20 @@ impl Bridge {
         // Once per button, even when two taps arrive together (taps run off the poll loop).
         let claim = format!("sendcard:{chat}:{message}");
         if !self.store.claim(&claim)? {
+            return Ok(());
+        }
+        // The question was asked in one project; sending it to another would be a surprise.
+        if !dir.is_empty() && self.current_dir(who).ok().as_deref() != Some(dir) {
+            if let Err(e) = self.tg.clear_keyboard(chat, message).await {
+                warn!("removing a button failed: {e}");
+            }
+            self.store.delete(&card_key(chat, message))?;
+            self.reply_only(
+                chat,
+                Some(message),
+                "You switched project since asking, so nothing was sent. Send it with /ask to work on it where you are now.",
+            )
+            .await;
             return Ok(());
         }
         let mid = (reply_to > 0).then_some(reply_to);
@@ -612,8 +641,8 @@ impl Bridge {
         let stale = "This card is out of date. Send the command again.";
         match (card, action) {
             (Card::Tool { action }, 'q') => self.tool_tap(who, chat, message, update_id, action, n).await,
-            (Card::SendToOpenCode { text, reply_to }, 'w') => {
-                self.send_to_opencode_tap(who, chat, message, update_id, &text, reply_to)
+            (Card::SendToOpenCode { text, reply_to, dir }, 'w') => {
+                self.send_to_opencode_tap(who, chat, message, update_id, &text, reply_to, &dir)
                     .await
             }
             (Card::Providers { items }, 'p') => {

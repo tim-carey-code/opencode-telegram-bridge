@@ -229,21 +229,14 @@ impl Bridge {
             None => ChatMessage::user(text),
         });
         let specs = scope.map(chat_tools::specs).unwrap_or_default();
+        let mut exchange = chat_tools::Exchange {
+            update_id,
+            text: text.to_string(),
+            github: with_github,
+            ..Default::default()
+        };
         let result = self
-            .chat_rounds(
-                c,
-                &mut messages,
-                &specs,
-                who,
-                chat,
-                reply_to,
-                chat_tools::Exchange {
-                    update_id,
-                    text: text.to_string(),
-                    github: with_github,
-                    ..Default::default()
-                },
-            )
+            .chat_rounds(c, &mut messages, &specs, who, chat, reply_to, &mut exchange)
             .await;
         typing.abort();
 
@@ -268,7 +261,9 @@ impl Bridge {
                 // The owner gets a button under the answer that sends their own message, word for word, to a new
                 // read-only plan session (see `send_to_opencode_tap`): the way from "that's a coding question" to
                 // OpenCode without retyping it, and without the model deciding anything.
-                if self.send_button_applies(who, chat, text) {
+                // Not when the model already proposed a confirm card for this message: two ways to act on one answer is
+                // one too many.
+                if !exchange.proposed && self.send_button_applies(who, chat, text) {
                     self.send_with_send_button(who, chat, reply_to, &answer, text).await;
                 } else {
                     self.reply_markdown(chat, reply_to, &answer).await;
@@ -295,7 +290,7 @@ impl Bridge {
         who: &Who,
         chat: i64,
         reply_to: Option<i64>,
-        mut ex: chat_tools::Exchange,
+        ex: &mut chat_tools::Exchange,
     ) -> Result<Option<String>, ollama::Error> {
         for round in 0..chat_tools::MAX_ROUNDS {
             // The last round offers no tools, so the model has to answer in words.
@@ -305,7 +300,7 @@ impl Bridge {
                 Reply::Calls(calls) => {
                     messages.push(ChatMessage::assistant_calls(calls.clone()));
                     for call in &calls {
-                        let out = self.run_tool(who, chat, reply_to, call, &mut ex).await;
+                        let out = self.run_tool(who, chat, reply_to, call, ex).await;
                         messages.push(ChatMessage::tool(&call.name, out));
                     }
                     if ex.dispatched {

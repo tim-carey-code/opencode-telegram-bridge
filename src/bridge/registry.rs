@@ -407,8 +407,12 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
                 // The button and `dispatch` exist where a plan session may start: the private chat, and a group tied
                 // to a project.
                 let can_dispatch = c.private || c.group_tied;
-                if c.tools && can_dispatch {
+                // In a group tied to a project the assistant gets `dispatch` and nothing else; only the private chat has
+                // the activity lookups and confirm buttons.
+                if c.tools && c.private {
                     goes.push_str("; it can read project activity, offer confirm buttons, and send a read-only question to a new plan session by itself (it tells you)");
+                } else if c.tools && c.group_tied {
+                    goes.push_str("; it can send a read-only question to a new plan session by itself (it tells you)");
                 }
                 if can_dispatch {
                     goes.push_str(". The \"Send to OpenCode\" button under its answer sends your own message, word for word, to a new read-only plan session");
@@ -423,7 +427,7 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
             "OpenCode, in the session that answer came from".to_string(),
         );
         add("/spawn <prompt>", "OpenCode, in a new session".to_string());
-        add("any other /command", "the bot itself".to_string());
+        add("any other /command", "that command (listed below)".to_string());
     } else {
         let project = c.project.as_deref().unwrap_or("your project");
         let mode = if c.build {
@@ -655,8 +659,16 @@ mod tests {
         let t = text(&ctx(true, false, true, true, false));
         assert!(t.starts_with("Where your messages go (in a group, mention me"), "{t}");
         assert!(!t.contains("Send to OpenCode") && !t.contains("plan session"), "{t}");
-        // A tied group has the button again.
-        assert!(text(&ctx(true, false, true, true, true)).contains("\"Send to OpenCode\" button"));
+        // A tied group has the button again, and the assistant there can only start a plan session by itself.
+        let t = text(&ctx(true, false, true, true, true));
+        assert!(
+            t.contains("\"Send to OpenCode\" button") && t.contains("send a read-only question"),
+            "{t}"
+        );
+        assert!(
+            !t.contains("read project activity") && !t.contains("confirm buttons"),
+            "{t}"
+        );
         // Without the chat model plain text is work.
         let t = text(&ctx(true, true, false, false, false));
         assert!(

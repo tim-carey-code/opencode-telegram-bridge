@@ -5999,3 +5999,93 @@ async fn a_bare_schedule_lists_the_schedules_and_the_old_names_still_work() {
         assert!(!reply.starts_with("Unknown command"), "{text}: {reply}");
     }
 }
+
+#[tokio::test]
+async fn no_send_button_when_a_confirm_card_was_proposed_and_none_after_a_project_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    // A confirm card for this message: the answer gets no second way to act.
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir.path().join("b4.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "add a --verbose flag"}))],
+        "I asked you to confirm it.",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "please add a --verbose flag"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("I asked you to confirm it."))
+    })
+    .await;
+    assert_eq!(cards_sent(&tg).await.len(), 1);
+    assert!(send_buttons_sent(&tg).await.is_empty());
+
+    // A question with the button, then a project switch: the tap sends nothing and says why.
+    let (bridge, tg, _oc, _ol) = tools_setup(&dir.path().join("b5.sqlite3"), "", "", vec![], "a chat answer").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "how does the loader work?"))
+        .await
+        .unwrap();
+    until(async || !send_buttons_sent(&tg).await.is_empty()).await;
+    let button = send_buttons_sent(&tg).await[0].0;
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/project other"))
+        .await
+        .unwrap();
+    bridge.handle_update(tap(3, USER, USER, button, "c:w:0")).await.unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("You switched project since asking"))
+    })
+    .await;
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    assert_eq!(
+        bodies(&tg, "/editMessageReplyMarkup").await.len(),
+        1,
+        "the button is taken off"
+    );
+}
+
+#[tokio::test]
+async fn help_in_a_tied_group_does_not_promise_tools_the_group_assistant_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let tied = -200;
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir.path().join("b6.sqlite3"),
+        "tools = true",
+        &format!("allowed_chat_ids = [{tied}]\ngroup_projects = {{ \"{tied}\" = \"other\" }}"),
+        vec![],
+        "x",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, tied, "supergroup", "/help"))
+        .await
+        .unwrap();
+    let group = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        group.contains("send a read-only question to a new plan session"),
+        "{group}"
+    );
+    assert!(
+        !group.contains("read project activity") && !group.contains("confirm buttons"),
+        "{group}"
+    );
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/help"))
+        .await
+        .unwrap();
+    let private = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        private.contains("read project activity") && private.contains("confirm buttons"),
+        "{private}"
+    );
+}
