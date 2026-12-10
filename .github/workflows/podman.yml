@@ -1,0 +1,50 @@
+name: Container image
+
+# Builds the per-person container image from contrib/podman and checks it runs locked down. Only when that folder
+# (or this file) changes; it publishes nothing.
+on:
+  pull_request:
+    paths:
+      - "contrib/podman/**"
+      - ".github/workflows/podman.yml"
+  push:
+    branches: [main]
+    paths:
+      - "contrib/podman/**"
+      - ".github/workflows/podman.yml"
+  workflow_dispatch:
+
+# Read-only token; this workflow needs no secrets and never uses pull_request_target.
+permissions:
+  contents: read
+
+concurrency:
+  group: podman-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build and check the container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Podman and pasta
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q podman passt
+          podman --version
+      - name: Lint the scripts
+        run: shellcheck contrib/podman/*.sh
+      - name: Build the base image
+        run: podman build -t localhost/opencode-guest:latest contrib/podman
+      - name: Check the base image
+        run: contrib/podman/smoke-test.sh localhost/opencode-guest:latest
+      - name: Build the Godot image
+        run: >
+          podman build --build-arg BASE=localhost/opencode-guest:latest
+          -t localhost/opencode-guest-godot:latest -f contrib/podman/extras/godot.Containerfile contrib/podman
+      - name: Check the Godot image
+        run: contrib/podman/smoke-test.sh localhost/opencode-guest-godot:latest --godot

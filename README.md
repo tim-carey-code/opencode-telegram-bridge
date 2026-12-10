@@ -150,7 +150,8 @@ namespace of their own (`ses_telegram_u<id>_…`), and treats whatever their Ope
 can control it): answers are capped in size, and their usage counts as theirs whatever it claims. It never runs `git`
 or `gh` in their folder. If their container is down, their messages are still saved; they and you are told once, and
 their prompts run when it is back. Each OpenCode has its own `max_parallel` slots, so a stopped or busy container
-never holds up yours. Setting up a container is described in `contrib/podman/README.md`.
+never holds up yours. [`contrib/podman/README.md`](contrib/podman/README.md) walks through it: installing Podman,
+building the image, and a script that sets each person up and prints their config entry.
 
 An admin:
 

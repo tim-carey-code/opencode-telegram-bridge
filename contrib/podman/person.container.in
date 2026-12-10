@@ -1,0 +1,45 @@
+# One person's OpenCode, run by rootless Podman through systemd (Quadlet).
+# Made by new-person.sh from contrib/podman/person.container.in; edit that template, not this copy, and run
+# new-person.sh again to change it. Installed as ~/.config/containers/systemd/@CONTAINER@.container, which systemd
+# turns into the user service @CONTAINER@.service.
+[Unit]
+Description=OpenCode for @NAME@ (opencode-telegram)
+Documentation=https://github.com/tim-carey-code/opencode-telegram-bridge/tree/main/contrib/podman
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=@CONTAINER@
+Image=@IMAGE@
+# The bridge reaches it on this port, on 127.0.0.1 only: nothing else on the network can.
+PublishPort=127.0.0.1:@PORT@:4096
+# pasta networking: the internet works, but services that listen only on this PC's 127.0.0.1 (your own OpenCode,
+# the other containers) do not. --no-map-gw keeps it that way on every pasta version.
+Network=pasta:--no-map-gw
+# Their own copy of the project, at the same path as on this PC, so the folder the bridge names exists inside.
+# :U hands the files to the container's user, which is no real account on this PC.
+Volume=@PROJECT_DIR@:@PROJECT_DIR@:U,Z
+# Their own home: OpenCode's sessions and settings, caches, tool logins. Kept across restarts and updates.
+Volume=@CONTAINER@-home:/home/agent:U,Z
+WorkingDir=@PROJECT_DIR@
+# Locked down: an unprivileged user, no Linux capabilities, no way to gain privileges, the system files read-only
+# (only /tmp and the two folders above can be written).
+User=10001
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+RunInit=true
+# Limits, so one busy agent can't freeze the PC.
+PodmanArgs=--memory=@MEMORY@ --cpus=@CPUS@ --pids-limit=@PIDS@
+# Secrets come from Podman's secret store (podman secret ls), never from this file.
+Secret=@CONTAINER@-password,type=env,target=OPENCODE_PASSWORD
+@SECRET_LINES@
+@ENV_LINES@
+[Service]
+Restart=always
+RestartSec=10
+# The first start may pull nothing but still needs time to set up the home volume.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

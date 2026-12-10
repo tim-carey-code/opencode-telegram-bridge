@@ -55,8 +55,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `contrib/systemd/` | User service template |
+| `contrib/podman/` | Each non-owner's container: image (`Containerfile`, `extras/`), Quadlet template, `new-person.sh`, `update.sh`, `remove-person.sh`, `smoke-test.sh` (README is the setup guide). Keep `person.container.in` and `smoke-test.sh`'s `podman run` flags the same |
 | `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
-| `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
+| `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test"), `podman.yml` (builds the container images and runs `smoke-test.sh` when `contrib/podman` changes) and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
 | `examples/config.example.toml` | Example config (placeholders only; a test parses it) |
 
 ## Invariants to keep
