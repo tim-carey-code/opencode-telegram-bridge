@@ -52,8 +52,13 @@ impl Drop for Waiting<'_> {
 }
 
 impl Chat {
-    pub(super) fn new(cfg: &OllamaConfig) -> anyhow::Result<Self> {
-        let system = ollama::system_prompt(&cfg.model, "0000-00-00", cfg.system_prompt.as_deref());
+    pub(super) fn new(cfg: &OllamaConfig, owner_name: &str) -> anyhow::Result<Self> {
+        // Sized for the longer of the two prompts, since the budget only needs to be safe.
+        let system = if cfg.tools {
+            ollama::assistant_prompt(&cfg.model, "0000-00-00", owner_name, cfg.system_prompt.as_deref())
+        } else {
+            ollama::system_prompt(&cfg.model, "0000-00-00", cfg.system_prompt.as_deref())
+        };
         Ok(Self {
             client: ollama::Client::new(cfg)?,
             cfg: cfg.clone(),
@@ -168,19 +173,47 @@ impl Bridge {
         };
         // The tools are the owner's, in the owner's private chat only: never in a group, never for an admin.
         let tools_on = c.cfg.tools && who.is_owner() && chat == who.id;
-        let mut system = ollama::system_prompt(
-            &c.cfg.model,
-            &crate::schedule::format_utc(crate::store::now_ms())[..10],
-            c.cfg.system_prompt.as_deref(),
-        );
-        if tools_on {
-            system = format!("{system}\n\n{}", chat_tools::NOTE);
-        }
+        let date = &crate::schedule::format_utc(crate::store::now_ms())[..10];
+        let system = if tools_on {
+            ollama::assistant_prompt(
+                &c.cfg.model,
+                date,
+                &self.cfg.telegram.owner_name,
+                c.cfg.system_prompt.as_deref(),
+            )
+        } else {
+            ollama::system_prompt(&c.cfg.model, date, c.cfg.system_prompt.as_deref())
+        };
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(history.iter().cloned());
-        messages.push(ChatMessage::user(text));
+        // For the owner's assistant, a message that names a project (or asks what has been happening) comes with that
+        // project's recent activity, fetched by the bridge. Only the plain text goes into the history.
+        let context = if tools_on {
+            self.activity_context(who, text).await
+        } else {
+            None
+        };
+        let with_github = context.is_some();
+        let shown = match context {
+            Some(context) => format!("{context}\n\nMessage from {}:\n{text}", self.cfg.telegram.owner_name),
+            None => text.to_string(),
+        };
+        messages.push(ChatMessage::user(shown));
         let specs = if tools_on { chat_tools::specs() } else { Vec::new() };
-        let result = self.chat_rounds(c, &mut messages, &specs, who, chat, reply_to).await;
+        let result = self
+            .chat_rounds(
+                c,
+                &mut messages,
+                &specs,
+                who,
+                chat,
+                reply_to,
+                chat_tools::Exchange {
+                    github: with_github,
+                    ..Default::default()
+                },
+            )
+            .await;
         typing.abort();
 
         match result {
@@ -206,6 +239,7 @@ impl Bridge {
 
     /// Ask the model, answering its tool calls (when `specs` has any) until it gives text. Only the final text goes
     /// into the history; tool results are untrusted text that stays in this one exchange.
+    #[allow(clippy::too_many_arguments)]
     async fn chat_rounds(
         &self,
         c: &Chat,
@@ -214,8 +248,8 @@ impl Bridge {
         who: &Who,
         chat: i64,
         reply_to: Option<i64>,
+        mut ex: chat_tools::Exchange,
     ) -> Result<String, ollama::Error> {
-        let mut proposed = false;
         for round in 0..chat_tools::MAX_ROUNDS {
             // The last round offers no tools, so the model has to answer in words.
             let offer = if round + 1 < chat_tools::MAX_ROUNDS { specs } else { &[] };
@@ -224,7 +258,7 @@ impl Bridge {
                 Reply::Calls(calls) => {
                     messages.push(ChatMessage::assistant_calls(calls.clone()));
                     for call in &calls {
-                        let out = self.run_tool(who, chat, reply_to, call, &mut proposed).await;
+                        let out = self.run_tool(who, chat, reply_to, call, &mut ex).await;
                         messages.push(ChatMessage::tool(&call.name, out));
                     }
                 }

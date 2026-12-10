@@ -129,6 +129,7 @@ fn admin_help(owner: &str, project: &str, build: bool) -> String {
     )
 }
 
+mod activity;
 mod cards;
 mod chat;
 mod chat_tools;
@@ -166,6 +167,8 @@ pub struct Bridge {
     gh: std::sync::OnceLock<String>,
     /// The local chat model for plain messages; none unless `[ollama]` is enabled.
     chat: Option<chat::Chat>,
+    /// Recent activity per project folder, reused for a minute (`activity`).
+    activity_cache: activity::Cache,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -415,7 +418,11 @@ impl Bridge {
     pub fn new(cfg: Config, store: Store) -> Result<Arc<Self>> {
         let oc = opencode::Client::new(&cfg.opencode)?;
         let tg = telegram::Client::new(&cfg.telegram)?;
-        let chat = cfg.ollama.as_ref().map(chat::Chat::new).transpose()?;
+        let chat = cfg
+            .ollama
+            .as_ref()
+            .map(|o| chat::Chat::new(o, &cfg.telegram.owner_name))
+            .transpose()?;
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -427,6 +434,7 @@ impl Bridge {
             started: std::time::Instant::now(),
             gh: std::sync::OnceLock::new(),
             chat,
+            activity_cache: Default::default(),
         }))
     }
 

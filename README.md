@@ -128,8 +128,13 @@ plain text is a prompt for OpenCode.
 - The owner chats by default. Admins keep sending plain messages to OpenCode in their project unless you set
   `for_admins = true` (then they use `/ask` for their project). The URL must be a loopback address.
 - **Assistant tools (`tools = true`, owner only).** In your private chat (never a group, never for admins) the chat
-  model gets six small tools. Two only read: `overview` (the same sessions, queue and errors as `/dashboard`) and
-  `list_projects` (names, not folders). Four only *propose*: `ask_opencode` (`/ask`), `start_session` (`/spawn`),
+  model is told it is your local project manager and gets seven small tools. Three only read: `overview` (the same
+  sessions, queue and errors as `/dashboard`), `list_projects` (names, not folders) and `recent_activity` (a project's
+  latest commits, pull requests and bot sessions, read through `gh` with fixed commands; needs `gh` logged in). You
+  don't have to rely on the small model picking that tool: when your message names a project ("what's new in 4th n
+  yeet?", matched loosely, names of four or more characters) or asks what has been happening lately, the bridge fetches
+  that project's activity itself and puts it in front of the model, clipped and marked as untrusted data. If `gh` isn't
+  available the model is told the data is unavailable. Four only *propose*: `ask_opencode` (`/ask`), `start_session` (`/spawn`),
   `stop_work` (`/stop`) and `switch_project` (`/project`). A proposal sends you a card written by the bridge that shows
   the exact action (for a prompt, all of it, at most 1500 characters), and nothing happens until you tap **Confirm**;
   the tap runs the same code as the command. A card works once, one proposal per message, and **Cancel** discards it.

@@ -788,6 +788,44 @@ pub async fn open_pr(
     Ok(url.trim().to_string())
 }
 
+/// The newest commits on the repository's default branch, as GitHub has them (one `sha<TAB>date<TAB>login<TAB>subject`
+/// line each, the author being the GitHub account (the name typed into a commit is anyone's to fake), at most 8). Read-only: `gh api` with fixed arguments in the repository whose top folder is `top`
+/// (see [`top_of`]); nothing comes from a model or a chat message. The text is written by others: callers clip and
+/// fence it.
+pub async fn recent_commits_with(bin: &str, top: &Path) -> Result<Vec<String>> {
+    let out = gh(
+        bin,
+        top,
+        &[
+            "api",
+            "repos/{owner}/{repo}/commits?per_page=8",
+            "--jq",
+            r#".[] | [.sha[0:7], .commit.author.date[0:10], (.author.login // "no GitHub account"), (.commit.message | split("\n")[0])] | @tsv"#,
+        ],
+    )
+    .await?;
+    Ok(out.lines().take(8).map(str::to_string).collect())
+}
+
+/// The most recently updated pull requests (open, merged or closed), read through the REST API so that who wrote
+/// each one is known: `#n<TAB>STATE<TAB>draft?<TAB>date<TAB>login<TAB>author_association<TAB>title`, at most 8. Same
+/// rules as [`recent_commits_with`]. Anyone on GitHub can open a pull request, so callers must show the title only
+/// for authors with a role in the repository (see `activity::pr_line`).
+pub async fn recent_prs_with(bin: &str, top: &Path) -> Result<Vec<String>> {
+    let out = gh(
+        bin,
+        top,
+        &[
+            "api",
+            "repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=8",
+            "--jq",
+            r##".[] | ["#" + (.number | tostring), (if .merged_at then "MERGED" else (.state | ascii_upcase) end), (if .draft then "draft" else "" end), .updated_at[0:10], (.user.login // "unknown"), (.author_association // "NONE"), .title] | @tsv"##,
+        ],
+    )
+    .await?;
+    Ok(out.lines().take(8).map(str::to_string).collect())
+}
+
 /// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
 pub async fn current_branch(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;
