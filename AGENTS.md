@@ -178,7 +178,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   in `src/bridge.rs`.
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
-  project, in their own OpenCode (a stored session that it no longer has, or one outside their namespace, is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
+  project, in their own OpenCode (a stored session outside their namespace is replaced on their next message; one their OpenCode no longer has is created again under the same ID before their next prompt runs), they see only their own prompts, sessions and cards, their models come only from their `providers`
   (never an API-key provider unless the owner lists it), and `/project`, `/projects` and `/spawn` are owner-only (a `/projects` tap re-checks it). An admin's `/new` makes a
   session in their own project with their configured rules, exactly like their first one.
   Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly
