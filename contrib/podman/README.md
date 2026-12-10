@@ -98,6 +98,8 @@ there), so give each person their own, ones you can cap and revoke, never your m
   - **Permissions:** Contents (read and write), Pull requests (read and write), Metadata (read).
 
   Set an expiry date. Protect `main` with a ruleset that requires a pull request, so the token can't push to it.
+  The token can still push, delete or force-push any branch the ruleset doesn't cover, and make tags and
+  releases. To limit that, add the ruleset to all branches except the ones their agent works on.
 - **Other providers** (OpenAI, OpenRouter...): make a key just for them with a spending limit, save it in a file,
   and pass it with the `--key-from` option: the variable's name (such as `OPENAI_API_KEY`), `=`, and the file's path.
 
@@ -112,10 +114,12 @@ contrib/podman/new-person.sh --name sam --telegram-id 123456789 \
 
 It does all of this:
 
-1. It clones the repository into `~/opencode-guests/sam/your-project`. That is their own copy. Never point it at
-   your own checkout.
+1. It clones the repository from its URL into `~/opencode-guests/sam/your-project`. That is their own copy. It
+   refuses a folder on your PC as `--repo`, and a `--dir` that already exists outside `~/opencode-guests/sam/`,
+   because the container takes over every file in their folder.
 2. It makes a password that only the bridge and their container know.
-3. It stores the tokens as Podman secrets (`podman secret ls`). They are never written into any file you'd commit.
+3. It stores the tokens as Podman secrets (`podman secret ls`), in Podman's own storage that only your user can
+   read, never in a file in a project.
 4. It starts the service `opencode-guest-sam`, which comes back by itself after a crash or a reboot.
 5. It checks the container answers.
 
@@ -127,7 +131,7 @@ It ends by printing a `[[telegram.users]]` block. Put it in the bridge's `config
 set `providers` and `build`, then:
 
 ```sh
-systemctl --user restart opencode-telegram
+systemctl --user daemon-reload && systemctl --user restart opencode-telegram
 opencode-telegram doctor
 ```
 
@@ -145,6 +149,9 @@ contrib/podman/update.sh --opencode 2.4.7 --claude-code 2.1.400
 Run `update.sh` with no options now and then for security updates. It keeps the old images as `:previous`, so you
 can go back (the script's first lines say how). Run it when nobody is in the middle of a turn: a restart stops a
 running turn.
+
+`update.sh` doesn't rewrite people's service files. When a new version of this kit changes `person.container.in`,
+run `new-person.sh --update` for each person to bring their service up to date.
 
 To change one person's service (a different image, more memory, a new token), run `new-person.sh` again with
 `--update` and the options to change, for example `--update --memory 6g`. Their password and the tokens you don't

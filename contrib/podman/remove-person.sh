@@ -22,7 +22,7 @@ while (($#)); do
         *) die "unknown option $1" ;;
     esac
 done
-[[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "--name is required (as given to new-person.sh)"
+[[ "$name" =~ ^[a-z0-9][a-z0-9_]{0,31}$ ]] || die "--name is required (as given to new-person.sh)"
 [[ "$tg_id" =~ ^[0-9]{1,15}$ ]] || die "--telegram-id is required (their numeric Telegram user ID)"
 
 container="opencode-guest-$name"

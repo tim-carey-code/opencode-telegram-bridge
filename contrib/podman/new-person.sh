@@ -68,7 +68,8 @@ template="$here/person.container.in"
 
 # --- What we were given -----------------------------------------------------------------------------------------------
 [[ -n "$name" && -n "$tg_id" ]] || { usage >&2; die "--name and --telegram-id are required"; }
-[[ "$name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "--name: lowercase letters, digits, - and _ only, at most 32"
+# No "-": secret names are "<container>-<kind>", so a name with "-" could pick up another person's secrets.
+[[ "$name" =~ ^[a-z0-9][a-z0-9_]{0,31}$ ]] || die "--name: lowercase letters, digits and _ only, at most 32"
 [[ "$tg_id" =~ ^[0-9]{1,15}$ ]] || die "--telegram-id must be the numeric Telegram user ID"
 [[ "$memory" =~ ^[0-9]+[kmgKMG]?$ ]] || die "--memory: a size such as 4g"
 [[ "$cpus" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--cpus: a number such as 2"
@@ -76,6 +77,10 @@ template="$here/person.container.in"
 [[ "$image" =~ ^[A-Za-z0-9._/:@-]+$ ]] || die "--image: unexpected characters"
 [[ -z "$git_name" || "$git_name" =~ ^[A-Za-z0-9\ ._-]+$ ]] || die "--git-name: letters, digits, spaces, . _ - only"
 [[ -z "$git_email" || "$git_email" =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] || die "--git-email doesn't look like one"
+if [[ -n "$repo" ]] && ! [[ "$repo" =~ ^(https://|ssh://)[A-Za-z0-9._~:/@%+-]+$ || "$repo" =~ ^git@[A-Za-z0-9.-]+:[A-Za-z0-9._~/+-]+$ ]]; then
+    # A path on this PC would share git objects with your own repository (and make it their origin).
+    die "--repo must be a URL (https://..., ssh://... or git@host:...), not a folder on this PC"
+fi
 [[ $EUID -ne 0 ]] || die "run this as yourself, not root: the containers are rootless"
 
 container="opencode-guest-$name"
@@ -111,32 +116,50 @@ if [[ "$(loginctl show-user "$USER" --property=Linger --value 2>/dev/null || tru
 fi
 
 # --- Their folder -----------------------------------------------------------------------------------------------------
+# The container takes ownership of every file in this folder (:U), so it must never be one of yours.
+current_dir=""
+[[ $update -eq 1 ]] && current_dir="$(sed -n 's/^WorkingDir=//p' "$unit_file")"
+guests_root="$(realpath -m "$HOME/opencode-guests/$name")"
 if [[ -z "$dir" ]]; then
     if [[ $update -eq 1 ]]; then
-        dir="$(sed -n 's/^WorkingDir=//p' "$unit_file")"
+        dir="$current_dir"
     else
         [[ -n "$repo" ]] || die "give --repo (to clone their copy) or --dir (an existing folder of theirs)"
         base="$(basename "${repo%.git}")"
-        dir="$HOME/opencode-guests/$name/$base"
+        dir="$guests_root/$base"
     fi
 fi
 dir="${dir/#\~/$HOME}"
 [[ "$dir" == /* ]] || die "--dir must be an absolute path"
+dir="$(realpath -m -- "$dir")"
 [[ "$dir" =~ ^[A-Za-z0-9._/-]+$ ]] || die "--dir: letters, digits, . _ - and / only (no spaces)"
-case "$dir/" in
-    "$HOME/"|"$HOME"/.*) die "--dir must be a folder of its own, not your home folder or a hidden folder in it" ;;
-esac
-if [[ ! -e "$dir" ]]; then
+home="$(realpath -m "$HOME")"
+[[ "$dir" =~ ^/[^/]+/[^/]+ ]] || die "--dir can't be a top-level folder"
+case "$home/" in "$dir"/*) die "--dir can't be your home folder or a folder above it" ;; esac
+case "$dir/" in "$home"/.*) die "--dir can't be inside a hidden folder in your home" ;; esac
+for own in "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" "${XDG_STATE_HOME:-}"; do
+    [[ -n "$own" ]] || continue
+    own="$(realpath -m "$own")"
+    case "$dir/" in "$own"/*) die "--dir can't be inside $own" ;; esac
+    case "$own/" in "$dir"/*) die "--dir can't contain $own" ;; esac
+done
+if git -C "$(dirname "$dir")" rev-parse --show-toplevel >/dev/null 2>&1; then
+    die "$(dirname "$dir") is inside a git repository: give them a folder outside your own projects"
+fi
+if [[ -e "$dir" ]]; then
+    # An existing folder is theirs only if it is where this script puts their folders (or already their folder).
+    case "$dir/" in
+        "$guests_root"/?*) ;;
+        *) [[ "$dir" == "$current_dir" ]] \
+            || die "$dir already exists outside $guests_root: the container would take over every file in it. Give a new folder, or move theirs under $guests_root" ;;
+    esac
+else
     [[ -n "$repo" ]] || die "$dir doesn't exist and no --repo was given to clone into it"
     mkdir -p "$(dirname "$dir")"
     say "Cloning $repo into $dir ..."
-    # A fresh clone, before their agent has ever touched it: nothing in it runs as you.
-    git clone -- "$repo" "$dir"
-elif [[ $update -eq 0 ]]; then
-    say "Using the existing folder $dir (it becomes theirs: the container takes ownership of every file in it)."
-fi
-if git -C "$(dirname "$dir")" rev-parse --show-toplevel >/dev/null 2>&1; then
-    die "$(dirname "$dir") is inside a git repository: give them a folder outside your own projects"
+    # A fresh clone, before their agent has ever touched it: nothing in it runs as you. --no-local: never share
+    # object files with another repository on this PC.
+    git clone --no-local -- "$repo" "$dir"
 fi
 
 # --- Port -------------------------------------------------------------------------------------------------------------
@@ -176,10 +199,30 @@ put_secret() { # name value
     printf '%s' "$2" | podman secret create "$1" - >/dev/null
 }
 
+# The password: a Podman secret for their container, and the bridge's copy of it. Both are made together, before the
+# service starts, so a failed start can't leave one without the other; if either is missing, both are made again.
+cred_name="opencode-password-$tg_id"
 password=""
-if ! secret_exists "$container-password"; then
+password_changed=0
+if ! secret_exists "$container-password" || [[ ! -f "$creds/$cred_name" && ! -f "$creds/$cred_name.cred" ]]; then
     password="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 40)"
     put_secret "$container-password" "$password"
+    password_changed=1
+    mkdir -p "$creds"
+    chmod 700 "$creds"
+    rm -f "$creds/$cred_name" "$creds/$cred_name.cred" "$dropins/$container.conf"
+    if compgen -G "$creds/*.cred" >/dev/null && command -v systemd-creds >/dev/null \
+        && printf '%s' "$password" | systemd-creds encrypt --user --name="$cred_name" - "$creds/$cred_name.cred" 2>/dev/null; then
+        chmod 600 "$creds/$cred_name.cred"
+        mkdir -p "$dropins"
+        printf '[Service]\nLoadCredentialEncrypted=%s:%s\n' "$cred_name" "$creds/$cred_name.cred" \
+            >"$dropins/$container.conf"
+        say "Saved the bridge's copy of the password encrypted: $creds/$cred_name.cred"
+        say "  (passed to the bridge by $dropins/$container.conf)"
+    else
+        (umask 077 && printf '%s' "$password" >"$creds/$cred_name")
+        say "Saved the bridge's copy of the password: $creds/$cred_name (only you can read it)"
+    fi
 fi
 
 claude_token="$(value_from "$claude_file" "Claude token for $name (from 'claude setup-token')")"
@@ -206,6 +249,7 @@ while read -r s; do
         "$container-env-"*) target="${s#"$container-env-"}" ;;
         *) continue ;;
     esac
+    [[ "$target" =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] || continue
     secret_lines+="Secret=$s,type=env,target=$target"$'\n'
 done < <(podman secret ls --format '{{.Name}}' | sort)
 
@@ -239,25 +283,6 @@ install -m 0644 "$tmp" "$unit_file"
 systemctl --user daemon-reload
 systemctl --user restart "$container.service"
 
-# --- The bridge's copy of the password --------------------------------------------------------------------------------
-cred_name="opencode-password-$tg_id"
-if [[ -n "$password" ]]; then
-    mkdir -p "$creds"
-    chmod 700 "$creds"
-    if compgen -G "$creds/*.cred" >/dev/null && command -v systemd-creds >/dev/null \
-        && printf '%s' "$password" | systemd-creds encrypt --user --name="$cred_name" - "$creds/$cred_name.cred" 2>/dev/null; then
-        chmod 600 "$creds/$cred_name.cred"
-        mkdir -p "$dropins"
-        printf '[Service]\nLoadCredentialEncrypted=%s:%s\n' "$cred_name" "$creds/$cred_name.cred" \
-            >"$dropins/$container.conf"
-        say "Saved the bridge's copy of the password encrypted: $creds/$cred_name.cred"
-        say "  (passed to the bridge by $dropins/$container.conf)"
-    else
-        (umask 077 && printf '%s' "$password" >"$creds/$cred_name")
-        say "Saved the bridge's copy of the password: $creds/$cred_name (only you can read it)"
-    fi
-fi
-
 # --- Check it answers -------------------------------------------------------------------------------------------------
 say "Waiting for $name's OpenCode on 127.0.0.1:$port ..."
 code=""
@@ -277,11 +302,17 @@ fi
 password=""
 say "It's running, and it asks for a password."
 
+if [[ $update -eq 1 && $password_changed -eq 1 ]]; then
+    say "Their password was made again: restart the bridge so it uses the new one:"
+    say "  systemctl --user daemon-reload && systemctl --user restart opencode-telegram"
+fi
 if [[ $update -eq 0 ]]; then
     cat <<EOF
 
-Last step: add $name to the bridge's config (config.toml), then restart the bridge
-(systemctl --user restart opencode-telegram):
+Last step: add $name to the bridge's config (config.toml), then restart the bridge:
+
+  systemctl --user daemon-reload && systemctl --user restart opencode-telegram
+
 
 [[telegram.users]]
 id = $tg_id

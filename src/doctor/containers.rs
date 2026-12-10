@@ -135,8 +135,10 @@ pub fn inspect_findings(g: &Guest, v: &Value) -> Vec<Finding> {
     if hc["Privileged"] == Value::Bool(true) {
         bad("is privileged".into());
     }
+    // A non-root user has no effective capabilities either way; the bounding set is what DropCapability=all empties.
     if hc["CapAdd"].as_array().is_some_and(|a| !a.is_empty())
         || v["EffectiveCaps"].as_array().is_some_and(|a| !a.is_empty())
+        || v["BoundingCaps"].as_array().is_some_and(|a| !a.is_empty())
     {
         bad("has Linux capabilities (drop them all)".into());
     }
@@ -149,6 +151,29 @@ pub fn inspect_findings(g: &Guest, v: &Value) -> Vec<Finding> {
     });
     if !nnp {
         bad("can gain privileges (no-new-privileges is off)".into());
+    }
+    let unconfined = hc["SecurityOpt"].as_array().is_some_and(|a| {
+        a.iter().filter_map(Value::as_str).any(|o| {
+            matches!(
+                o,
+                "seccomp=unconfined" | "apparmor=unconfined" | "label=disable" | "label:disable"
+            )
+        })
+    });
+    if unconfined {
+        bad("has its seccomp, AppArmor or SELinux confinement turned off".into());
+    }
+    for (key, what) in [
+        ("PidMode", "processes"),
+        ("IpcMode", "shared memory"),
+        ("UTSMode", "host name"),
+    ] {
+        if hc[key].as_str() == Some("host") {
+            bad(format!("shares this machine's {what} ({key}=host)"));
+        }
+    }
+    if hc["Devices"].as_array().is_some_and(|a| !a.is_empty()) {
+        bad("has devices of this machine passed in".into());
     }
     let net = hc["NetworkMode"].as_str().unwrap_or("");
     if net == "host" || net.starts_with("container:") || net.starts_with("ns:") {
@@ -203,7 +228,7 @@ pub fn inspect_findings(g: &Guest, v: &Value) -> Vec<Finding> {
         if !theirs.iter().any(|t| src.starts_with(t)) {
             bad(format!("can see {}, which isn't one of their folders", src.display()));
         }
-        if Path::new(m["Destination"].as_str().unwrap_or("")) == g.project.1 {
+        if Path::new(m["Destination"].as_str().unwrap_or("")) == g.project.1 && src == theirs[0] {
             has_project = true;
         }
     }
@@ -359,6 +384,7 @@ mod tests {
             "State": {"Running": true},
             "Config": {"User": "10001", "Labels": {VERSION_LABEL: "2.4.6"}},
             "EffectiveCaps": null,
+            "BoundingCaps": null,
             "HostConfig": {
                 "CapAdd": [], "CapDrop": ["CAP_CHOWN", "CAP_SETUID"], "Privileged": false, "ReadonlyRootfs": true,
                 "SecurityOpt": ["no-new-privileges"], "NetworkMode": "pasta",
@@ -428,6 +454,28 @@ mod tests {
                 Box::new(|v| v["Mounts"][1]["Destination"] = json!("/work")),
             ),
             ("not running", Box::new(|v| v["State"]["Running"] = json!(false))),
+            // Without DropCapability=all a non-root user still has an empty EffectiveCaps, but a full bounding set.
+            (
+                "capabilities",
+                Box::new(|v| v["BoundingCaps"] = json!(["CAP_CHOWN", "CAP_SETUID"])),
+            ),
+            (
+                "confinement",
+                Box::new(|v| v["HostConfig"]["SecurityOpt"] = json!(["no-new-privileges", "seccomp=unconfined"])),
+            ),
+            ("processes", Box::new(|v| v["HostConfig"]["PidMode"] = json!("host"))),
+            (
+                "shared memory",
+                Box::new(|v| v["HostConfig"]["IpcMode"] = json!("host")),
+            ),
+            (
+                "devices",
+                Box::new(|v| v["HostConfig"]["Devices"] = json!([{"PathOnHost": "/dev/kvm"}])),
+            ),
+            (
+                "doesn't have their project folder",
+                Box::new(|v| v["Mounts"][1]["Source"] = json!("/srv/guests/sam")),
+            ),
         ];
         for (why, change) in cases {
             let mut v = as_made();
