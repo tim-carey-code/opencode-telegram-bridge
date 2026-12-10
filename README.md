@@ -139,7 +139,7 @@ message*, word for word (never anything the model wrote), to a **new read-only p
 (in a group: the project that group is tied to by `telegram.group_projects`; a group without one gets no button), the
 same way the chat assistant's `dispatch` does, and the bot says so ("Sent to OpenCode (plan, read-only) in …"). It is
 once per button, the owner's tap only, never offered to admins, and not offered for a message with invisible
-characters or over 4000 characters (use `/ask`). If the bot refuses (three such jobs are already waiting), the button stays.
+characters or over 4000 characters (use `/ask`), nor when the assistant already offered a confirm card for that message. If you switch project between asking and tapping, the tap sends nothing and says so. If the bot refuses (three such jobs are already waiting), the button stays.
 
 - The chat model has **no tools** and sees no files, projects, sessions or credentials. Each request holds the
   built-in system prompt, that person's last `history_turns` question-and-answer pairs in that chat, and the new

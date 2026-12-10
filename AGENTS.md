@@ -156,7 +156,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   own message text. The tap (owner only, once per button through `store.claim`, released if nothing was sent) calls
   `dispatch_plan`: a NEW plan session (plan agent and rules whatever `owner_starts_in_build` says), the message queued word
   for word, the same caps and refusals as the `dispatch` tool, in the group case only the group's own project. Never offered to
-  admins, never for text over `MAX_TEXT` or with invisible characters, never anything the model wrote. It does not change
+  admins, never for text over `MAX_TEXT` or with invisible characters, never anything the model wrote, and not when the model already proposed a confirm card for that message. The card stores the project (private chat) and the tap refuses, taking the button off, if the owner switched project since. It does not change
   the current session or project, so it may run off the poll loop. Do not widen it to build, to admins or to a model-chosen
   text or project.
 - **Replies say where they came from.** Queued acknowledgements (`ack_queued`: plain prompts, `/ask`, files, confirmed chat cards) and OpenCode answers carry `place_line`:
