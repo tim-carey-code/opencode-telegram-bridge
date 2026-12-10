@@ -4440,7 +4440,7 @@ async fn a_message_naming_a_project_comes_with_its_recent_activity_as_fenced_dat
     );
     let user = msgs.last().unwrap()["content"].as_str().unwrap();
     assert!(user.contains("Recent activity in project 4th-n-yeet"), "{user}");
-    assert!(user.contains("abc1234 2026-12-10 Ada: Fix the parser"), "{user}");
+    assert!(user.contains("abc1234 2026-12-10 by Ada: Fix the parser"), "{user}");
     assert!(user.contains("#13 OPEN draft 2026-12-10 by ada: WIP sfx"), "{user}");
     // A stranger's pull request is named, but its title never reaches the model.
     assert!(

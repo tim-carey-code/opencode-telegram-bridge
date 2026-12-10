@@ -117,11 +117,11 @@ fn clean(text: &str) -> String {
     cut
 }
 
-/// `sha<TAB>date<TAB>author<TAB>subject` as one line.
+/// `sha<TAB>date<TAB>GitHub login<TAB>subject` as one line.
 fn commit_line(raw: &str) -> String {
     let p: Vec<&str> = raw.splitn(4, '\t').collect();
     match p.as_slice() {
-        [sha, date, author, subject] => clean(&format!("{sha} {date} {author}: {subject}")),
+        [sha, date, login, subject] => clean(&format!("{sha} {date} by {login}: {subject}")),
         _ => clean(raw),
     }
 }
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn fetched_text_is_one_clipped_clean_line() {
         let line = commit_line("abc1234\t2026-12-10\tAda\tfix\u{1b}[31m the \u{200b}parser\u{e0041}");
-        assert_eq!(line, "abc1234 2026-12-10 Ada: fix [31m the parser");
+        assert_eq!(line, "abc1234 2026-12-10 by Ada: fix [31m the parser");
         assert!(clean(&"x".repeat(500)).chars().count() <= MAX_LINE);
         assert_eq!(
             pr_line("#12\tMERGED\t\t2026-12-09\tada\tOWNER\tAdd a thing"),

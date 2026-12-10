@@ -788,8 +788,8 @@ pub async fn open_pr(
     Ok(url.trim().to_string())
 }
 
-/// The newest commits on the repository's default branch, as GitHub has them (one `sha<TAB>date<TAB>author<TAB>subject`
-/// line each, at most 8). Read-only: `gh api` with fixed arguments in the repository whose top folder is `top`
+/// The newest commits on the repository's default branch, as GitHub has them (one `sha<TAB>date<TAB>login<TAB>subject`
+/// line each, the author being the GitHub account (the name typed into a commit is anyone's to fake), at most 8). Read-only: `gh api` with fixed arguments in the repository whose top folder is `top`
 /// (see [`top_of`]); nothing comes from a model or a chat message. The text is written by others: callers clip and
 /// fence it.
 pub async fn recent_commits_with(bin: &str, top: &Path) -> Result<Vec<String>> {
@@ -800,7 +800,7 @@ pub async fn recent_commits_with(bin: &str, top: &Path) -> Result<Vec<String>> {
             "api",
             "repos/{owner}/{repo}/commits?per_page=8",
             "--jq",
-            r#".[] | [.sha[0:7], .commit.author.date[0:10], (.commit.author.name // ""), (.commit.message | split("\n")[0])] | @tsv"#,
+            r#".[] | [.sha[0:7], .commit.author.date[0:10], (.author.login // "no GitHub account"), (.commit.message | split("\n")[0])] | @tsv"#,
         ],
     )
     .await?;
