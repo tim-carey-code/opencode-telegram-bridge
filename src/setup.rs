@@ -273,6 +273,7 @@ pub async fn run(
         guests: Vec::new(),
         api_base: opts.api_base.clone(),
         poll_timeout_secs: 5,
+        owner_name: "the owner".into(),
     };
     let tg = telegram::Client::new(&tg_cfg)?;
     let me = tg.get_me().await.map_err(|e| match e.code() {

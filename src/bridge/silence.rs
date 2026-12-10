@@ -79,11 +79,16 @@ impl Silence {
     }
 }
 
-pub(super) fn alert_text(quiet: Duration) -> String {
-    format!(
-        "⚠️ No progress for {} minutes. It may be on a slow step or stuck. /stop interrupts it; the queue goes on after.",
-        (quiet.as_secs() / 60).max(1)
-    )
+/// `owner`: the owner gets the command to stop it; an admin doesn't use commands.
+pub(super) fn alert_text(quiet: Duration, owner: bool) -> String {
+    let minutes = (quiet.as_secs() / 60).max(1);
+    if owner {
+        format!(
+            "⚠️ No progress for {minutes} minutes. It may be on a slow step or stuck. /stop interrupts it; the queue goes on after."
+        )
+    } else {
+        format!("⚠️ No progress for {minutes} minutes. It may be on a slow step or stuck.")
+    }
 }
 
 #[cfg(test)]

@@ -159,6 +159,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
   project (a stored session that OpenCode no longer has is replaced on their next message, since they can't `/new`), they see only their own prompts, sessions and cards, their models come only from their `providers`
   (never an API-key provider unless the owner lists it), and `/project`, `/projects`, `/new` and `/spawn` are owner-only (a `/projects` tap re-checks it).
+  Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly
+  what is blocked and that `telegram.owner_name` can allow it), and their `/help`, unknown-command and stall texts
+  name no commands. The note only describes the rules; chat text never changes them.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
