@@ -56,6 +56,35 @@ impl ChatMessage {
     }
 }
 
+/// The most of an Ollama reply the bridge reads. Anything else answering on that port could send any size.
+const MAX_BODY_BYTES: usize = 1 << 20;
+/// The most of an answer relayed to Telegram, in characters; a longer one is cut.
+pub const MAX_ANSWER_CHARS: usize = 8000;
+
+/// Read a response body, failing when it is longer than `limit` bytes.
+async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(Error::Decode("the response is too large".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > limit {
+            return Err(Error::Decode("the response is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Cut an answer to [`MAX_ANSWER_CHARS`], saying so.
+fn cut_answer(text: &str) -> String {
+    if text.chars().count() <= MAX_ANSWER_CHARS {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(MAX_ANSWER_CHARS).collect();
+    format!("{}\n\n(cut short)", head.trim_end())
+}
+
 /// Built-in instructions. The chat model is small and has no tools, so it must say so instead of pretending.
 pub const SYSTEM_PROMPT: &str = "You are a friendly assistant in a Telegram chat. Keep replies short and conversational \
 (a few sentences) unless the person asks for more, and use plain text with light Markdown at most. \
@@ -149,11 +178,9 @@ impl Client {
                 message,
             });
         }
-        let parsed: ChatResponse = resp
-            .json()
-            .await
-            .map_err(|e| Error::Decode(e.without_url().to_string()))?;
-        let text = strip_thinking(&parsed.message.map(|m| m.content).unwrap_or_default());
+        let body = read_limited(resp, MAX_BODY_BYTES).await?;
+        let parsed: ChatResponse = serde_json::from_slice(&body).map_err(|e| Error::Decode(e.to_string()))?;
+        let text = cut_answer(&strip_thinking(&parsed.message.map(|m| m.content).unwrap_or_default()));
         if text.trim().is_empty() {
             return Err(Error::Decode("the model returned no text".into()));
         }
@@ -238,6 +265,14 @@ mod tests {
         assert_eq!(strip_thinking("a<think>x</think>b<think>y</think>c"), "abc");
         assert_eq!(strip_thinking("Hi <think>never closed"), "Hi");
         assert_eq!(strip_thinking("plain"), "plain");
+    }
+
+    #[test]
+    fn long_answers_are_cut() {
+        let long = "x".repeat(MAX_ANSWER_CHARS + 50);
+        let cut = cut_answer(&long);
+        assert!(cut.ends_with("(cut short)") && cut.chars().count() < MAX_ANSWER_CHARS + 20);
+        assert_eq!(cut_answer("short"), "short");
     }
 
     #[test]

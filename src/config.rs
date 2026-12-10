@@ -949,6 +949,16 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
         return Ok(None);
     }
     check_loopback("ollama.url", &f.url)?;
+    // Only a plain base URL: a path or query would break the request URLs, and a password would end up in `doctor`.
+    let parsed = url::Url::parse(&f.url)?;
+    if !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!("ollama.url must be just a scheme, host and port, like http://127.0.0.1:11434");
+    }
     let model = f.model.as_deref().map(str::trim).unwrap_or_default().to_string();
     if model.is_empty() || model.chars().count() > 100 || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!(
@@ -1265,6 +1275,13 @@ mod tests {
             .to_string();
         assert!(err.contains("ollama.url") && err.contains("loopback"), "{err}");
         assert!(Config::parse(&with("url = \"http://localhost:11434/\""), &e).is_ok());
+        for bad in [
+            "http://127.0.0.1:11434/api",
+            "http://127.0.0.1:11434/?x=1",
+            "http://u:p@127.0.0.1:11434",
+        ] {
+            assert!(Config::parse(&with(&format!("url = \"{bad}\"")), &e).is_err(), "{bad}");
+        }
         for bad in [
             "history_turns = 31",
             "timeout_secs = 1",

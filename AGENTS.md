@@ -86,8 +86,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   for OpenCode is explicit (`/ask`, `/code`, other commands, replies to session answers, media). A request holds only the
   system prompt, that person's own history for that chat and the new message: no tools, no files, nothing from OpenCode,
   sessions or projects, and history is in memory only (keyed by person and chat, cleared by `/new`). If Ollama fails, say so
-  and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Admins keep
-  plain-to-OpenCode unless the owner sets `for_admins`. Don't route by guessing intent from the text.
+  and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
+  plain-to-OpenCode unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
 - **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules

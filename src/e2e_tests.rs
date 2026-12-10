@@ -3628,7 +3628,7 @@ async fn a_plain_message_chats_with_the_local_model_and_never_touches_the_queue(
         .handle_update(update(1, USER, USER, "private", "hello"))
         .await
         .unwrap();
-    until(async || sent_texts(&tg).await.iter().any(|t| t == "Hi there!")).await;
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Hi there!"))).await;
 
     let reqs = chat_requests(&ol).await;
     assert_eq!(reqs.len(), 1);
@@ -3644,6 +3644,42 @@ async fn a_plain_message_chats_with_the_local_model_and_never_touches_the_queue(
     assert_eq!(bridge.pending_count_for_test(), 0);
     assert_eq!(opencode_prompts(&oc).await, 0);
     assert!(!sent_texts(&tg).await.iter().any(|t| t.contains("Queued")));
+    // The bridge labels the answer, so it can't be taken for one from OpenCode.
+    let answer = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.starts_with("Hi there!"))
+        .unwrap();
+    assert!(
+        answer.ends_with("local chat model · /ask to work on it</i>"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_huge_answer_is_cut_and_the_label_is_not_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c1b.sqlite3"), "", &"word ".repeat(40_000)).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "go"))
+        .await
+        .unwrap();
+    until(async || !sent_texts(&tg).await.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let texts = sent_texts(&tg).await;
+    assert!(texts.len() <= 4, "{} messages", texts.len());
+    assert!(texts.last().unwrap().contains("local chat model"));
+    assert!(texts.join("").contains("(cut short)"));
+    bridge
+        .handle_update(update(2, USER, USER, "private", "again"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    let second = chat_requests(&ol).await.remove(1).to_string();
+    assert!(
+        !second.contains("local chat model"),
+        "the label stays out of the history"
+    );
 }
 
 #[tokio::test]
@@ -3900,7 +3936,17 @@ async fn admins_keep_sending_plain_messages_to_opencode_unless_the_owner_lets_th
             .await
             .unwrap();
         if for_admins {
-            until(async || sent_texts(&tg).await.iter().any(|t| t == "chatty")).await;
+            bridge
+                .handle_update(update(2, 777, 777, "private", "/help"))
+                .await
+                .unwrap();
+            let help = sent_texts(&tg).await.last().unwrap().clone();
+            assert!(
+                help.starts_with("Plain messages chat") && help.contains("start your message with /ask"),
+                "{help}"
+            );
+            assert!(!help.contains("Just mention me"), "{help}");
+            until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("chatty"))).await;
             assert_eq!(chat_requests(&ol).await.len(), before + 1);
             assert_eq!(bridge.pending_count_for_test(), 0);
         } else {

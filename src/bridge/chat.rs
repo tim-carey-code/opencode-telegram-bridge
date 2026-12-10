@@ -21,6 +21,9 @@ use super::{Bridge, Who};
 use crate::config::OllamaConfig;
 use crate::ollama::{self, ChatMessage};
 
+/// Ends every chat answer.
+const LABEL: &str = "_local chat model · /ask to work on it_";
+
 /// How many messages from one person in one chat may wait for the model before further ones are turned away.
 const MAX_WAITING: usize = 3;
 
@@ -118,7 +121,7 @@ impl Bridge {
                     .collect()
             };
             for s in states {
-                // A model still answering finishes first; its answer then lands in the emptied history.
+                // The clear waits for a model still answering, so that answer is forgotten too.
                 tokio::spawn(async move { s.history.lock().await.clear() });
             }
         }
@@ -181,7 +184,10 @@ impl Bridge {
                 history.push(ChatMessage::assistant(answer.clone()));
                 ollama::trim_history(&mut history, c.cfg.history_turns, c.budget());
                 drop(history);
-                self.reply_markdown(chat, reply_to, &answer).await;
+                // The label is added by the bridge, after the model's text, so a chat answer is never mistaken for
+                // OpenCode's (or for a "Queued" acknowledgement). It is not part of the history.
+                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{LABEL}"))
+                    .await;
             }
             Err(e) => {
                 // The error text holds no URL and no message content; log it for the person running the bot.

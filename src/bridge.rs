@@ -99,6 +99,21 @@ fn plain_command(text: &str) -> Option<&'static str> {
     }
 }
 
+/// `/help` for an admin who also has the local chat model (`for_admins`): plain messages chat, `/ask` is the one command.
+fn admin_chat_help(owner: &str, project: &str, build: bool) -> String {
+    let what = if build {
+        "I can read and change the code there"
+    } else {
+        "I can read the code there and answer questions, but not change files"
+    };
+    format!(
+        "Plain messages chat with a small local model that can't see your project. To work in the {project} \
+         project ({what}), start your message with /ask, or reply to one of my project answers to continue it.\n\n\
+         Say \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh conversation (I \
+         forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
+    )
+}
+
 /// `/help` for an admin: what to say, not which commands exist.
 fn admin_help(owner: &str, project: &str, build: bool) -> String {
     let what = if build {
@@ -1179,10 +1194,13 @@ impl Bridge {
                     self.reply_only(chat, mid, &text).await
                 }
                 Some(g) => {
-                    let mut text = admin_help(&self.cfg.telegram.owner_name, &g.project.0, self.starts_in_build(who));
-                    if let Some(note) = self.chat_help_note(who) {
-                        text = format!("{note}\n\n{text}");
-                    }
+                    let build = self.starts_in_build(who);
+                    let owner = &self.cfg.telegram.owner_name;
+                    let text = if self.chat_applies(who) {
+                        admin_chat_help(owner, &g.project.0, build)
+                    } else {
+                        admin_help(owner, &g.project.0, build)
+                    };
                     self.reply_only(chat, mid, &text).await
                 }
             },
