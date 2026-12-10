@@ -1,12 +1,15 @@
 //! `opencode-telegram doctor`: look at everything the bridge needs, report each thing as ok, a warning or a
 //! failure, and say how to fix it. It never prints a credential and never changes anything: it only reads
-//! the config and credential files, asks Telegram `getMe` and `getWebhookInfo`, and makes one `GET` to OpenCode.
+//! the config and credential files, asks Telegram `getMe` and `getWebhookInfo`, and makes one `GET` to OpenCode
+//! (and one to each admin's, whose container it also looks at with `podman inspect`; see `containers`).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, CredentialSource};
 use crate::{opencode, telegram};
+
+mod containers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -128,13 +131,15 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
     out.extend(file_checks(path, &cfg, env));
     out.extend(project_checks(&cfg));
     out.extend(tool_checks(env));
-    if have_token {
+    let cfg = if have_token {
         let cfg = Config::load(path, env).unwrap_or(cfg);
         out.extend(telegram_checks(&cfg).await);
-        out.extend(opencode_checks(&cfg).await);
+        cfg
     } else {
-        out.extend(opencode_checks(&cfg).await);
-    }
+        cfg
+    };
+    out.extend(opencode_checks(&cfg).await);
+    out.extend(containers::checks(&cfg, env).await);
     out
 }
 

@@ -26,7 +26,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | --- | --- |
 | `src/main.rs` | CLI (`run`, `check`, `doctor`, `watch`), logging, signal handling |
 | `src/setup.rs` | `setup`: the guided first run; writes config and credentials owner-only, never overwrites without `--force`, ends with `doctor` |
-| `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
+| `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears (`src/doctor/containers.rs`: each admin's container answers with its password, is locked down as `contrib/podman/person.container.in` sets it up, and can't reach the owner's OpenCode) |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/opencode.rs` | OpenCode V2 HTTP client, `Backends` (the owner's OpenCode and each admin's own), session ID namespaces (`session_owner`), turn-end detection (`turn_result`) |

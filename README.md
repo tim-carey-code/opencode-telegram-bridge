@@ -293,8 +293,11 @@ files unless you add `--force`, and it never prints the token or the password. U
 `opencode-telegram doctor` is the first thing to run when something doesn't work. It reports each item as `ok`, `warn`
 or `FAIL`, with a one-line fix: the config file, the bot token (`getMe`, and whether a webhook blocks long polling),
 credential files other users can read, the OpenCode service, password and agent, project folders, and the optional
-tools (`opencode`, `gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
-anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
+tools (`opencode`, `gh`, `systemctl`). For each admin it also checks their container: Podman is rootless, their
+OpenCode answers with their password, the container is locked down the way `contrib/podman` sets it up (unprivileged
+user, no capabilities, read-only system files, port on 127.0.0.1 only, only their folders mounted, limits) and, from
+inside it, your OpenCode's port can't be reached. It changes nothing, never prints a credential, and exits with an
+error if anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
 
 ### Watch dashboard
 
