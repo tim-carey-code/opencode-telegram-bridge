@@ -88,6 +88,10 @@ impl Chat {
         (tokens * 2).saturating_sub(self.system.chars().count()).max(2000)
     }
 
+    pub(super) fn tools_enabled(&self) -> bool {
+        self.cfg.tools
+    }
+
     fn state(&self, who: i64, chat: i64) -> Arc<State> {
         Arc::clone(self.states.lock().unwrap().entry((who, chat)).or_default())
     }
@@ -154,14 +158,21 @@ impl Bridge {
     }
 
     /// Answer a plain message with the chat model, off the poll loop.
-    pub(super) fn start_chat(self: &Arc<Self>, who: &Who, chat: i64, reply_to: Option<i64>, text: &str) {
+    pub(super) fn start_chat(
+        self: &Arc<Self>,
+        who: &Who,
+        chat: i64,
+        reply_to: Option<i64>,
+        update_id: i64,
+        text: &str,
+    ) {
         let this = Arc::clone(self);
         let who = who.clone();
         let text = text.to_string();
-        tokio::spawn(async move { this.chat_turn(&who, chat, reply_to, &text).await });
+        tokio::spawn(async move { this.chat_turn(&who, chat, reply_to, update_id, &text).await });
     }
 
-    async fn chat_turn(&self, who: &Who, chat: i64, reply_to: Option<i64>, text: &str) {
+    async fn chat_turn(&self, who: &Who, chat: i64, reply_to: Option<i64>, update_id: i64, text: &str) {
         let Some(c) = &self.chat else { return };
         if text.chars().count() > c.budget() / 2 {
             self.reply_only(
@@ -195,25 +206,23 @@ impl Bridge {
                 }
             })
         };
-        // The tools are the owner's, in the owner's private chat only: never in a group, never for an admin.
-        let tools_on = c.cfg.tools && who.is_owner() && chat == who.id;
+        // The tools are the owner's: all of them in their private chat, only `dispatch` in an allowed group, none
+        // for an admin or anyone else (`tool_scope`).
+        let scope = self.tool_scope(who, chat);
         let date = &crate::schedule::format_utc(crate::store::now_ms())[..10];
-        let system = if tools_on {
-            ollama::assistant_prompt(
-                c.client.host(),
-                c.client.model(),
-                date,
-                &self.cfg.telegram.owner_name,
-                c.cfg.system_prompt.as_deref(),
-            )
-        } else {
-            ollama::system_prompt(c.client.host(), c.client.model(), date, c.cfg.system_prompt.as_deref())
+        let (host, model) = (c.client.host(), c.client.model());
+        let extra = c.cfg.system_prompt.as_deref();
+        let owner = &self.cfg.telegram.owner_name;
+        let system = match scope {
+            Some(chat_tools::Scope::Private) => ollama::assistant_prompt(host, model, date, owner, extra),
+            Some(chat_tools::Scope::Group) => ollama::group_prompt(host, model, date, owner, extra),
+            None => ollama::system_prompt(host, model, date, extra),
         };
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(history.iter().cloned());
         // For the owner's assistant, a message that names a project (or asks what has been happening) comes with that
         // project's recent activity, fetched by the bridge. Only the plain text goes into the history.
-        let context = if tools_on {
+        let context = if scope == Some(chat_tools::Scope::Private) {
             self.activity_context(who, text).await
         } else {
             None
@@ -223,7 +232,7 @@ impl Bridge {
             Some(context) => ChatMessage::user_with_context(text, context, &self.cfg.telegram.owner_name),
             None => ChatMessage::user(text),
         });
-        let specs = if tools_on { chat_tools::specs() } else { Vec::new() };
+        let specs = scope.map(chat_tools::specs).unwrap_or_default();
         let result = self
             .chat_rounds(
                 c,
@@ -233,6 +242,8 @@ impl Bridge {
                 chat,
                 reply_to,
                 chat_tools::Exchange {
+                    update_id,
+                    text: text.to_string(),
                     github: with_github,
                     ..Default::default()
                 },
@@ -241,7 +252,16 @@ impl Bridge {
         typing.abort();
 
         match result {
-            Ok(answer) => {
+            // The bridge handed the message to OpenCode and told the owner itself: nothing more to say, and the chat
+            // remembers what happened so a follow-up makes sense.
+            Ok(None) => {
+                history.push(ChatMessage::user(text));
+                history.push(ChatMessage::assistant(
+                    "(I sent that to OpenCode as a read-only plan session.)",
+                ));
+                ollama::trim_history(&mut history, c.cfg.history_turns, c.budget());
+            }
+            Ok(Some(answer)) => {
                 history.push(ChatMessage::user(text));
                 history.push(ChatMessage::assistant(answer.clone()));
                 ollama::trim_history(&mut history, c.cfg.history_turns, c.budget());
@@ -273,17 +293,20 @@ impl Bridge {
         chat: i64,
         reply_to: Option<i64>,
         mut ex: chat_tools::Exchange,
-    ) -> Result<String, ollama::Error> {
+    ) -> Result<Option<String>, ollama::Error> {
         for round in 0..chat_tools::MAX_ROUNDS {
             // The last round offers no tools, so the model has to answer in words.
             let offer = if round + 1 < chat_tools::MAX_ROUNDS { specs } else { &[] };
             match c.client.chat(messages, offer).await? {
-                Reply::Text(t) => return Ok(t),
+                Reply::Text(t) => return Ok(Some(t)),
                 Reply::Calls(calls) => {
                     messages.push(ChatMessage::assistant_calls(calls.clone()));
                     for call in &calls {
                         let out = self.run_tool(who, chat, reply_to, call, &mut ex).await;
                         messages.push(ChatMessage::tool(&call.name, out));
+                    }
+                    if ex.dispatched {
+                        return Ok(None);
                     }
                 }
             }

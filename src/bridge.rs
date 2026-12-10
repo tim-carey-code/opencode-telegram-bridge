@@ -135,6 +135,7 @@ mod chat;
 mod chat_tools;
 mod close;
 mod commands;
+mod dispatch;
 mod media;
 
 mod dash;
@@ -1044,7 +1045,7 @@ impl Bridge {
                 None => None,
             };
             if routed.is_none() {
-                self.start_chat(who, chat, mid, prompt);
+                self.start_chat(who, chat, mid, update_id, prompt);
                 return Ok(());
             }
         }

@@ -54,8 +54,36 @@ fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }})
 }
 
+/// Where the tools are offered. Only the owner gets any (and only with `[ollama] tools = true`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// The owner's private chat: every tool.
+    Private,
+    /// The owner in an allowed group, where others read the answers: only `dispatch`, for the current project. The
+    /// activity, session and project tools, and the confirm cards, stay in the private chat so nothing of a project the
+    /// group wasn't about is read out to it.
+    Group,
+}
+
+/// The `dispatch` tool. It takes no text: the bridge sends the person's own message, word for word.
+fn dispatch_spec(scope: Scope) -> Value {
+    let description = "Send the person's own message, as written, to a read-only OpenCode session (reviews, questions, investigating). No confirmation.";
+    match scope {
+        Scope::Private => spec(
+            "dispatch",
+            description,
+            json!({"project": {"type": "string", "description": "A project name; the current project if left out"}}),
+            &[],
+        ),
+        Scope::Group => spec("dispatch", description, json!({}), &[]),
+    }
+}
+
 /// The tools offered to the model: kept few, with short descriptions, so a small model copes.
-pub(super) fn specs() -> Vec<Value> {
+pub(super) fn specs(scope: Scope) -> Vec<Value> {
+    if scope == Scope::Group {
+        return vec![dispatch_spec(scope)];
+    }
     let prompt = json!({"prompt": {"type": "string", "description": "The request, as a clear prompt"}});
     vec![
         spec(
@@ -76,6 +104,7 @@ pub(super) fn specs() -> Vec<Value> {
             json!({"project": {"type": "string", "description": "A project name; the current project if left out"}}),
             &[],
         ),
+        dispatch_spec(scope),
         spec(
             "ask_opencode",
             "Send a coding, planning or building request to the coding assistant in the current session (asks the owner to confirm).",
@@ -172,6 +201,11 @@ fn prompt_arg(args: &Value) -> Result<String, String> {
 /// What has happened so far while answering one message.
 #[derive(Default)]
 pub(super) struct Exchange {
+    /// The owner's own message: the Telegram update it came in, and its text exactly as written (what `dispatch` sends).
+    pub update_id: i64,
+    pub text: String,
+    /// The message was handed to a read-only OpenCode session (the bridge has told the owner; nothing more to say).
+    pub dispatched: bool,
     /// A card was already sent for this message (one at a time).
     pub proposed: bool,
     /// Text from GitHub (fetched by the bridge) was put in front of the model for this message.
@@ -179,6 +213,22 @@ pub(super) struct Exchange {
 }
 
 impl Bridge {
+    /// Which tools the chat model may use in this chat: none unless `[ollama] tools` is on and the sender is the owner.
+    pub(super) fn tool_scope(&self, who: &Who, chat: i64) -> Option<Scope> {
+        let on = self.chat.as_ref().is_some_and(|c| c.tools_enabled());
+        if !on || !who.is_owner() {
+            return None;
+        }
+        // Groups have negative chat IDs; `intake` already only lets the owner into the allowed ones.
+        if chat == who.id {
+            Some(Scope::Private)
+        } else if chat < 0 {
+            Some(Scope::Group)
+        } else {
+            None
+        }
+    }
+
     /// Run one tool call from the chat model. `ex` records what this message has already caused.
     pub(super) async fn run_tool(
         &self,
@@ -188,9 +238,15 @@ impl Bridge {
         call: &ToolCall,
         ex: &mut Exchange,
     ) -> String {
-        // Defence in depth: `chat_turn` only offers tools to the owner in their private chat.
-        if !who.is_owner() || chat != who.id {
+        // Defence in depth: `chat_turn` only offers tools to the owner, and in a group only `dispatch`.
+        let Some(scope) = self.tool_scope(who, chat) else {
             return "Tools are not available here.".into();
+        };
+        if scope == Scope::Group && call.name != "dispatch" {
+            return "That tool is not available in a group chat.".into();
+        }
+        if ex.dispatched {
+            return "This message was already sent to OpenCode. Nothing more to do.".into();
         }
         let args = &call.arguments;
         let out = match call.name.as_str() {
@@ -199,6 +255,28 @@ impl Bridge {
                 .await
                 .unwrap_or_else(|e| format!("Could not read the overview: {e:#}")),
             "list_projects" => self.project_names(who),
+            "dispatch" => {
+                if ex.proposed {
+                    return "A confirmation card is already waiting for this message; don't also dispatch it.".into();
+                }
+                // The text is the owner's own message, never anything the model wrote; the project only picks among
+                // the configured ones (the group's current project only).
+                let project = if scope == Scope::Private {
+                    text_arg(args, "project")
+                } else {
+                    None
+                };
+                match self
+                    .dispatch_plan(who, chat, reply_to, ex.update_id, &ex.text, project.as_deref())
+                    .await
+                {
+                    Ok(()) => {
+                        ex.dispatched = true;
+                        "Sent. The owner has been told.".into()
+                    }
+                    Err(e) => e,
+                }
+            }
             "recent_activity" => {
                 ex.github = true;
                 self.activity_tool(who, text_arg(args, "project").as_deref()).await
@@ -422,9 +500,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seven_small_tools_with_short_descriptions() {
-        let s = specs();
-        assert_eq!(s.len(), 7);
+    fn eight_small_tools_with_short_descriptions() {
+        let s = specs(Scope::Private);
+        assert_eq!(s.len(), 8);
+        // A group gets the one tool, without a project argument.
+        let g = specs(Scope::Group);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0]["function"]["name"], "dispatch");
+        assert!(
+            g[0]["function"]["parameters"]["properties"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
         for t in &s {
             assert!(t["function"]["description"].as_str().unwrap().len() < 130);
         }

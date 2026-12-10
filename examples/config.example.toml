@@ -142,5 +142,6 @@ progress_after_secs = 10
 # context_tokens = 8192
 # system_prompt = "Extra instructions added after the built-in ones (which already name the model and today's date)."
 # for_admins = false                  # true: admins' plain messages chat too (they use /ask for their project)
-# tools = false                       # true: in your private chat the model can look at your projects and sessions and propose
+# tools = false                       # true: in your private chat the model can look at your projects and sessions, send read-only
+#                                     # work (reviews, questions) straight to a plan session, and propose
 #                                     # actions (send to OpenCode, start a session, stop, switch project); each waits for your tap

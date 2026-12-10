@@ -826,6 +826,29 @@ pub async fn recent_prs_with(bin: &str, top: &Path) -> Result<Vec<String>> {
     Ok(out.lines().take(8).map(str::to_string).collect())
 }
 
+/// What a reviewer needs of pull request `number`, read through `gh` with fixed arguments in the repository whose top
+/// folder is `top`: the facts as JSON from `gh pr view`, then the diff. Read-only. Everything in it is written by
+/// others (the author, and anyone who edited the description): callers clip, clean and fence it.
+pub async fn pr_for_review_with(bin: &str, top: &Path, number: u32) -> Result<(serde_json::Value, String)> {
+    let n = number.to_string();
+    let view = gh(
+        bin,
+        top,
+        &[
+            "pr",
+            "view",
+            &n,
+            "--json",
+            "number,title,state,isDraft,author,authorAssociation,baseRefName,headRefName,additions,deletions,changedFiles,files,body,url",
+        ],
+    )
+    .await?;
+    let view: serde_json::Value =
+        serde_json::from_str(&view).map_err(|_| anyhow::anyhow!("gh gave no readable pull request"))?;
+    let diff = gh(bin, top, &["pr", "diff", &n, "--color", "never"]).await?;
+    Ok((view, diff))
+}
+
 /// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
 pub async fn current_branch(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;
