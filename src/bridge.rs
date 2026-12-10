@@ -781,12 +781,15 @@ impl Bridge {
     fn current_session(&self, who: &Who) -> Result<String> {
         self.store
             .get(&who.key(store::KEY_SESSION))?
+            // An admin's session from before they had their own container lives in the owner's OpenCode: a button
+            // tap must not reach it, even before their next message replaces it.
+            .filter(|id| self.fits(who, id))
             .context("no session yet (startup checks did not run, or this user has not sent a prompt)")
     }
 
-    /// An admin's first message gets them a session, a new project assignment a new one, and so does a session that
-    /// no longer exists in their OpenCode (so an admin who never types a command isn't stuck with a deleted one).
-    /// When their container doesn't answer, only the ID is chosen and the worker creates the session before its first
+    /// An admin's first message gets them a session, and a new project assignment a new one. A session their
+    /// OpenCode no longer has is created again under the same ID by the worker ([`Bridge::guest_session_ready`]), so
+    /// an admin who never types a command isn't stuck with a deleted one. When their container doesn't answer, only the ID is chosen and the worker creates the session before its first
     /// prompt ([`Bridge::guest_session_ready`]), so a message sent while it is down is still saved.
     async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
         if who.is_owner() {
@@ -799,13 +802,9 @@ impl Bridge {
             .store
             .get(&who.key(store::KEY_SESSION))?
             .filter(|id| self.fits(who, id));
-        let keep = match &stored {
-            Some(id) if same_project => {
-                self.store.get(&format!("{NOT_CREATED}{id}"))?.is_some()
-                    || !matches!(self.oc_s(id).get_session(id).await, Err(e) if e.is_not_found())
-            }
-            _ => false,
-        };
+        // Their OpenCode isn't asked here: this runs on the poll loop, and a container that hangs would hold up
+        // everyone. The worker re-creates a session their OpenCode no longer has ([`Bridge::guest_session_ready`]).
+        let keep = stored.is_some() && same_project;
         if !keep {
             let id = new_session_id(who);
             match self.create_session_with_id(who, &dir, &id).await {
@@ -830,7 +829,18 @@ impl Bridge {
         let mut attempt = 0;
         loop {
             let err = match self.oc_s(session).get_session(session).await {
-                Ok(_) => return Ok(true),
+                Ok(info) => {
+                    // A reply to an answer from a project they no longer have.
+                    let dir = self.current_dir(who)?;
+                    if info.location.map(|l| l.directory).as_deref() == Some(dir.as_str()) {
+                        return Ok(true);
+                    }
+                    let text = "That answer is from a project you no longer work in. Send your message again \
+                                without replying to it.";
+                    self.store.finish(p.id, State::Failed, Some(text))?;
+                    self.reply(p.chat_id, Some(p.tg_message_id), text).await;
+                    return Ok(false);
+                }
                 Err(e) if e.is_not_found() => {
                     let dir = self.current_dir(who)?;
                     match self.create_session_with_id(who, &dir, session).await {
@@ -868,24 +878,13 @@ impl Bridge {
     /// The session a new prompt goes to, and the person's current one. A reply to one of the bot's answers
     /// (`reply_to`) continues that answer's session.
     async fn prompt_session(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<(String, String)> {
-        let mut routed = match reply_to {
+        let routed = match reply_to {
             Some(r) => self.store.reply_session(chat, r, who.id, who.is_owner())?,
             None => None,
         }
         .filter(|s| self.fits(who, s));
-        // An admin can't continue a session from a project they no longer have.
-        if let (Some(g), Some(s)) = (&who.guest, &routed) {
-            let dir = self
-                .oc_s(s)
-                .get_session(s)
-                .await
-                .ok()
-                .and_then(|i| i.location)
-                .map(|l| l.directory);
-            if dir.as_deref() != Some(g.project.1.to_string_lossy().as_ref()) {
-                routed = None;
-            }
-        }
+        // An admin's OpenCode isn't asked here (this runs on the poll loop): the worker checks that the session is in
+        // their current project before the prompt runs ([`Bridge::guest_session_ready`]).
         let current = self.current_session(who)?;
         Ok((routed.unwrap_or(current.clone()), current))
     }

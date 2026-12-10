@@ -30,6 +30,8 @@ struct FakeOpenCode {
     project_dir: Mutex<String>,
     /// Sessions deleted in OpenCode: reading them answers 404.
     gone: Mutex<std::collections::HashSet<String>>,
+    /// The folder each session was created in; a session not listed reports `project_dir`.
+    dirs: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// GET, PATCH and POST …/agent on one session, backed by [`FakeOpenCode::sessions`].
@@ -49,7 +51,8 @@ impl Respond for SessionState {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             entry.0 = body["agent"].as_str().unwrap().to_string();
         }
-        let dir = self.0.project_dir.lock().unwrap().clone();
+        let dir = (self.0.dirs.lock().unwrap().get(&id).cloned())
+            .unwrap_or_else(|| self.0.project_dir.lock().unwrap().clone());
         ResponseTemplate::new(200).set_body_json(
             json!({"data": {"id": id, "agent": entry.0, "permissions": entry.1, "location": {"directory": dir}}}),
         )
@@ -121,7 +124,7 @@ impl Respond for SendResponder {
 }
 
 /// POST /api/session: the owner's sessions are all `ses_test`; other users get the ID they asked for.
-struct SessionCreator;
+struct SessionCreator(Arc<FakeOpenCode>);
 impl Respond for SessionCreator {
     fn respond(&self, req: &Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -131,6 +134,10 @@ impl Respond for SessionCreator {
         } else {
             body["id"].as_str().unwrap().to_string()
         };
+        if let Some(dir) = body["location"]["directory"].as_str() {
+            self.0.dirs.lock().unwrap().insert(id.clone(), dir.to_string());
+        }
+        self.0.gone.lock().unwrap().remove(&id);
         ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
     }
 }
@@ -199,7 +206,7 @@ async fn mount_opencode(oc: &MockServer, fake: &Arc<FakeOpenCode>) {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/session"))
-        .respond_with(SessionCreator)
+        .respond_with(SessionCreator(fake.clone()))
         .mount(oc)
         .await;
     Mock::given(path_regex(r"^/api/session/ses_[^/]+(/agent)?$"))
@@ -1658,6 +1665,7 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
         .lock()
         .unwrap()
         .insert(session.clone(), fake.sessions.lock().unwrap()[&session].clone());
+    fake2.dirs.lock().unwrap().insert(session.clone(), "/srv/other".into());
     bridge
         .handle_update(update(3, 777, 777, "private", "hello"))
         .await
@@ -1680,9 +1688,9 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
 
 /// An admin can't use /new, so a session deleted in OpenCode must not trap them: their next message gets a new one.
 #[tokio::test]
-async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
+async fn an_admin_whose_session_was_deleted_in_opencode_gets_it_back() {
     let dir = tempfile::tempdir().unwrap();
-    let (bridge, tg, _oc, fake) = admin_setup(
+    let (bridge, tg, oc, fake) = admin_setup(
         &dir.path().join("gone.sqlite3"),
         "build = \"full\"\nstart_in_build = true",
     )
@@ -1693,22 +1701,35 @@ async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
         .unwrap();
     let old = bridge.current_session_for_test(777).unwrap();
     fake.gone.lock().unwrap().insert(old.clone());
+    // Their OpenCode isn't asked on the poll loop (a hung container would hold everyone up): the worker finds the
+    // session gone and creates it again, under the same ID, with their rules and folder.
     bridge
         .handle_update(update(2, 777, 777, "private", "second"))
         .await
         .unwrap();
-    let new = bridge.current_session_for_test(777).unwrap();
-    assert_ne!(old, new, "a new session replaces the deleted one");
+    assert_eq!(bridge.current_session_for_test(777).unwrap(), old);
     let w = bridge.clone();
     let worker = tokio::spawn(async move { w.work().await });
     until(async || sent_texts(&tg).await.iter().any(|t| t.contains("answer to second"))).await;
     worker.abort();
+    let created: Vec<Value> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .filter(|b| b["id"] == old.as_str())
+        .collect();
+    assert_eq!(created.len(), 2, "created again: {created:?}");
+    assert_eq!(created[1]["agent"], "build");
+    assert_eq!(created[1]["location"]["directory"], "/srv/other");
     assert!(
         fake.prompts
             .lock()
             .unwrap()
             .iter()
-            .any(|(s, _, t)| s == &new && t.starts_with("second"))
+            .any(|(s, _, t)| s == &old && t.starts_with("second"))
     );
 }
 

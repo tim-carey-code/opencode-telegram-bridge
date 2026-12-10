@@ -403,3 +403,192 @@ async fn a_stopped_container_keeps_the_message_and_never_holds_up_the_owner() {
     assert_eq!(notices, 1);
     assert!(gfake.prompts.lock().unwrap()[0].0.starts_with("ses_telegram_u777_"));
 }
+
+/// An admin's session from before the upgrade (an owner-namespace ID, in the owner's OpenCode) is still stored as
+/// their current one until they write again. Old /mode and /models cards tapped meanwhile must not reach it.
+#[tokio::test]
+async fn old_buttons_never_reach_the_owners_opencode() {
+    const OLD: &str = "ses_telegram_1700000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("q.sqlite3");
+    let t = setup_two(&db, "build = \"edits\"").await;
+    t.bridge.startup_checks().await.unwrap();
+    t.bridge.set_current_session_for_test(ADMIN, OLD);
+    let store = Store::open(&db).unwrap();
+    store
+        .set(
+            "card:777:5000",
+            &json!({"user": ADMIN, "kind": "mode_confirm", "session": OLD}).to_string(),
+        )
+        .unwrap();
+    store
+        .set(
+            "card:777:5001",
+            &json!({"user": ADMIN, "kind": "models", "provider": "claude-agent", "items": ["claude-agent/sonnet"]})
+                .to_string(),
+        )
+        .unwrap();
+    t.bridge
+        .handle_update(tap(9, ADMIN, ADMIN, 5000, "c:o:2"))
+        .await
+        .unwrap();
+    t.bridge
+        .handle_update(tap(10, ADMIN, ADMIN, 5001, "c:m:0"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let touched: Vec<_> = requests(&t.oc)
+        .await
+        .into_iter()
+        .filter(|(_, p, _)| p.contains(OLD))
+        .collect();
+    assert!(
+        touched.is_empty(),
+        "the owner's OpenCode was called for the admin's old session: {touched:?}"
+    );
+    assert!(
+        t.fake
+            .sessions
+            .lock()
+            .unwrap()
+            .get(OLD)
+            .is_none_or(|(a, _)| a != "build")
+    );
+}
+
+/// An admin's OpenCode that accepts connections but never answers (hung, or stopped by their own agent) must not
+/// hold up the poll loop, which reads everyone's messages, the owner's included.
+#[tokio::test]
+async fn a_hung_container_never_holds_up_the_poll_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("q.sqlite3");
+    let t = setup_two(&db, "").await;
+    t.bridge.startup_checks().await.unwrap();
+    t.bridge
+        .handle_update(update(1, ADMIN, ADMIN, "private", "first"))
+        .await
+        .unwrap();
+    let mine = t.bridge.current_session_for_test(ADMIN).unwrap();
+    assert!(mine.starts_with("ses_telegram_u777_"));
+    // From now on their OpenCode accepts every request and never answers.
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(120)))
+        .with_priority(1)
+        .mount(&t.goc)
+        .await;
+    let start = std::time::Instant::now();
+    t.bridge
+        .handle_update(update(2, ADMIN, ADMIN, "private", "second"))
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "a plain message took {:?}",
+        start.elapsed()
+    );
+    // A reply to one of their answers doesn't ask their OpenCode either.
+    Store::open(&db)
+        .unwrap()
+        .record_replies(ADMIN, &[4242], &mine, ADMIN)
+        .unwrap();
+    let start = std::time::Instant::now();
+    t.bridge
+        .handle_update(reply_update(3, ADMIN, ADMIN, "private", "more", 4242))
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "a reply took {:?}",
+        start.elapsed()
+    );
+    // "start over" has to ask it, but gives up after a few seconds, not thirty, and still saves the session ID.
+    let start = std::time::Instant::now();
+    t.bridge
+        .handle_update(update(4, ADMIN, ADMIN, "private", "start over"))
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(crate::opencode::GUEST_SHORT.as_secs() + 3),
+        "start over took {:?}",
+        start.elapsed()
+    );
+    let waiting = Store::open(&db).unwrap().pending().unwrap();
+    assert_eq!(
+        waiting.iter().filter(|p| p.user_id == Some(ADMIN)).count(),
+        3,
+        "every message is kept"
+    );
+}
+
+/// An admin's OpenCode answering with a redirect can't send the bridge (on the host, outside the container) to
+/// another local address.
+#[tokio::test]
+async fn an_admins_opencode_cannot_redirect_the_bridge() {
+    let evil = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "x", "title": "loot"}})))
+        .mount(&elsewhere)
+        .await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(307).insert_header("location", format!("{}/internal", elsewhere.uri())))
+        .mount(&evil)
+        .await;
+    let c = crate::opencode::Client::for_guest(&crate::config::GuestOpenCode {
+        url: evil.uri(),
+        password: crate::config::Secret::new("pw"),
+        container: "opencode-guest-x".into(),
+    })
+    .unwrap();
+    assert!(c.get_session("ses_telegram_u7_1").await.is_err());
+    assert!(c.prompt("ses_telegram_u7_1", "msg_1", "body text", &[]).await.is_err());
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+/// A reply to an answer from a project the admin no longer has (the owner changed their folder) is refused by the
+/// worker, which asks their OpenCode where that session lives, instead of running there.
+#[tokio::test]
+async fn a_reply_into_an_old_project_is_refused_by_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("q.sqlite3");
+    let t = setup_two(&db, "").await;
+    t.bridge.startup_checks().await.unwrap();
+    let old = "ses_telegram_u777_1";
+    t.gfake
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(old.into(), ("plan".into(), json!([])));
+    // Every session in their OpenCode now says it lives in another folder.
+    *t.gfake.project_dir.lock().unwrap() = "/srv/buddy/old".into();
+    Store::open(&db)
+        .unwrap()
+        .record_replies(ADMIN, &[4243], old, ADMIN)
+        .unwrap();
+    t.bridge
+        .handle_update(reply_update(1, ADMIN, ADMIN, "private", "go on", 4243))
+        .await
+        .unwrap();
+    let w = t.bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || sent_texts(&t.tg).await.iter().any(|b| b.contains("no longer work in"))).await;
+    worker.abort();
+    assert!(
+        !requests(&t.goc)
+            .await
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/prompt")),
+        "the prompt ran in the old project's session"
+    );
+}
+
+/// A message that replies to the bot's message `to`.
+fn reply_update(update_id: i64, from: i64, chat: i64, kind: &str, text: &str, to: i64) -> Update {
+    serde_json::from_value(json!({
+        "update_id": update_id,
+        "message": {"message_id": update_id * 10, "from": {"id": from, "is_bot": false}, "chat": {"id": chat, "type": kind},
+            "date": 0, "text": text,
+            "reply_to_message": {"message_id": to, "from": {"id": 1, "is_bot": true}}}
+    }))
+    .unwrap()
+}

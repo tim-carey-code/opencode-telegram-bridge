@@ -490,6 +490,42 @@ pub fn default_config_path(env: &dyn CredentialSource) -> PathBuf {
     PathBuf::from(home).join(".config/opencode-telegram/config.toml")
 }
 
+/// Why `dir` is one of the owner's own places that no admin may write, whatever the config lists: their home
+/// folder or a folder above it, a hidden folder in it (`~/.config`, `~/.local`, `~/.ssh`...), or the XDG config,
+/// data and state folders. `None`: none of these.
+fn owners_own_place(dir: &Path, env: &dyn CredentialSource) -> Option<&'static str> {
+    let resolved = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = resolved(dir);
+    let home = env
+        .env("HOME")
+        .filter(|h| h.starts_with('/'))
+        .map(|h| resolved(Path::new(&h)));
+    if let Some(home) = &home {
+        if home.starts_with(&dir) {
+            return Some("is or contains your home folder");
+        }
+        if let Ok(rest) = dir.strip_prefix(home)
+            && rest
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        {
+            return Some("is inside a hidden folder in your home");
+        }
+    }
+    let xdg = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]
+        .iter()
+        .filter_map(|k| env.env(k))
+        .filter(|v| v.starts_with('/'))
+        .map(|v| resolved(Path::new(&v)));
+    for x in xdg {
+        if x.starts_with(&dir) || dir.starts_with(&x) {
+            return Some("overlaps your XDG config, data or state folder");
+        }
+    }
+    None
+}
+
 fn default_database_path(env: &dyn CredentialSource) -> PathBuf {
     if let Some(dir) = env.env("STATE_DIRECTORY").filter(|v| !v.is_empty()) {
         // systemd's StateDirectory= may list several, colon separated.
@@ -929,8 +965,22 @@ impl Config {
                         d.display()
                     );
                 }
-                if database.starts_with(d) || db_dir.starts_with(resolved(d)) {
-                    bail!("storage.database must not be inside {}'s folders", g.name);
+                if let Some(why) = owners_own_place(d, env) {
+                    bail!(
+                        "telegram.users: {}'s folder {} {why}: their agent could plant settings or keys that run as \
+                         you. Give them a folder of their own, such as ~/opencode-guests/{}/<project>",
+                        g.name,
+                        d.display(),
+                        g.name
+                    );
+                }
+                // The database's folder also holds /undo's backups.
+                if database.starts_with(d) || overlaps(&db_dir, d) {
+                    bail!(
+                        "telegram.users: {}'s folder {} is, contains or is inside the database's folder",
+                        g.name,
+                        d.display()
+                    );
                 }
                 if secret_places.iter().any(|f| overlaps(f, d)) {
                     bail!(
@@ -1531,6 +1581,40 @@ mod tests {
                 "",
             ),
             "needs their own container",
+        );
+        // The owner's own places, listed in the config or not.
+        let home = env(&[
+            (BOT_TOKEN_ENV, "1:a"),
+            (OPENCODE_PASSWORD_ENV, "owner-pw"),
+            ("OPENCODE_PASSWORD_7", "pw7"),
+            ("HOME", "/home/owner"),
+            ("XDG_DATA_HOME", "/data/owner"),
+        ]);
+        let refused_home = |dir: &str, why: &str| {
+            let err = format!(
+                "{:#}",
+                Config::parse(&cfg(&admin(7, dir, 4801, "otb-a"), ""), &home).unwrap_err()
+            );
+            assert!(err.contains(why), "{dir}: expected {why:?}, got {err}");
+        };
+        refused_home("/home/owner", "home folder");
+        refused_home("/home", "home folder");
+        refused_home("/home/owner/.config/opencode", "hidden folder");
+        refused_home("/home/owner/.local/share/opencode", "hidden folder");
+        refused_home("/home/owner/.ssh", "hidden folder");
+        refused_home("/data/owner/x", "XDG");
+        Config::parse(
+            &cfg(&admin(7, "/home/owner/opencode-guests/u7/p", 4801, "otb-a"), ""),
+            &home,
+        )
+        .unwrap();
+        // ... and the database's folder, which also holds /undo's backups.
+        refused(
+            cfg(&admin(7, "/var/lib/x/guest", 4801, "otb-a"), "").replace(
+                "[telegram]",
+                "[storage]\ndatabase = \"/var/lib/x/q.sqlite3\"\n[telegram]",
+            ),
+            "database's folder",
         );
         // Their folder is, holds or sits in one of the owner's.
         for dir in ["/srv/project", "/srv/project/sub", "/srv"] {

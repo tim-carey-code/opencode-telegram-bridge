@@ -161,8 +161,15 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   IDs are `ses_telegram_u<id>_…` (`opencode::session_owner`), and `Bridge::fits` refuses any session outside the
   person's namespace (stored, replied to, listed by their OpenCode, or bound to a queued prompt), so a session ID
   always says whose OpenCode it is in. An admin's OpenCode is untrusted (their agent can control it): its answers are
-  capped (`GUEST_MAX_BODY`), its usage and sessions count as that admin's whatever they claim, and the bridge never
-  runs `git` or `gh` in an admin's folder. A container that doesn't answer never loses a message (the session is
+  capped (`GUEST_MAX_BODY`), its calls time out sooner (`GUEST_SHORT`), its redirects are never followed (the bridge
+  is on the host, where a redirect could reach what the container can't), only the status code of its errors is kept
+  (never its text), its usage and sessions count as that admin's whatever they claim, and the bridge never runs `git`
+  or `gh` in an admin's folder. A plain message or reply from an admin makes no call to their OpenCode on the poll
+  loop: the worker checks the session exists and is in their current folder (`guest_session_ready`), and re-creates
+  it under the same ID if their OpenCode lost it. `current_session` never returns a session outside the person's
+  namespace, so a button tap can't reach an admin's pre-container session in the owner's OpenCode. Their folders may
+  also not be the owner's home or above it, a hidden folder in it, the XDG config/data/state folders, or overlap the
+  database's folder. A container that doesn't answer never loses a message (the session is
   created before the first prompt when it can't be at once, `NOT_CREATED`), is reported once to the admin and the
   owner, and never holds up anyone else: `max_parallel` counts per OpenCode.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
