@@ -1186,7 +1186,7 @@ async fn an_admin_gets_their_own_project_sessions_and_plan_models_only() {
     );
 
     // Owner-only commands and API-key models are refused.
-    for cmd in ["/project other", "/projects", "/new", "/spawn hi"] {
+    for cmd in ["/project other", "/projects", "/spawn hi"] {
         assert_eq!(send(705, ADMIN, cmd).await, "Only the owner can do that.");
     }
     assert!(
@@ -1805,6 +1805,125 @@ async fn admins_get_plain_words_instead_of_commands() {
     assert!(
         unknown.contains("plain words") && !unknown.contains("/ask"),
         "{unknown}"
+    );
+}
+
+/// An admin's whole message "stop", "status" or "start over" acts on their own session; longer text is a prompt,
+/// and the owner's plain words are always prompts.
+#[tokio::test]
+async fn admin_plain_words_act_on_their_own_session_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(
+        &dir.path().join("words.sqlite3"),
+        "build = \"full\"\nstart_in_build = true",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "first"))
+        .await
+        .unwrap();
+    let old = bridge.current_session_for_test(777).unwrap();
+    let owner_session = bridge.current_session_for_test(USER).unwrap();
+
+    bridge
+        .handle_update(update(2, 777, 777, "private", "Status"))
+        .await
+        .unwrap();
+    assert!(
+        sent_texts(&tg).await.last().unwrap().contains("You: "),
+        "{:?}",
+        sent_texts(&tg).await.last()
+    );
+
+    bridge
+        .handle_update(update(3, 777, 777, "private", "start over!"))
+        .await
+        .unwrap();
+    assert!(sent_texts(&tg).await.last().unwrap().contains("fresh session"));
+    let new = bridge.current_session_for_test(777).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        bridge.current_session_for_test(USER).unwrap(),
+        owner_session,
+        "the owner's session is untouched"
+    );
+    let created = _oc
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .find(|b| b["id"] == new.as_str())
+        .unwrap();
+    assert_eq!(created["agent"], "build");
+    assert_eq!(created["location"]["directory"], "/srv/other");
+
+    bridge
+        .handle_update(update(4, 777, 777, "private", "stop"))
+        .await
+        .unwrap();
+    // "first" was still waiting, so it is dropped.
+    assert_eq!(
+        sent_texts(&tg).await.last().unwrap(),
+        "Dropped your waiting message. Nothing is running."
+    );
+
+    // A sentence with the word in it is a prompt.
+    bridge
+        .handle_update(update(5, 777, 777, "private", "stop the timer from resetting"))
+        .await
+        .unwrap();
+    // The owner's "stop" is a prompt too.
+    bridge
+        .handle_update(update(6, USER, USER, "private", "stop"))
+        .await
+        .unwrap();
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || fake.prompts.lock().unwrap().len() >= 2).await;
+    worker.abort();
+    let texts: Vec<String> = fake.prompts.lock().unwrap().iter().map(|p| p.2.clone()).collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("stop the timer from resetting")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "stop"), "{texts:?}");
+}
+
+/// Review of PR 48: an admin's "stop" while their prompt is still waiting drops it, so it never runs.
+#[tokio::test]
+async fn an_admins_stop_drops_their_waiting_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = admin_setup(
+        &dir.path().join("stopq.sqlite3"),
+        "build = \"full\"\nstart_in_build = true",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "delete the old migrations"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "owner work"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(3, 777, 777, "private", "stop"))
+        .await
+        .unwrap();
+    let reply = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(reply.starts_with("Dropped your waiting message."), "{reply}");
+    let w = bridge.clone();
+    let worker = tokio::spawn(async move { w.work().await });
+    until(async || !fake.prompts.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    worker.abort();
+    let texts: Vec<String> = fake.prompts.lock().unwrap().iter().map(|p| p.2.clone()).collect();
+    assert!(!texts.iter().any(|t| t.contains("migrations")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "owner work"),
+        "the owner's prompt is untouched: {texts:?}"
     );
 }
 

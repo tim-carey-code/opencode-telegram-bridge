@@ -157,11 +157,14 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   in `src/bridge.rs`.
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
-  project (a stored session that OpenCode no longer has is replaced on their next message, since they can't `/new`), they see only their own prompts, sessions and cards, their models come only from their `providers`
-  (never an API-key provider unless the owner lists it), and `/project`, `/projects`, `/new` and `/spawn` are owner-only (a `/projects` tap re-checks it).
+  project (a stored session that OpenCode no longer has is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
+  (never an API-key provider unless the owner lists it), and `/project`, `/projects` and `/spawn` are owner-only (a `/projects` tap re-checks it). An admin's `/new` makes a
+  session in their own project with their configured rules, exactly like their first one.
   Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly
   what is blocked and that `telegram.owner_name` can allow it), and their `/help`, unknown-command and stall texts
-  name no commands. The note only describes the rules; chat text never changes them.
+  name no commands. The note only describes the rules; chat text never changes them. An admin's whole message
+  "stop", "status" or "start over" (`plain_command`, exact phrases only) runs `/stop`, `/status` or `/new` for
+  them, with the same checks as the command (an admin's stop also drops their own waiting prompts); never add a plain phrase for anything the admin can't already do.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
   `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and

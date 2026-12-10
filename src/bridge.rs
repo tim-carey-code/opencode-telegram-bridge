@@ -81,6 +81,23 @@ fn admin_note(owner: &str) -> String {
     )
 }
 
+/// The command an admin means by a whole message of plain words, if any. Only exact phrases (case, spaces and
+/// end punctuation aside), so a real prompt that merely contains "stop" is never taken as one.
+fn plain_command(text: &str) -> Option<&'static str> {
+    let words: Vec<String> = text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    match words.join(" ").as_str() {
+        "stop" | "stop it" | "stop now" => Some("/stop"),
+        "status" | "what are you doing" | "what are you working on" => Some("/status"),
+        "start over" | "start fresh" | "new chat" | "fresh start" => Some("/new"),
+        _ => None,
+    }
+}
+
 /// `/help` for an admin: what to say, not which commands exist.
 fn admin_help(owner: &str, project: &str, build: bool) -> String {
     let what = if build {
@@ -91,7 +108,8 @@ fn admin_help(owner: &str, project: &str, build: bool) -> String {
     format!(
         "Just mention me (or reply to one of my messages) and say what you want. I work in the {project} project: \
          {what}.\n\nReplying to one of my answers continues that conversation; anything else continues the \
-         latest one.\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
+         latest one.\n\nSay \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh \
+         conversation (I forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
     )
 }
 
@@ -720,7 +738,7 @@ impl Bridge {
     }
 
     /// An admin's first message creates their session, a new project assignment a new one, and so does a session
-    /// that no longer exists in OpenCode (admins can't use /new, so they could never leave a deleted one).
+    /// that no longer exists in OpenCode (so an admin who never types a command isn't stuck with a deleted one).
     async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
         if !who.is_owner() {
             let dir = self.current_dir(who)?;
@@ -916,6 +934,11 @@ impl Bridge {
         let Some(who) = msg.from.as_ref().and_then(|u| self.who(u.id)) else {
             return Ok(());
         };
+        // Admins don't use commands: a message that is only "stop", "status" or "start over" does that, for them.
+        let text = match &who.guest {
+            Some(_) => plain_command(&text).map(str::to_string).unwrap_or(text),
+            None => text,
+        };
         // Commands that only look things up (some call OpenCode, which can be slow) and /stop run off the poll loop, so
         // they never hold up the messages after them, and /stop is never stuck behind a slow /status.
         if matches!(
@@ -968,7 +991,6 @@ impl Bridge {
         if !who.is_owner()
             && let Command::Project(_)
             | Command::Projects
-            | Command::New
             | Command::Spawn(_)
             | Command::Issue(_)
             | Command::Schedule(_)
@@ -1042,7 +1064,11 @@ impl Bridge {
                     Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
                     None => None,
                 };
-                let text = self.stop(who, arg, picked).await?;
+                let text = if who.is_owner() {
+                    self.stop(who, arg, picked).await?
+                } else {
+                    self.admin_stop(who, arg, picked).await?
+                };
                 self.reply(chat, mid, &text).await;
             }
             Command::New => {
@@ -1368,13 +1394,39 @@ impl Bridge {
         })
     }
 
+    /// An admin's "stop" means "don't do it": drop their own waiting prompts first (so the next one doesn't start once
+    /// the turn ends), then interrupt their running turn.
+    async fn admin_stop(&self, who: &Who, arg: &str, picked: Option<String>) -> Result<String> {
+        let mut dropped = 0;
+        for p in self.visible_pending(who)? {
+            if p.state == State::Queued && self.store.cancel_queued(p.id)? {
+                dropped += 1;
+            }
+        }
+        let stopped = self.stop(who, arg, picked).await?;
+        Ok(match dropped {
+            0 => stopped,
+            1 => format!("Dropped your waiting message. {stopped}"),
+            n => format!("Dropped your {n} waiting messages. {stopped}"),
+        })
+    }
+
     async fn new_session(&self, who: &Who) -> Result<String> {
         let dir = self.current_dir(who)?;
         let id = self.create_session(who, &dir).await?;
         self.store.set(&who.key(store::KEY_SESSION), &id)?;
         self.store.set(&who.key(&store::session_key(&dir)), &id)?;
-        let busy = self.store.counts()?;
-        Ok(if busy.active || busy.waiting > 0 {
+        // An admin's new session is in their own project with their configured rules, like their first one, and
+        // they only hear about their own queue.
+        let busy = if who.is_owner() {
+            let c = self.store.counts()?;
+            c.active || c.waiting > 0
+        } else {
+            !self.visible_pending(who)?.is_empty()
+        };
+        Ok(if busy && !who.is_owner() {
+            "Started a fresh session. Your earlier conversation is still working; say \"stop\" to drop it.".into()
+        } else if busy {
             "Started a fresh session for your next prompts. Prompts already queued stay in their sessions.".into()
         } else {
             "Started a fresh session.".into()
@@ -1795,6 +1847,11 @@ mod tests {
         assert_eq!(parse_command("/stop all"), Command::Stop("all"));
         assert_eq!(parse_command("/spawn fix it"), Command::Spawn("fix it"));
         assert_eq!(parse_command("/new"), Command::New);
+        assert_eq!(plain_command(" Stop! "), Some("/stop"));
+        assert_eq!(plain_command("start   over."), Some("/new"));
+        assert_eq!(plain_command("STATUS?"), Some("/status"));
+        assert_eq!(plain_command("stop doing that and fix the test"), None);
+        assert_eq!(plain_command("/stop"), None);
         assert_eq!(parse_command("/start"), Command::Help);
         assert_eq!(parse_command("/ask what is x"), Command::Ask("what is x"));
         assert_eq!(parse_command("/frob x"), Command::Unknown("frob"));
