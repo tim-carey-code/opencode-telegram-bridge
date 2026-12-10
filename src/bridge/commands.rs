@@ -199,7 +199,7 @@ impl Bridge {
     /// Models `who` may use: an admin only sees their allowed providers.
     pub(super) async fn usable_models(&self, who: &Who, dir: &str) -> Result<Vec<ModelInfo>> {
         Ok(self
-            .oc
+            .oc(who)
             .list_models(dir)
             .await?
             .into_iter()
@@ -207,14 +207,15 @@ impl Bridge {
             .collect())
     }
 
-    /// This person's bridge sessions in `dir` (the owner's include those from before multiple users).
+    /// This person's bridge sessions in `dir` (the owner's include those from before multiple users). Only IDs in
+    /// their own namespace: an admin's OpenCode could list any ID it likes.
     pub(super) async fn user_sessions(&self, who: &Who, dir: &str) -> Result<Vec<SessionSummary>> {
         Ok(self
-            .oc
+            .oc(who)
             .list_sessions(dir)
             .await?
             .into_iter()
-            .filter(|s| who.owns(s.telegram_user()))
+            .filter(|s| who.owns(s.telegram_user()) && self.fits(who, &s.id))
             .collect())
     }
 
@@ -292,7 +293,7 @@ impl Bridge {
             let Some(session) = p.session_id.as_deref() else {
                 continue;
             };
-            if p.state != State::Active || self.oc.is_running(session).await.unwrap_or(true) {
+            if p.state != State::Active || self.oc_s(session).is_running(session).await.unwrap_or(true) {
                 continue;
             }
             self.store.set(&super::cancel_key(p.id), "1")?;
@@ -316,7 +317,7 @@ impl Bridge {
         // An admin moved to another project must not re-run an old prompt in the project they no longer have.
         if let Some(g) = &who.guest {
             let dir = self
-                .oc
+                .oc_s(&session)
                 .get_session(&session)
                 .await
                 .ok()
@@ -476,7 +477,7 @@ impl Bridge {
         }
         self.store.set(&who.key(store::KEY_MODEL), &label)?;
         self.apply_model(who, &session, &dir).await?;
-        let running = self.oc.is_running(&session).await.unwrap_or(false);
+        let running = self.oc_s(&session).is_running(&session).await.unwrap_or(false);
         let mut text = format!("Switched to {label}.");
         if running {
             text.push_str(" It applies from the running turn's next model call.");
@@ -501,7 +502,7 @@ impl Bridge {
         let Some(current) = self.session_model(&session, &dir).await? else {
             return Ok("No model is set, so there is no effort to change. Pick one with /model.".into());
         };
-        let models = self.oc.list_models(&dir).await?;
+        let models = self.oc(who).list_models(&dir).await?;
         let info = models.iter().find(|m| m.matches(&current));
         let levels: Vec<&str> = info.map(|m| m.effort_levels()).unwrap_or_default();
         let level = arg.to_lowercase();
@@ -522,7 +523,7 @@ impl Bridge {
                 variant: None,
                 ..current
             };
-            self.oc.set_model(&session, &m).await?;
+            self.oc_s(&session).set_model(&session, &m).await?;
             return Ok(format!("Effort back to the default for {}.", label_of(&m)));
         }
         if !levels.contains(&level.as_str()) {
@@ -541,7 +542,7 @@ impl Bridge {
             variant: Some(level.clone()),
             ..current
         };
-        self.oc.set_model(&session, &m).await?;
+        self.oc_s(&session).set_model(&session, &m).await?;
         Ok(format!("Effort set to {level} for {}.", label_of(&m)))
     }
 
@@ -550,7 +551,7 @@ impl Bridge {
             Ok(s) => s,
             Err(e) => return format!("/compact failed: {e:#}"),
         };
-        match self.oc.compact(&session, &format!("msg_telegram_compact_{update_id}")).await {
+        match self.oc_s(&session).compact(&session, &format!("msg_telegram_compact_{update_id}")).await {
             Ok(()) => "Compaction requested. OpenCode summarises the session's history once current work ends, before the next prompt.".into(),
             Err(e) => format!("/compact failed: {e}"),
         }
@@ -614,7 +615,7 @@ impl Bridge {
         // Each project keeps its own session; reuse it when it still exists.
         let mut resumed = false;
         let session = match self.store.get(&who.key(&store::session_key(&dir)))? {
-            Some(id) => match self.oc.get_session(&id).await {
+            Some(id) => match self.oc_s(&id).get_session(&id).await {
                 Ok(_) => {
                     resumed = true;
                     id

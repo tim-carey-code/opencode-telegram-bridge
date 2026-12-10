@@ -18,24 +18,33 @@ poll_timeout_secs = 30
 # or the OPENCODE_TELEGRAM_BOT_TOKEN environment variable. Keep it chmod 600.
 # token_file = "~/.config/opencode-telegram/credentials/telegram-bot-token"
 
-# Other people who may use the bot. Each admin gets their own queue, sessions,
-# model and effort, works only in one project (a name from [opencode.projects]),
-# and can't use /project or /spawn (/new starts them a fresh session in their project). Sessions start on the read-only agent; /mode build
-# is off for admins unless you set `build` below.
+# Other people who may use the bot. Everyone but you runs in a container of their
+# own (rootless Podman, see contrib/podman/README.md): their own OpenCode and their
+# own copy of their project. Each admin gets their own queue, sessions, model and
+# effort, and can't use /project or /spawn (/new starts them a fresh session).
+# Sessions start on the read-only agent; /mode build is off unless you set `build`.
 # A private message from someone not listed is ignored, and their user_id is logged.
 # [[telegram.users]]
 # id = 987654321
 # name = "buddy"
 # role = "admin"
-# project = "PROJECT-NAME"
-# # Providers whose models they may use (required, no default). API-key providers bill you per
-# # token; "claude-agent" is your own Claude Code login (your Claude plan).
+# # Their own copy of the project (never one of your folders), mounted in their container.
+# project_dir = "/home/YOU/.local/share/opencode-telegram/people/buddy/PROJECT"
+# # Their container's OpenCode, on a loopback port of its own, and the container's name.
+# opencode_url = "http://127.0.0.1:4801"
+# container = "otb-buddy"
+# # Its password: the systemd credential opencode-password-987654321, the variable
+# # OPENCODE_PASSWORD_987654321, credentials/opencode-password-987654321 next to this
+# # file, or:
+# # opencode_password_file = "~/.config/opencode-telegram/credentials/opencode-password-987654321"
+# # Providers whose models they may use (required, no default). Their container only
+# # has the credentials you put in it.
 # providers = ["claude-agent"]
 # # Optional starting model, from one of those providers.
 # # model = "claude-agent/sonnet"
 # # Build mode (/mode build): "none" (default), "edits" (edit files inside the project, not dot
-# # folders or opencode.json, no shell) or "full" (also shell, which can reach all of your account).
-# # build = "edits"
+# # folders or opencode.json, no shell) or "full" (also shell, inside their container).
+# # build = "full"
 
 [opencode]
 # The local OpenCode V2 service. Must be a loopback address.

@@ -26,8 +26,8 @@ impl Bridge {
             .pending()?
             .iter()
             .any(|p| p.session_id.as_deref() == Some(session) && p.state == store::State::Active);
-        if active || self.oc.is_running(session).await.unwrap_or(false) {
-            match self.oc.interrupt(session).await {
+        if active || self.oc_s(session).is_running(session).await.unwrap_or(false) {
+            match self.oc_s(session).interrupt(session).await {
                 Ok(_) => {}
                 Err(e) => warn!(session, "cannot interrupt before closing: {e}"),
             }
@@ -39,7 +39,7 @@ impl Bridge {
         {
             info!(session, schedule = id, "schedule removed with its closed session");
         }
-        self.oc
+        self.oc_s(session)
             .archive_session(session)
             .await
             .context("cannot archive the session")?;

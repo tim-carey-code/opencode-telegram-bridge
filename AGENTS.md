@@ -29,7 +29,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
-| `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
+| `src/opencode.rs` | OpenCode V2 HTTP client, `Backends` (the owner's OpenCode and each admin's own), session ID namespaces (`session_owner`), turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
@@ -51,7 +51,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/media.rs` | Photos and files: intake, album grouping, download, refusals, `files` for the worker |
 | `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
-| `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
+| `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files; `src/e2e_tests/isolation.rs`: each person's own OpenCode) |
 | `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
 | `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `contrib/systemd/` | User service template |
@@ -93,7 +93,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   (`session_lock`) so it can't land as a prompt starts. `reconcile_mode` runs before every prompt and resolves any
   mismatch to plan: a session stays in build only if its agent is build and its rules are exactly the build rules
   for that person. The one exception: for someone configured to start in build, a build-agent session with other rules (their
-  folders or level changed), but not the plan rules, gets exactly their current build rules, since they may never use `/mode`. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
+  folders or level changed), but not the plan rules, gets exactly their current build rules, since they may never use `/mode`. For an admin these rules
+  run in their own OpenCode, inside their container, which is the real wall. Build rules are also deny-all plus an allow-list (read tools, `edit`, and `shell` for `full`);
   `subagent`, `external_directory` and `question` stay denied in every mode (a subagent copies its parent's rules
   once and never updates them). The owner gets edit + shell; an admin gets only their `build` level (`none`
   default; `edits`: edits inside the project minus dot paths and `opencode.json[c]`, no shell; `full`). Shell can't
@@ -151,13 +152,26 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   always a draft. New or edited files last changed before the session's first turn (`session_since:<session>`) are leftovers: shown as not
   included and never committed, and the offer is skipped when nothing else changed or when the checked-out branch
   already has an open PR.
+- **Everyone but the owner runs in their own container.** The owner's OpenCode runs as the owner, and a shell there
+  can't be fenced to a folder, so `Config::load` refuses an admin without their own `project_dir`, `opencode_url`
+  (loopback, a port nobody else uses), `container` and password (`opencode-password-<id>`, never the owner's or
+  another admin's). Their folders may not be, contain or sit inside the owner's folders, another admin's, the
+  database or the bridge's credentials: their agent can write them. Every OpenCode call goes to the right one:
+  `Bridge::oc(who)` for a person, `Bridge::oc_s(session)` for a session, never the owner's by default. Admin session
+  IDs are `ses_telegram_u<id>_…` (`opencode::session_owner`), and `Bridge::fits` refuses any session outside the
+  person's namespace (stored, replied to, listed by their OpenCode, or bound to a queued prompt), so a session ID
+  always says whose OpenCode it is in. An admin's OpenCode is untrusted (their agent can control it): its answers are
+  capped (`GUEST_MAX_BODY`), its usage and sessions count as that admin's whatever they claim, and the bridge never
+  runs `git` or `gh` in an admin's folder. A container that doesn't answer never loses a message (the session is
+  created before the first prompt when it can't be at once, `NOT_CREATED`), is reported once to the admin and the
+  owner, and never holds up anyone else: `max_parallel` counts per OpenCode.
 - **Only configured people.** Accept messages only from the owner (`telegram.allowed_user_id`) and admins
   (`[[telegram.users]]`): in their own private chat, or in a group listed in `telegram.allowed_chat_ids`, and there
   only when meant for the bot (command not addressed to another bot, @mention, or reply to the bot). See `intake`
   in `src/bridge.rs`.
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
-  project (a stored session that OpenCode no longer has is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
+  project, in their own OpenCode (a stored session that it no longer has, or one outside their namespace, is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
   (never an API-key provider unless the owner lists it), and `/project`, `/projects` and `/spawn` are owner-only (a `/projects` tap re-checks it). An admin's `/new` makes a
   session in their own project with their configured rules, exactly like their first one.
   Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly

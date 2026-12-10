@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::config::{Config, Guest};
-use crate::opencode::Client;
+use crate::opencode::Backends;
 use crate::store::{KEY_EFFORT, KEY_MODEL};
 
 /// Longest message preview, in characters.
@@ -202,7 +202,7 @@ fn people(cfg: &Config) -> Vec<Person> {
 
 impl Snapshot {
     /// Read the queue database and OpenCode. Failures of either half are reported in the snapshot, not raised.
-    pub async fn collect(cfg: &Config, db: &ReadOnlyDb, oc: &Client, secrets: &[String]) -> Snapshot {
+    pub async fn collect(cfg: &Config, db: &ReadOnlyDb, backends: &Backends, secrets: &[String]) -> Snapshot {
         let now = now_ms();
         let mut snap = Snapshot {
             taken_at_ms: now,
@@ -260,43 +260,62 @@ impl Snapshot {
             Err(e) => snap.db_problem = Some(clean(&format!("{e:#}"), ERROR_CHARS, secrets)),
         }
 
-        // OpenCode: the bridge's sessions in every project somebody can use.
-        let mut dirs: Vec<(String, String)> = cfg
+        // OpenCode: the bridge's sessions in every project somebody can use: the owner's projects in the owner's
+        // OpenCode, and each admin's project in their own (whose sessions are theirs, whatever it reports).
+        let mut places: Vec<(String, String, Option<i64>)> = cfg
             .opencode
             .projects
             .iter()
-            .map(|(n, d)| (n.clone(), d.to_string_lossy().into_owned()))
+            .map(|(n, d)| (n.clone(), d.to_string_lossy().into_owned(), None))
             .collect();
-        dirs.dedup();
-        let running: HashSet<String> = match oc.active_sessions().await {
-            Ok(v) => v.into_iter().collect(),
-            Err(e) => {
-                snap.opencode_problem = Some(clean(&e.to_string(), ERROR_CHARS, secrets));
-                HashSet::new()
-            }
-        };
+        places.dedup();
+        for g in &cfg.telegram.guests {
+            places.push((
+                g.project.0.clone(),
+                g.project.1.to_string_lossy().into_owned(),
+                Some(g.id),
+            ));
+        }
+        let mut running: HashSet<String> = HashSet::new();
         let mut found = Vec::new();
-        if snap.opencode_problem.is_none() {
-            for (project, dir) in &dirs {
-                match oc.list_sessions(dir).await {
-                    Ok(list) => found.extend(list.into_iter().map(|s| (project.clone(), s))),
-                    Err(e) => {
-                        snap.opencode_problem = Some(clean(&e.to_string(), ERROR_CHARS, secrets));
-                        break;
-                    }
+        let mut problems: Vec<String> = Vec::new();
+        let mut down: HashSet<Option<i64>> = HashSet::new();
+        for (project, dir, guest) in &places {
+            if down.contains(guest) {
+                continue;
+            }
+            let oc = backends.of_user(*guest);
+            let who = guest.map_or_else(|| "owner".to_string(), |g| name_of(Some(g)));
+            let listed = async {
+                let active = oc.active_sessions().await?;
+                let list = oc.list_sessions(dir).await?;
+                Ok::<_, crate::opencode::Error>((active, list))
+            }
+            .await;
+            match listed {
+                Ok((active, list)) => {
+                    running.extend(active);
+                    found.extend(list.into_iter().map(|s| (project.clone(), *guest, s)));
+                }
+                Err(e) => {
+                    problems.push(format!("{who}: {e}"));
+                    down.insert(*guest);
                 }
             }
         }
-        found.sort_by(|a, b| b.1.time.updated.total_cmp(&a.1.time.updated));
-        for (i, (project, s)) in found.iter().enumerate() {
+        if !problems.is_empty() {
+            snap.opencode_problem = Some(clean(&problems.join("; "), ERROR_CHARS, secrets));
+        }
+        found.sort_by(|a, b| b.2.time.updated.total_cmp(&a.2.time.updated));
+        for (i, (project, guest, s)) in found.iter().enumerate() {
             let detail = if i < MAX_SESSION_DETAILS {
-                oc.get_session(&s.id).await.ok()
+                backends.of_user(*guest).get_session(&s.id).await.ok()
             } else {
                 None
             };
             snap.sessions.push(SessionRow {
                 id: s.id.clone(),
-                user: name_of(s.telegram_user()),
+                user: name_of(guest.or(s.telegram_user())),
                 project: project.clone(),
                 title: clean(s.title.as_deref().unwrap_or("(untitled)"), PREVIEW_CHARS, secrets),
                 mode: detail
@@ -423,6 +442,7 @@ mod tests {
             match key {
                 "OPENCODE_TELEGRAM_BOT_TOKEN" => Some("123:SECRET-BOT-TOKEN".into()),
                 "OPENCODE_PASSWORD" => Some("s3cret-pass".into()),
+                "OPENCODE_PASSWORD_7" => Some("buddy-pass".into()),
                 _ => None,
             }
         }
@@ -440,32 +460,39 @@ mod tests {
         assert_eq!(clean("a\u{1b}[31mb", 40, &[]), "a[31mb");
     }
 
-    async fn fixture() -> (tempfile::TempDir, Config, MockServer) {
+    /// The owner's OpenCode (`oc`) and Buddy's own, in their container (`goc`).
+    async fn fixture() -> (tempfile::TempDir, Config, MockServer, MockServer) {
         let dir = tempfile::tempdir().unwrap();
         let oc = MockServer::start().await;
+        let goc = MockServer::start().await;
         let db = dir.path().join("q.sqlite3");
         let cfg = Config::parse(
             &format!(
-                "[telegram]\nallowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"Buddy\"\nrole = \"admin\"\nproject = \"proj\"\nproviders = [\"claude-agent\"]\n\
+                "[telegram]\nallowed_user_id = 42\n[[telegram.users]]\nid = 7\nname = \"Buddy\"\nrole = \"admin\"\nproject = \"proj\"\n\
+                 project_dir = \"/srv/buddy/proj\"\nopencode_url = \"{}\"\ncontainer = \"otb-buddy\"\nproviders = [\"claude-agent\"]\n\
                  [opencode]\nurl = \"{}\"\nproject_dir = \"/srv/proj\"\n[storage]\ndatabase = \"{}\"\n",
+                goc.uri(),
                 oc.uri(),
                 db.display()
             ),
             &Env,
         )
         .unwrap();
-        (dir, cfg, oc)
+        (dir, cfg, oc, goc)
     }
 
     #[tokio::test]
     async fn collects_read_only_and_never_leaks() {
-        let (_dir, cfg, oc) = fixture().await;
+        let (_dir, cfg, oc, goc) = fixture().await;
         let store = Store::open(&cfg.database).unwrap();
         let long = format!("{} s3cret-pass {}", "hello\nworld ".repeat(20), "x".repeat(200));
         let a = store.enqueue(1, 1, 1, &long, "ses_aaaaaa", 42).unwrap().prompt;
         store.mark_active(a.id, "ses_aaaaaa").unwrap();
         store.enqueue(2, 1, 2, "second", "ses_aaaaaa", 42).unwrap();
-        let b = store.enqueue(3, 1, 3, "buddy prompt", "ses_bbbbbb", 7).unwrap().prompt;
+        let b = store
+            .enqueue(3, 1, 3, "buddy prompt", "ses_telegram_u7_1", 7)
+            .unwrap()
+            .prompt;
         store
             .finish(b.id, State::Failed, Some("boom with 123:SECRET-BOT-TOKEN inside"))
             .unwrap();
@@ -481,11 +508,23 @@ mod tests {
             .and(path("/api/session"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
                 {"id": "ses_aaaaaa", "title": "Owner chat", "time": {"updated": 2000.0}, "metadata": {"createdBy": "opencode-telegram"}},
-                {"id": "ses_bbbbbb", "title": "Buddy chat", "time": {"updated": 1000.0},
-                 "metadata": {"createdBy": "opencode-telegram", "telegramUser": 7}},
                 {"id": "ses_tui", "title": "TUI", "time": {"updated": 3000.0}}
             ]})))
             .mount(&oc)
+            .await;
+        // Buddy's OpenCode claims its session is the owner's: it is shown as Buddy's.
+        Mock::given(method("GET"))
+            .and(path("/api/session"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": "ses_telegram_u7_1", "title": "Buddy chat", "time": {"updated": 1000.0},
+                 "metadata": {"createdBy": "opencode-telegram", "telegramUser": 42}}
+            ]})))
+            .mount(&goc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/session/active"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {}})))
+            .mount(&goc)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/session/ses_aaaaaa"))
@@ -494,15 +533,15 @@ mod tests {
             .mount(&oc)
             .await;
         Mock::given(method("GET"))
-            .and(path("/api/session/ses_bbbbbb"))
+            .and(path("/api/session/ses_telegram_u7_1"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_bbbbbb", "agent": "plan"}})),
+                ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "ses_telegram_u7_1", "agent": "plan"}})),
             )
-            .mount(&oc)
+            .mount(&goc)
             .await;
 
         let db = ReadOnlyDb::open(&cfg.database).unwrap();
-        let oc_client = Client::new(&cfg.opencode).unwrap();
+        let oc_client = Backends::new(&cfg).unwrap();
         let secrets = vec![cfg.telegram.token.expose().to_string(), "s3cret-pass".to_string()];
         let snap = Snapshot::collect(&cfg, &db, &oc_client, &secrets).await;
 
@@ -531,13 +570,23 @@ mod tests {
         );
         assert!(text.contains("***"));
 
-        // Only GETs reached OpenCode.
+        // Only GETs reached either OpenCode, and Buddy's never saw the owner's sessions asked for.
+        for server in [&oc, &goc] {
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.method.as_str() == "GET")
+            );
+        }
         assert!(
-            oc.received_requests()
+            goc.received_requests()
                 .await
                 .unwrap()
                 .iter()
-                .all(|r| r.method.as_str() == "GET")
+                .all(|r| !r.url.path().contains("ses_aaaaaa"))
         );
         // The database handle cannot write.
         assert!(db.conn.execute("DELETE FROM prompts", []).is_err());
@@ -547,7 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_an_unreachable_opencode_and_a_missing_database() {
-        let (dir, cfg, _oc) = fixture().await;
+        let (dir, cfg, _oc, _goc) = fixture().await;
         assert!(ReadOnlyDb::open(&dir.path().join("none.sqlite3")).is_err());
         Store::open(&cfg.database).unwrap();
         let mut cfg = cfg;
@@ -555,7 +604,7 @@ mod tests {
         let snap = Snapshot::collect(
             &cfg,
             &ReadOnlyDb::open(&cfg.database).unwrap(),
-            &Client::new(&cfg.opencode).unwrap(),
+            &Backends::new(&cfg).unwrap(),
             &[],
         )
         .await;

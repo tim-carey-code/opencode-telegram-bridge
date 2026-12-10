@@ -242,7 +242,7 @@ fn generated_warning(files: &[Entry]) -> Option<String> {
 impl Bridge {
     /// The project folder of `session` if it is one of the owner's configured projects.
     pub(super) async fn pr_dir(&self, session: &str) -> Option<PathBuf> {
-        let dir = self.oc.get_session(session).await.ok()?.location?.directory;
+        let dir = self.oc_s(session).get_session(session).await.ok()?.location?.directory;
         let o = &self.cfg.opencode;
         let known = std::iter::once(&o.project_dir).chain(o.projects.iter().map(|(_, d)| d));
         known
@@ -462,7 +462,7 @@ impl Bridge {
             ),
             None => DRAFT_PROMPT.to_string(),
         };
-        let drafted = match self.oc.generate(session, &prompt).await {
+        let drafted = match self.oc_s(session).generate(session, &prompt).await {
             Ok(text) => parse_draft(&text),
             Err(e) => {
                 warn!("drafting the PR text failed: {e}");

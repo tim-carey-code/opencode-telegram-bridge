@@ -209,7 +209,11 @@ impl Bridge {
     /// Remember what a finished build turn left behind. Only for the owner's build turns; never fails the turn.
     pub(super) async fn record_turn(&self, session: &str, prompt: &Prompt, started_ms: i64) {
         let result: Result<()> = async {
-            let Some(after) = self.oc.messages_after(session, &prompt.oc_message_id).await? else {
+            let Some(after) = self
+                .oc_s(session)
+                .messages_after(session, &prompt.oc_message_id)
+                .await?
+            else {
                 return Ok(());
             };
             let Some(last) = after.last() else { return Ok(()) };
@@ -221,7 +225,13 @@ impl Bridge {
                 .collect();
             paths.sort();
             paths.dedup();
-            let Some(dir) = self.oc.get_session(session).await?.location.map(|l| l.directory) else {
+            let Some(dir) = self
+                .oc_s(session)
+                .get_session(session)
+                .await?
+                .location
+                .map(|l| l.directory)
+            else {
                 return Ok(());
             };
             if paths.is_empty() || paths.len() > MAX_FILES {
@@ -313,7 +323,7 @@ impl Bridge {
             );
         };
         // Only that turn: nothing newer in the session (a later Telegram turn, or one from the TUI).
-        match self.oc.newest_message_id(session).await {
+        match self.oc_s(session).newest_message_id(session).await {
             Ok(Some(id)) if id == record.last_message_id => {}
             Ok(_) => return Err(format!("{MOVED_ON} /undo only reverts the very last turn.")),
             Err(e) => return Err(internal(&e)),
@@ -335,7 +345,8 @@ impl Bridge {
             .iter()
             .any(|p| p.session_id.as_deref() != Some(session));
         let others_running = self
-            .oc
+            .backends
+            .owner()
             .active_sessions()
             .await
             .map_err(|e| internal(&e))?
@@ -345,10 +356,15 @@ impl Bridge {
             return Err("Another prompt or session is running, and its changes could be mixed in. Try again when everything is idle.".into());
         }
         // A long shell command that OpenCode moved to the background is not an active session.
-        if self.oc.running_jobs().await.map_err(|e| internal(&e))? > 0 {
+        if self.backends.owner().running_jobs().await.map_err(|e| internal(&e))? > 0 {
             return Err("A background job is still running in OpenCode (for example a long build), and its changes could be mixed in. Not undoing.".into());
         }
-        let sessions = self.oc.all_sessions(&record.dir).await.map_err(|e| internal(&e))?;
+        let sessions = self
+            .backends
+            .owner()
+            .all_sessions(&record.dir)
+            .await
+            .map_err(|e| internal(&e))?;
         if sessions
             .iter()
             .any(|s| s.id != session && s.time.updated >= record.started_ms as f64)
@@ -485,14 +501,14 @@ impl Bridge {
                 ));
             }
         };
-        if let Err(e) = self.oc.revert_stage(session, message_id).await {
+        if let Err(e) = self.oc_s(session).revert_stage(session, message_id).await {
             return Ok(format!(
                 "OpenCode could not put the files back: {e}. Some files may already be back; check the folder before trying again."
             ));
         }
         // Recorded as soon as the files are back, so a second /undo never lists this turn again.
         self.store.set(&undone_key(prompt.id), "1")?;
-        if let Err(e) = self.oc.revert_commit(session).await {
+        if let Err(e) = self.oc_s(session).revert_commit(session).await {
             return Ok(format!(
                 "The files were put back, but OpenCode could not drop the turn from the history: {e}"
             ));
@@ -509,7 +525,7 @@ impl Bridge {
             .pending()
             .map(|p| p.iter().any(|p| p.session_id.as_deref() == Some(session)))
             .unwrap_or(true);
-        queued || self.oc.is_running(session).await.unwrap_or(true)
+        queued || self.oc_s(session).is_running(session).await.unwrap_or(true)
     }
 }
 

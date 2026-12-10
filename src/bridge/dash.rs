@@ -47,7 +47,7 @@ impl Bridge {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
-        let snapshot = dashboard::collect(&self.store, &self.oc, &self.cfg, &self.viewer(who)?, now_ms).await?;
+        let snapshot = dashboard::collect(&self.store, self.oc(who), &self.cfg, &self.viewer(who)?, now_ms).await?;
         Ok(dashboard::render(&snapshot, &clock()))
     }
 

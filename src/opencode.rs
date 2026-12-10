@@ -68,6 +68,88 @@ pub struct Client {
     base: String,
     username: String,
     password: Option<Secret>,
+    /// Largest answer body read, for an OpenCode the bridge doesn't trust (an admin's, whose agent has a shell next
+    /// to it and can make it answer anything). `None`: no cap (the owner's).
+    max_body: Option<usize>,
+}
+
+/// The cap on any one answer from an admin's OpenCode.
+pub const GUEST_MAX_BODY: usize = 16 * 1024 * 1024;
+
+/// Session IDs the bridge makes for an admin start with this, followed by `<telegram id>_`. A session ID therefore
+/// says whose OpenCode it lives in, and an ID from one person's namespace is never used for anyone else.
+pub const GUEST_SESSION_PREFIX: &str = "ses_telegram_u";
+
+/// Whose namespace a session ID is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOwner {
+    /// The owner's sessions: any ID outside the admin namespace.
+    Owner,
+    Guest(i64),
+    /// In the admin namespace but malformed: nobody's.
+    Nobody,
+}
+
+pub fn session_owner(session: &str) -> SessionOwner {
+    let Some(rest) = session.strip_prefix(GUEST_SESSION_PREFIX) else {
+        return SessionOwner::Owner;
+    };
+    match rest.split_once('_') {
+        Some((digits, _)) if !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits.parse().map_or(SessionOwner::Nobody, SessionOwner::Guest)
+        }
+        _ => SessionOwner::Nobody,
+    }
+}
+
+/// One client per OpenCode: the owner's, and each admin's own (in their container).
+pub struct Backends {
+    owner: Client,
+    owner_id: i64,
+    guests: std::collections::HashMap<i64, Client>,
+    /// For a session or person with no OpenCode (a removed admin): every request fails.
+    nowhere: Client,
+}
+
+impl Backends {
+    pub fn new(cfg: &crate::config::Config) -> Result<Self, Error> {
+        let mut guests = std::collections::HashMap::new();
+        for g in &cfg.telegram.guests {
+            guests.insert(g.id, Client::for_guest(&g.opencode)?);
+        }
+        let mut nowhere = Client::new(&cfg.opencode)?;
+        // Port 0 can't be connected to.
+        nowhere.base = "http://127.0.0.1:0".into();
+        nowhere.password = None;
+        Ok(Self {
+            owner: Client::new(&cfg.opencode)?,
+            owner_id: cfg.telegram.allowed_user_id,
+            guests,
+            nowhere,
+        })
+    }
+
+    pub fn owner(&self) -> &Client {
+        &self.owner
+    }
+
+    /// The OpenCode of the person with this Telegram ID (`None`: rows from before multiple users, the owner's).
+    pub fn of_user(&self, user: Option<i64>) -> &Client {
+        match user {
+            None => &self.owner,
+            Some(u) if u == self.owner_id => &self.owner,
+            Some(u) => self.guests.get(&u).unwrap_or(&self.nowhere),
+        }
+    }
+
+    /// The OpenCode a session lives in, from its ID's namespace.
+    pub fn of_session(&self, session: &str) -> &Client {
+        match session_owner(session) {
+            SessionOwner::Owner => &self.owner,
+            SessionOwner::Guest(id) => self.guests.get(&id).unwrap_or(&self.nowhere),
+            SessionOwner::Nobody => &self.nowhere,
+        }
+    }
 }
 
 /// A message from `GET /api/session/{id}/message`, reduced to what the bridge reads.
@@ -277,7 +359,42 @@ impl Client {
             base: cfg.url.clone(),
             username: cfg.username.clone(),
             password: cfg.password.clone(),
+            max_body: None,
         })
+    }
+
+    /// A client for an admin's own OpenCode. Its answers are capped in size.
+    pub fn for_guest(g: &crate::config::GuestOpenCode) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            http,
+            base: g.url.clone(),
+            username: "opencode".into(),
+            password: Some(g.password.clone()),
+            max_body: Some(GUEST_MAX_BODY),
+        })
+    }
+
+    /// The answer's body, refused past `max_body`.
+    async fn body(&self, mut resp: reqwest::Response) -> Result<Vec<u8>, Error> {
+        let Some(max) = self.max_body else {
+            return resp.bytes().await.map(|b| b.to_vec()).map_err(transport);
+        };
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Err(Error::Decode(format!("answer larger than {max} bytes")));
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+            if out.len() + chunk.len() > max {
+                return Err(Error::Decode(format!("answer larger than {max} bytes")));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -294,7 +411,12 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        let body: Value = self
+            .body(resp)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
         Err(Error::Api {
             status: status.as_u16(),
             tag: body.get("_tag").and_then(Value::as_str).unwrap_or("Error").to_string(),
@@ -314,9 +436,8 @@ impl Client {
         timeout: Duration,
     ) -> Result<T, Error> {
         let resp = self.send(req, timeout).await?;
-        resp.json::<T>()
-            .await
-            .map_err(|e| Error::Decode(e.without_url().to_string()))
+        let body = self.body(resp).await?;
+        serde_json::from_slice::<T>(&body).map_err(|e| Error::Decode(e.to_string()))
     }
 
     const SHORT: Duration = Duration::from_secs(30);
@@ -768,6 +889,46 @@ fn describe_error(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_id_says_whose_opencode_it_is_in() {
+        assert_eq!(session_owner("ses_test"), SessionOwner::Owner);
+        assert_eq!(session_owner("ses_telegram_1765000000000"), SessionOwner::Owner);
+        assert_eq!(session_owner("ses_telegram_spawn_12"), SessionOwner::Owner);
+        assert_eq!(session_owner("ses_telegram_sched_3_17"), SessionOwner::Owner);
+        assert_eq!(session_owner("ses_telegram_u777_1765"), SessionOwner::Guest(777));
+        for nobody in [
+            "ses_telegram_u",
+            "ses_telegram_u_1",
+            "ses_telegram_uX_1",
+            "ses_telegram_u777",
+            "ses_telegram_u-7_1",
+            "ses_telegram_u99999999999999999999_1",
+        ] {
+            assert_eq!(session_owner(nobody), SessionOwner::Nobody, "{nobody}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_admins_opencode_cannot_send_an_endless_answer() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let huge = format!("{{\"data\": [\"{}\"]}}", "x".repeat(GUEST_MAX_BODY));
+        Mock::given(method("GET"))
+            .and(path("/api/agent"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(huge))
+            .mount(&server)
+            .await;
+        let guest = Client::for_guest(&crate::config::GuestOpenCode {
+            url: server.uri(),
+            password: Secret::new("pw"),
+            container: "otb-x".into(),
+        })
+        .unwrap();
+        let err = guest.list_agents("/srv/x").await.unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
 
     fn msg(v: Value) -> Message {
         serde_json::from_value(v).unwrap()

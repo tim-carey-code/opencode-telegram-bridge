@@ -12,29 +12,51 @@ impl Bridge {
         let now = crate::store::now_ms();
         let since = (usage::day_start(now) - 6 * usage::DAY_MS) as f64;
         let o = &self.cfg.opencode;
-        // Folders to look in: every project for the owner, the admin's own project for an admin.
-        let mut dirs: Vec<String> = match &who.guest {
-            Some(g) => vec![g.project.1.to_string_lossy().into_owned()],
-            None => std::iter::once(&o.project_dir)
-                .chain(o.projects.iter().map(|(_, d)| d))
-                .map(|d| d.to_string_lossy().into_owned())
-                .collect(),
-        };
+        // Where to look: for the owner, every project in their OpenCode plus each admin's own OpenCode; for an
+        // admin, only their own. What an admin's OpenCode reports is counted as theirs, whatever it claims.
+        let mut dirs: Vec<String> = std::iter::once(&o.project_dir)
+            .chain(o.projects.iter().map(|(_, d)| d))
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
         dirs.sort();
         dirs.dedup();
+        let mut places: Vec<(String, Option<i64>)> = Vec::new();
+        if who.is_owner() {
+            places.extend(dirs.into_iter().map(|d| (d, None)));
+            for g in &self.cfg.telegram.guests {
+                places.push((g.project.1.to_string_lossy().into_owned(), Some(g.id)));
+            }
+        } else if let Some(g) = &who.guest {
+            places.push((g.project.1.to_string_lossy().into_owned(), Some(g.id)));
+        }
         let mut rows: Vec<Row> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for dir in &dirs {
+        for (dir, guest) in &places {
+            let oc = self
+                .backends
+                .of_user(Some(guest.unwrap_or(self.cfg.telegram.allowed_user_id)));
             for archived in [false, true] {
-                for s in self.oc.list_sessions_where(dir, archived).await? {
+                let list = match oc.list_sessions_where(dir, archived).await {
+                    Ok(l) => l,
+                    // One person's container being down doesn't hide everyone else's usage from the owner.
+                    Err(e) if guest.is_some() && who.is_owner() => {
+                        tracing::warn!("usage: cannot read an admin's OpenCode: {e}");
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                for s in list {
+                    let user = match guest {
+                        Some(g) => *g,
+                        None => s.telegram_user().unwrap_or(self.cfg.telegram.allowed_user_id),
+                    };
                     if s.time.updated < since
-                        || !(who.is_owner() || who.owns(s.telegram_user()))
-                        || !seen.insert(s.id.clone())
+                        || !(who.is_owner() || who.owns(Some(user)))
+                        || !seen.insert((*guest, s.id.clone()))
                     {
                         continue;
                     }
-                    let user = s.telegram_user().unwrap_or(self.cfg.telegram.allowed_user_id);
-                    for m in self.oc.messages_since(&s.id, since).await? {
+                    for m in oc.messages_since(&s.id, since).await? {
                         let (Some(t), Some(model)) = (&m.time, &m.model) else {
                             continue;
                         };

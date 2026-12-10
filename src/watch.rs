@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
 use crate::config::Config;
-use crate::opencode::Client;
+use crate::opencode::Backends;
 use crate::snapshot::{ReadOnlyDb, Snapshot};
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -180,13 +180,15 @@ pub fn draw(f: &mut Frame, snap: &Snapshot) {
 /// Run the dashboard until the user quits, or print one plain-text snapshot with `once`.
 pub async fn run(cfg: &Config, once: bool) -> Result<()> {
     let db = ReadOnlyDb::open(&cfg.database)?;
-    let oc = Client::new(&cfg.opencode)?;
+    let oc = Backends::new(cfg)?;
     let secrets: Vec<String> = [
         Some(cfg.telegram.token.expose()),
         cfg.opencode.password.as_ref().map(|p| p.expose()),
     ]
     .into_iter()
     .flatten()
+    .chain(cfg.telegram.guests.iter().map(|g| g.opencode.password.expose()))
+    .filter(|s| !s.is_empty())
     .map(String::from)
     .collect();
 
