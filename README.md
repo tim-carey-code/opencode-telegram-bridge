@@ -26,7 +26,7 @@ starts read-only (plan mode), and you can run several sessions side by side.
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
 | `/spawn <prompt>` | Runs the prompt in a brand-new session, alongside the others (see *Parallel sessions*). |
 | Reply to a bot message | Continues the session that message came from, even if another session is current. |
-| `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work. |
+| `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work; then who you are, the project, branch, session, model and effort, and the bridge's version, uptime and OpenCode connection. The folder path and the branch's open PR are shown only to the owner in a private chat. |
 | `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn, and `/stop` as a reply to a session's message interrupts that session. A session's next prompt starts once OpenCode records the turn's end. |
 | `/new` | Starts a fresh session for your next prompts. Prompts already queued stay in their sessions. |
 | `/queue` | Lists the running prompts and the waiting ones, numbered, with their session when several have work. |
