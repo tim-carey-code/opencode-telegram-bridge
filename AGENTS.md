@@ -137,6 +137,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   that it can't change anything alone; keep it honest if tools change.
   Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
   that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
+- **Every reply says where it came from.** Acknowledgements (`ack_queued`) and OpenCode answers carry `place_line`: `📁 project · 🔨 build · 🧵 “title”`,
+  read from OpenCode in one call with a 2 second cap (so the line is simply left out if OpenCode can't answer; on the poll loop that is the
+  only extra wait). Names only, never folders, so it is safe in a group; an admin's line has no project. The answer's line is part of
+  the saved text (so chunking and resume stay deterministic). Chat answers end with `💬 … chat model … · can't see your code`.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
 - **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules
@@ -235,8 +239,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `/dashboard`, `/queue`) and `/stop` run in their own task. Anything that queues a prompt or changes state stays on the
   loop, so messages keep their order.
 - **Buttons obey the owner rule.** A button tap (`callback_query`) is checked against `allowed_user_id` and the
-  allowed chats before anything happens, and handled off the poll loop, except taps that switch the project or session (`c:j`,
-  `c:s`), which run on it so a prompt sent right after lands where the tap switched to. Button data is `c:<action>:<index>` into
+  allowed chats before anything happens, and handled off the poll loop, except taps that switch the project or the current
+  session, which run on it so a prompt sent right after lands where the tap switched to. Which taps those are comes from the
+  stored card (`Card::switches_context`: `/projects` and `/sessions` buttons, a chat-tool project switch, closing the current
+  session), never from the button's text; a new card that changes where messages go must be listed there and get an ordering test. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and

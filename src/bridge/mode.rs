@@ -110,6 +110,36 @@ impl Bridge {
         Ok(info.agent.as_deref() == Some(BUILD_AGENT))
     }
 
+    /// The "where am I" line for a session, names only (never a folder): `📁 project · 🔨 build · 🧵 “title”`.
+    /// The project is left out for an admin, who has just the one; the title when `with_title` is false (the
+    /// message already names the session). One OpenCode read with a short cap, so it is safe next to the poll
+    /// loop; empty when OpenCode can't answer in time, and callers then just leave the line out.
+    pub(super) async fn place_line(&self, who: &Who, session: &str, with_title: bool) -> String {
+        let info = match tokio::time::timeout(std::time::Duration::from_secs(2), self.oc.get_session(session)).await {
+            Ok(Ok(info)) => info,
+            _ => return String::new(),
+        };
+        let mut parts = Vec::new();
+        if who.is_owner()
+            && let Some(loc) = &info.location
+        {
+            parts.push(format!("📁 {}", self.project_name_of(&loc.directory)));
+        }
+        parts.push(if info.agent.as_deref() == Some(BUILD_AGENT) {
+            "🔨 build".to_string()
+        } else {
+            "📝 plan".to_string()
+        });
+        if with_title {
+            let title = match info.title.as_deref().map(str::trim) {
+                Some(t) if !t.is_empty() => format!("\u{201c}{}\u{201d}", super::commands::preview(t)),
+                _ => "a new session".into(),
+            };
+            parts.push(format!("🧵 {title}"));
+        }
+        parts.join(" · ")
+    }
+
     /// The `/status` line for the session's mode.
     pub(super) async fn mode_line(&self, who: &Who, session: &str) -> String {
         match self.is_build(session).await {

@@ -832,11 +832,16 @@ impl Bridge {
                 1 => "1 prompt ahead of it.".to_string(),
                 n => format!("{n} prompts ahead of it."),
             };
-            let ack = if session == current {
+            let mut ack = if session == current {
                 format!("Queued{what}. {place}")
             } else {
                 format!("Queued{what} in {}. {place}", self.session_label(session).await)
             };
+            // Where the prompt will run: project, plan or build, and (unless the text names it) the session.
+            let line = self.place_line(who, session, session == current).await;
+            if !line.is_empty() {
+                ack = format!("{ack}\n{line}");
+            }
             let sent = self.reply(chat, mid, &ack).await;
             self.store.record_replies(chat, &sent, session, who.id)?;
             // Remembered so the notice can be deleted once the answer is delivered (`deliver::forget_acks`).
@@ -911,12 +916,10 @@ impl Bridge {
     pub async fn handle_update(self: &Arc<Self>, update: Update) -> Result<()> {
         if let Some(cq) = update.callback_query {
             // A tap that switches the project or the session stays on the poll loop, like `/project` and
-            // `/sessions <n>`: a prompt that arrives right after it must go to where the tap switched to.
-            if cq
-                .data
-                .as_deref()
-                .is_some_and(|d| d.starts_with("c:j:") || d.starts_with("c:s:"))
-            {
+            // `/sessions <n>`: a prompt that arrives right after it must go to where the tap switched to. The
+            // stored card says which taps those are (`Card::switches_context`): the `/projects` and `/sessions`
+            // buttons, a chat-tool card's project switch and closing the current session.
+            if self.tap_switches_context(&cq) {
                 self.handle_callback(cq, update.update_id).await;
                 return Ok(());
             }
@@ -1714,7 +1717,11 @@ impl Bridge {
             .iter()
             .any(|o| o.session_id.as_deref() != Some(session.as_str()));
         let current = self.current_session(&who).unwrap_or_default();
-        if others_busy || current != session {
+        // Every answer says where it came from: project, plan or build, session.
+        let line = self.place_line(&who, &session, true).await;
+        if !line.is_empty() {
+            text = format!("{line}\n\n{text}");
+        } else if others_busy || current != session {
             text = format!("🧵 {}\n\n{text}", self.session_label(&session).await);
         }
         let saved = deliver::Saved {

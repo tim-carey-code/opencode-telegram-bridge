@@ -276,7 +276,43 @@ fn parse_data(data: &str) -> Option<(char, usize)> {
     Some((a, n.parse().ok()?))
 }
 
+impl Card {
+    /// Whether tapping button `action`/`n` changes the person's current project or session. Such a tap has to run
+    /// on the poll loop, like `/project` and `/sessions <n>`, so a message that arrives right after it is handled
+    /// where the tap switched to. Decided from the stored card, never from the button's text, so a new card that
+    /// switches context only has to be listed here.
+    fn switches_context(&self, action: char, n: usize) -> bool {
+        match (self, action) {
+            (Card::Projects { .. }, 'j') | (Card::Sessions { .. }, 's') => true,
+            // Confirm (`n == 0`) of a chat-tool card that switches the project.
+            (
+                Card::Tool {
+                    action: super::chat_tools::ToolAction::Project { .. },
+                },
+                'q',
+            ) => n == 0,
+            // Closing the current session moves the person to another one.
+            (Card::CloseConfirm { .. } | Card::CloseMultiConfirm { .. }, 'y') => n == 0,
+            _ => false,
+        }
+    }
+}
+
 impl Bridge {
+    /// Whether this button tap changes the person's current project or session (see [`Card::switches_context`]).
+    /// A card that isn't stored or doesn't parse is handled off the loop, where it is refused quickly.
+    pub(super) fn tap_switches_context(&self, cq: &CallbackQuery) -> bool {
+        let (Some(msg), Some((action, n))) = (&cq.message, cq.data.as_deref().and_then(parse_data)) else {
+            return false;
+        };
+        self.store
+            .get(&card_key(msg.chat.id, msg.message_id))
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Stored>(&s).ok())
+            .is_some_and(|stored| stored.card.switches_context(action, n))
+    }
+
     /// Send a card and remember what it offers.
     pub(super) async fn send_card(
         &self,
