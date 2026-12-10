@@ -36,6 +36,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
 | `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[ollama]`); per person-and-chat in-memory history |
+| `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[ollama] tools`): two read-only, four that only propose a confirm card (`Card::Tool`) |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
@@ -88,6 +89,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   sessions or projects, and history is in memory only (keyed by person and chat, cleared by `/new`). If Ollama fails, say so
   and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
   plain-to-OpenCode unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
+  **Chat tools (`[ollama] tools = true`)** are offered only to the owner in their private chat (never a group or an admin;
+  `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
+  others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
+  the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
+  and only the owner's tap runs it, once (`store.claim`), through the same code as `/ask`, `/spawn`, `/stop` and `/project`.
+  Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
+  that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
 - **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules

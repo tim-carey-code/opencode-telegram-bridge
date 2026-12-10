@@ -46,6 +46,8 @@ pub(super) enum Card {
     ModeConfirm { session: String },
     /// "Undo the last turn?" for one session; `message_id` is that turn's prompt.
     Undo { session: String, message_id: String },
+    /// "Do what the chat assistant proposed?" (`chat_tools`): Confirm runs the stored action, once.
+    Tool { action: super::chat_tools::ToolAction },
     /// "Push and open a PR?" after a build turn.
     OpenPr {
         session: String,
@@ -418,7 +420,7 @@ impl Bridge {
     }
 
     /// A button tap. Only the person who asked for the card, in an allowed chat, may use it.
-    pub(super) async fn handle_callback(self: &Arc<Self>, cq: CallbackQuery) {
+    pub(super) async fn handle_callback(self: &Arc<Self>, cq: CallbackQuery, update_id: i64) {
         let answer = |text: Option<&'static str>| {
             let id = cq.id.clone();
             async move {
@@ -453,23 +455,26 @@ impl Bridge {
         let who = &who;
         // Stop the client's spinner first; the work below may take a moment.
         answer(None).await;
-        if let Err(e) = self.tap(who, chat, msg.message_id, card, action, n).await {
+        if let Err(e) = self.tap(who, chat, msg.message_id, update_id, card, action, n).await {
             self.edit(who, chat, msg.message_id, &super::short_error(&e), &[], None)
                 .await;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn tap(
         self: &Arc<Self>,
         who: &Who,
         chat: i64,
         message: i64,
+        update_id: i64,
         card: Card,
         action: char,
         n: usize,
     ) -> Result<()> {
         let stale = "This card is out of date. Send the command again.";
         match (card, action) {
+            (Card::Tool { action }, 'q') => self.tool_tap(who, chat, message, update_id, action, n).await,
             (Card::Providers { items }, 'p') => {
                 let Some(provider) = items.get(n) else {
                     return self.stale(who, chat, message, stale).await;

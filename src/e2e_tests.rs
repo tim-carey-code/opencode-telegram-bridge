@@ -3959,3 +3959,397 @@ async fn admins_keep_sending_plain_messages_to_opencode_unless_the_owner_lets_th
         }
     }
 }
+
+// ---- chat assistant tools ----
+
+/// Answers `/api/chat` from a script: `calls` is returned (as tool calls) while the conversation holds no tool
+/// message yet, then `text` once it does, as a model would.
+struct ScriptedModel {
+    calls: Vec<(&'static str, Value)>,
+    text: &'static str,
+}
+impl Respond for ScriptedModel {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let has_tool_result = body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool");
+        let tools_offered = body.get("tools").is_some();
+        if tools_offered && !has_tool_result && !self.calls.is_empty() {
+            let calls: Vec<Value> = self
+                .calls
+                .iter()
+                .map(|(name, args)| json!({"function": {"name": name, "arguments": args}}))
+                .collect();
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"message": {"role": "assistant", "content": "", "tool_calls": calls}}));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({"message": {"role": "assistant", "content": self.text}}))
+    }
+}
+
+async fn tools_setup(
+    db: &std::path::Path,
+    ollama_extra: &str,
+    tg_extra: &str,
+    calls: Vec<(&'static str, Value)>,
+    text: &'static str,
+) -> (Arc<Bridge>, MockServer, MockServer, MockServer) {
+    tools_setup_with(db, "", ollama_extra, tg_extra, calls, text).await
+}
+
+async fn tools_setup_with(
+    db: &std::path::Path,
+    opencode_extra: &str,
+    ollama_extra: &str,
+    tg_extra: &str,
+    calls: Vec<(&'static str, Value)>,
+    text: &'static str,
+) -> (Arc<Bridge>, MockServer, MockServer, MockServer) {
+    let ol = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ScriptedModel { calls, text })
+        .mount(&ol)
+        .await;
+    let extra = format!(
+        "{opencode_extra}\n[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\n{ollama_extra}\n",
+        ol.uri()
+    );
+    let (bridge, tg, oc, _fake) = setup_full(db, tg_extra, &extra).await;
+    bridge.startup_checks().await.unwrap();
+    (bridge, tg, oc, ol)
+}
+
+/// The cards (messages with buttons) the bot sent: (message id, text, button data).
+async fn cards_sent(tg: &MockServer) -> Vec<(i64, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (i, b) in bodies(tg, "/sendMessage").await.iter().enumerate() {
+        if let Some(rows) = b["reply_markup"]["inline_keyboard"].as_array() {
+            let data = rows
+                .iter()
+                .flat_map(|r| r.as_array().unwrap())
+                .map(|b| b["callback_data"].as_str().unwrap().to_string())
+                .collect();
+            out.push((1000 + i as i64, b["text"].as_str().unwrap().to_string(), data));
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn read_tools_answer_the_model_and_nothing_is_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t1.sqlite3"),
+        "tools = true",
+        "",
+        vec![("list_projects", json!({})), ("overview", json!({}))],
+        "You have two projects.",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "what projects do I have?"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("You have two projects."))
+    })
+    .await;
+    let reqs = chat_requests(&ol).await;
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 6, "a small fixed tool list");
+    let tool_msgs: Vec<_> = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(tool_msgs.len(), 2);
+    assert_eq!(tool_msgs[0]["tool_name"], "list_projects");
+    let projects = tool_msgs[0]["content"].as_str().unwrap();
+    assert!(
+        projects.contains("other") && !projects.contains("/srv"),
+        "names only, no folders: {projects}"
+    );
+    assert!(cards_sent(&tg).await.is_empty());
+    assert_eq!(bridge.pending_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn a_proposal_is_a_card_that_does_nothing_until_the_owner_taps_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t2.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "add a --verbose flag"}))],
+        "I've asked you to confirm.",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "add a verbose flag to the cli"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("I've asked you to confirm."))
+    })
+    .await;
+    assert_eq!(bridge.pending_count_for_test(), 0, "nothing is queued before the tap");
+    let cards = cards_sent(&tg).await;
+    assert_eq!(cards.len(), 1);
+    assert!(
+        cards[0].1.contains("add a --verbose flag"),
+        "the card shows the whole prompt: {}",
+        cards[0].1
+    );
+    assert_eq!(cards[0].2, ["c:q:0", "c:q:1"]);
+    // The model was told nothing has happened.
+    let second = chat_requests(&ol).await.remove(1).to_string();
+    assert!(second.contains("Nothing has happened yet"), "{second}");
+
+    bridge
+        .handle_update(tap(2, USER, USER, cards[0].0, "c:q:0"))
+        .await
+        .unwrap();
+    until(async || bridge.pending_count_for_test() == 1).await;
+    // A second tap on the same card does nothing more.
+    bridge
+        .handle_update(tap(3, USER, USER, cards[0].0, "c:q:0"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bridge.pending_count_for_test(), 1);
+    let edited = bodies(&tg, "/editMessageText").await;
+    assert!(
+        edited
+            .iter()
+            .any(|b| b["text"].as_str().unwrap().starts_with("✅ Sent to OpenCode"))
+    );
+}
+
+#[tokio::test]
+async fn cancel_discards_the_proposal_and_a_stranger_cannot_confirm_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tg_extra = "[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]";
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir.path().join("t3.sqlite3"),
+        "tools = true",
+        tg_extra,
+        vec![("ask_opencode", json!({"prompt": "do a thing"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "do a thing"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0).0;
+    // An admin tapping the owner's card is refused.
+    bridge.handle_update(tap(2, 777, 777, card, "c:q:0")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    bridge.handle_update(tap(3, USER, USER, card, "c:q:1")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    bridge.handle_update(tap(4, USER, USER, card, "c:q:0")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        bridge.pending_count_for_test(),
+        0,
+        "a cancelled card can't be confirmed afterwards"
+    );
+}
+
+#[tokio::test]
+async fn only_one_proposal_per_message_and_bad_arguments_make_no_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t4.sqlite3"),
+        "tools = true",
+        "",
+        vec![
+            ("switch_project", json!({"name": "nope"})),
+            ("start_session", json!({"prompt": "x".repeat(2000)})),
+            ("stop_work", json!({"all": true})),
+        ],
+        "done",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "go"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    let cards = cards_sent(&tg).await;
+    assert_eq!(cards.len(), 1, "only the valid stop proposal became a card");
+    assert!(cards[0].1.contains("every running turn"));
+    let second = chat_requests(&ol).await.remove(1).to_string();
+    assert!(
+        second.contains("There is no project") && second.contains("too long"),
+        "{second}"
+    );
+}
+
+#[tokio::test]
+async fn switching_project_and_stopping_run_the_commands_only_after_the_tap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _ol) = tools_setup(
+        &dir.path().join("t5.sqlite3"),
+        "tools = true",
+        "",
+        vec![("switch_project", json!({"name": "OTHER"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "switch to other"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let before = created_session_count(&oc).await;
+    let card = cards_sent(&tg).await.remove(0);
+    assert!(card.1.contains("switch the project to other"), "{}", card.1);
+    bridge.handle_update(tap(2, USER, USER, card.0, "c:q:0")).await.unwrap();
+    until(async || {
+        bodies(&tg, "/editMessageText")
+            .await
+            .iter()
+            .any(|b| b["text"].as_str().unwrap().contains("other"))
+    })
+    .await;
+    assert!(created_session_count(&oc).await >= before);
+    let s = Store::open(&dir.path().join("t5.sqlite3")).unwrap();
+    assert_eq!(s.get(store::KEY_PROJECT).unwrap().as_deref(), Some("/srv/other"));
+}
+
+async fn created_session_count(oc: &MockServer) -> usize {
+    oc.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/session")
+        .count()
+}
+
+#[tokio::test]
+async fn tools_are_off_by_default_and_never_offered_in_groups_or_to_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    // Off unless asked for.
+    let (bridge, tg, _oc, ol) = tools_setup(&dir.path().join("t6.sqlite3"), "", "", vec![], "hi").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    until(async || !sent_texts(&tg).await.is_empty()).await;
+    assert!(chat_requests(&ol).await[0].get("tools").is_none());
+
+    // On, but not in a group and not for an admin who chats too.
+    let group = -100;
+    let tg_extra = format!(
+        "allowed_chat_ids = [{group}]\n[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]"
+    );
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t7.sqlite3"),
+        "tools = true\nfor_admins = true",
+        &tg_extra,
+        vec![],
+        "hi",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, group, "supergroup", "@example_bot hello group"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, 777, 777, "private", "hello admin"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.len() == 2).await;
+    for r in chat_requests(&ol).await {
+        assert!(r.get("tools").is_none(), "{r}");
+        assert!(!r.to_string().contains("confirmation button"));
+    }
+}
+
+#[tokio::test]
+async fn cards_name_the_mode_and_a_hidden_character_makes_no_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t8.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests\u{e0041}"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    assert!(
+        cards_sent(&tg).await.is_empty(),
+        "no card for a prompt with invisible text"
+    );
+    assert!(chat_requests(&ol).await[1].to_string().contains("invisible characters"));
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir2.path().join("t9.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    assert!(cards_sent(&tg).await[0].1.contains("Mode: 📝 plan (read-only)"));
+}
+
+#[tokio::test]
+async fn a_start_session_card_says_build_and_is_only_valid_in_its_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _ol) = tools_setup_with(
+        &dir.path().join("t10.sqlite3"),
+        "owner_starts_in_build = true",
+        "tools = true",
+        "",
+        vec![("start_session", json!({"prompt": "refactor the parser"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0);
+    assert!(card.1.contains("Mode: 🔨 build"), "{}", card.1);
+    assert!(card.1.contains("Project: p"), "{}", card.1);
+    // The owner moves to another project, then taps the old card: nothing is started anywhere.
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/project other"))
+        .await
+        .unwrap();
+    let before = created_session_count(&oc).await;
+    bridge.handle_update(tap(3, USER, USER, card.0, "c:q:0")).await.unwrap();
+    until(async || {
+        bodies(&tg, "/editMessageText")
+            .await
+            .iter()
+            .any(|b| b["text"].as_str().unwrap().contains("no longer the current one"))
+    })
+    .await;
+    assert_eq!(created_session_count(&oc).await, before);
+    assert_eq!(bridge.pending_count_for_test(), 0);
+}

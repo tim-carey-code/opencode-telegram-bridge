@@ -131,6 +131,7 @@ fn admin_help(owner: &str, project: &str, build: bool) -> String {
 
 mod cards;
 mod chat;
+mod chat_tools;
 mod close;
 mod commands;
 mod media;
@@ -904,12 +905,13 @@ impl Bridge {
                 .as_deref()
                 .is_some_and(|d| d.starts_with("c:j:") || d.starts_with("c:s:"))
             {
-                self.handle_callback(cq).await;
+                self.handle_callback(cq, update.update_id).await;
                 return Ok(());
             }
             // Others run off the poll loop, so a slow tap never holds up other messages.
             let this = Arc::clone(self);
-            tokio::spawn(async move { this.handle_callback(cq).await });
+            let update_id = update.update_id;
+            tokio::spawn(async move { this.handle_callback(cq, update_id).await });
             return Ok(());
         }
         let Some(msg) = update.message else { return Ok(()) };
