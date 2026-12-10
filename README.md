@@ -340,6 +340,10 @@ credential files other users can read, the OpenCode service, password and agent,
 tools (`opencode`, `gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
 anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
 
+If your credentials are encrypted for the service (`credentials/*.cred` used with `LoadCredentialEncrypted=`), only
+the service can read them, so doctor run from a terminal can't check Telegram or OpenCode. It says so (as a warning,
+not a failure) and prints the `systemd-run --user ...` command that runs doctor with the service's credentials.
+
 ### Watch dashboard
 
 ```sh

@@ -51,6 +51,49 @@ fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -
     }
 }
 
+/// When doctor runs outside the service (no `$CREDENTIALS_DIRECTORY`) and the bot token sits next to the config as a
+/// systemd-encrypted `.cred` file (`LoadCredentialEncrypted=`), only the service can read it. Returns the command that
+/// runs doctor with the same credentials, built from the `.cred` files that exist.
+fn sealed_credentials_command(config: &Path, env: &dyn CredentialSource) -> Option<String> {
+    use crate::config::{BOT_TOKEN_CREDENTIAL, OPENCODE_PASSWORD_CREDENTIAL};
+    if env.env("CREDENTIALS_DIRECTORY").is_some_and(|d| !d.is_empty()) {
+        return None;
+    }
+    let dir = config.parent()?.join("credentials");
+    let token = dir.join(format!("{BOT_TOKEN_CREDENTIAL}.cred"));
+    if !token.is_file() {
+        return None;
+    }
+    let mut cmd = String::from("systemd-run --user --pipe --wait --collect --quiet -E PATH=\"$PATH\"");
+    for name in [BOT_TOKEN_CREDENTIAL, OPENCODE_PASSWORD_CREDENTIAL] {
+        let file = dir.join(format!("{name}.cred"));
+        if file.is_file() {
+            let _ = write!(
+                cmd,
+                " -p {}",
+                sh_quote(&format!("LoadCredentialEncrypted={name}:{}", file.display()))
+            );
+        }
+    }
+    let exe = std::env::current_exe().map_or_else(|_| "opencode-telegram".to_string(), |p| p.display().to_string());
+    let _ = write!(
+        cmd,
+        " {} doctor --config {}",
+        sh_quote(&exe),
+        sh_quote(&config.display().to_string())
+    );
+    Some(cmd)
+}
+
+/// Single-quote `s` for a POSIX shell unless it is plainly safe.
+fn sh_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:=+@,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// True when nothing failed (warnings are fine).
 pub fn healthy(findings: &[Finding]) -> bool {
     findings.iter().all(|f| f.level != Level::Fail)
@@ -111,10 +154,23 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
             return out;
         }
     };
+    let sealed = sealed_credentials_command(path, env);
     let have_token = match Config::load(path, env) {
         Ok(_) => {
             out.push(ok("bot token", "found (not shown)"));
             true
+        }
+        Err(_) if sealed.is_some() => {
+            out.push(warn(
+                "bot token",
+                "encrypted for the systemd service (credentials/telegram-bot-token.cred), so only the service can \
+                 read it; Telegram and OpenCode were not checked",
+                format!(
+                    "to check them with the service's credentials, run: {}",
+                    sealed.as_deref().unwrap_or_default()
+                ),
+            ));
+            false
         }
         Err(e) => {
             out.push(fail(
@@ -133,7 +189,7 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
         let cfg = Config::load(path, env).unwrap_or(cfg);
         out.extend(telegram_checks(&cfg).await);
         out.extend(opencode_checks(&cfg).await);
-    } else {
+    } else if sealed.is_none() {
         out.extend(opencode_checks(&cfg).await);
     }
     out
@@ -607,6 +663,66 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(by_name(&f, "credential files").level, Level::Warn);
         assert!(f.iter().all(|x| x.name != "Telegram bot"));
+    }
+
+    /// Outside the service, credentials encrypted for it (`*.cred`) are a hint with the command, not a failure.
+    #[tokio::test]
+    async fn credentials_encrypted_for_the_service_point_to_the_command_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let creds = dir.path().join("credentials");
+        std::fs::create_dir(&creds).unwrap();
+        for f in ["telegram-bot-token.cred", "opencode-password.cred"] {
+            std::fs::write(creds.join(f), "sealed").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(creds.join(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[telegram]\nallowed_user_id = 5\n[opencode]\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                proj.display(),
+                dir.path().join("q.sqlite3").display()
+            ),
+        )
+        .unwrap();
+        let f = diagnose(&cfg, &Env(vec![("PATH", String::new())])).await;
+        let token = by_name(&f, "bot token");
+        assert_eq!(token.level, Level::Warn, "{f:?}");
+        let fix = token.fix.clone().unwrap();
+        assert!(fix.contains("systemd-run --user --pipe --wait"), "{fix}");
+        assert!(
+            fix.contains(&format!(
+                "LoadCredentialEncrypted=telegram-bot-token:{}",
+                creds.join("telegram-bot-token.cred").display()
+            )),
+            "{fix}"
+        );
+        assert!(fix.contains("LoadCredentialEncrypted=opencode-password:"), "{fix}");
+        assert!(fix.contains(&format!("doctor --config {}", cfg.display())), "{fix}");
+        assert!(
+            f.iter().all(|x| x.name != "OpenCode"),
+            "OpenCode isn't checked without its password: {f:?}"
+        );
+        assert!(healthy(&f), "{f:?}");
+
+        // Inside the service the credential directory is set, so a missing token is a real failure again.
+        let inside = Env(vec![
+            ("PATH", String::new()),
+            ("CREDENTIALS_DIRECTORY", dir.path().join("none").display().to_string()),
+        ]);
+        assert_eq!(by_name(&diagnose(&cfg, &inside).await, "bot token").level, Level::Fail);
+    }
+
+    #[test]
+    fn shell_quoting_leaves_plain_paths_and_quotes_the_rest() {
+        assert_eq!(sh_quote("/home/u/.config/x.cred"), "/home/u/.config/x.cred");
+        assert_eq!(sh_quote("/home/my dir/it's"), "'/home/my dir/it'\\''s'");
     }
 
     #[cfg(unix)]
