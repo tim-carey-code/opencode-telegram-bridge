@@ -20,7 +20,7 @@ starts read-only (plan mode), and you can run several sessions side by side.
 
 | Input | Behaviour |
 | --- | --- |
-| `/ask <prompt>` | Same as plain text; the reliable way to prompt the bot in a group. |
+| `/ask <prompt>` (or `/code`) | Same as plain text; the reliable way to prompt the bot in a group. With the [local chat model](#local-chat-model) on, it is the way to send a prompt to OpenCode. |
 | Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
 | Photo or file | Sent to the session with its caption as the prompt (see [Photos and files](#photos-and-files)). An album becomes one prompt. |
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
@@ -96,6 +96,40 @@ How files reach the session:
 - Files are sent to the model provider, and **OpenCode keeps its own copy of every file in the session's history,
   with no expiry**, like any prompt. The bridge deletes only its own copy, 7 days after the prompt ends; until then
   `/retry` sends the same files again. To remove a file from OpenCode, delete the session there (closing it from `/sessions` only archives it).
+
+## Local chat model
+
+Optionally, plain conversation can go to a small model running on your own machine with [Ollama](https://ollama.com),
+so everyday questions don't use your OpenCode plans, while coding, planning and building keep going through OpenCode.
+It is off unless you set it up:
+
+```sh
+ollama pull qwen3:4b-instruct-2507-q4_K_M
+```
+
+```toml
+[ollama]
+enabled = true
+model = "qwen3:4b-instruct-2507-q4_K_M"
+```
+
+**The routing rule is one line:** with the chat model on, a plain message (no `/command`) chats with it, and
+everything that works with OpenCode is explicit: `/ask <prompt>` (or `/code`), any other command (`/spawn`, `/mode`,
+`/schedule`, …), a reply to one of OpenCode's answers (which continues that session), or a photo or file. There is no
+guessing from the wording of a message, so it is always clear where a message went. With the model off, nothing changes:
+plain text is a prompt for OpenCode.
+
+- The chat model has **no tools** and sees no files, projects, sessions or credentials. Each request holds the
+  built-in system prompt, that person's last `history_turns` question-and-answer pairs in that chat, and the new
+  message. History is kept in memory only (per person and chat), is cut to fit `context_tokens`, and is forgotten on a
+  restart or `/new`.
+- If Ollama is down or doesn't have the model, you are told so, and the message is **not** sent to OpenCode instead.
+  `doctor` checks that Ollama is reachable and has the model; the bridge also logs it at startup.
+- The owner chats by default. Admins keep sending plain messages to OpenCode in their project unless you set
+  `for_admins = true` (then they use `/ask` for their project). The URL must be a loopback address.
+- Replies are produced by a small model and can be wrong; it is told to say so rather than pretend to act.
+- Settings: `url` (default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
+  (1024), `context_tokens` (8192), `system_prompt` (extra instructions), `for_admins` (false).
 
 ## Silence alert
 

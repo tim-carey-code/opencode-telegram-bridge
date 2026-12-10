@@ -7,6 +7,7 @@ mod dashboard;
 mod doctor;
 mod github;
 mod markdown;
+mod ollama;
 mod opencode;
 mod schedule;
 mod setup;

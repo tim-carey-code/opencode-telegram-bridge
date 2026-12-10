@@ -58,6 +58,66 @@ struct FileConfig {
     storage: StorageFile,
     #[serde(default)]
     digest: DigestFile,
+    #[serde(default)]
+    ollama: OllamaFile,
+}
+
+/// `[ollama]`: the local chat model that answers plain messages. Off unless `enabled = true`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OllamaFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default = "default_ollama_url")]
+    url: String,
+    /// The model's name as `ollama list` shows it. Required when enabled.
+    model: Option<String>,
+    /// Extra instructions added after the built-in system prompt.
+    system_prompt: Option<String>,
+    /// Question-and-answer pairs remembered per person and chat; 0 remembers nothing.
+    #[serde(default = "default_ollama_history")]
+    history_turns: usize,
+    #[serde(default = "default_ollama_timeout")]
+    timeout_secs: u64,
+    #[serde(default = "default_ollama_reply_tokens")]
+    max_reply_tokens: u32,
+    #[serde(default = "default_ollama_context")]
+    context_tokens: u32,
+    /// Let admins chat too. Off: an admin's plain messages keep going to OpenCode in their project.
+    #[serde(default)]
+    for_admins: bool,
+}
+
+impl Default for OllamaFile {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: default_ollama_url(),
+            model: None,
+            system_prompt: None,
+            history_turns: default_ollama_history(),
+            timeout_secs: default_ollama_timeout(),
+            max_reply_tokens: default_ollama_reply_tokens(),
+            context_tokens: default_ollama_context(),
+            for_admins: false,
+        }
+    }
+}
+
+fn default_ollama_url() -> String {
+    "http://127.0.0.1:11434".into()
+}
+fn default_ollama_history() -> usize {
+    10
+}
+fn default_ollama_timeout() -> u64 {
+    120
+}
+fn default_ollama_reply_tokens() -> u32 {
+    1024
+}
+fn default_ollama_context() -> u32 {
+    8192
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -370,6 +430,21 @@ pub struct Config {
     pub database: PathBuf,
     /// Minute of the UTC day at which the owner gets the morning digest; none when it is off.
     pub digest_minute_utc: Option<u32>,
+    /// The local chat model for plain messages; none when `[ollama]` is off.
+    pub ollama: Option<OllamaConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OllamaConfig {
+    /// Loopback URL of the Ollama server, without a trailing slash.
+    pub url: String,
+    pub model: String,
+    pub system_prompt: Option<String>,
+    pub history_turns: usize,
+    pub timeout_secs: u64,
+    pub max_reply_tokens: u32,
+    pub context_tokens: u32,
+    pub for_admins: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -517,10 +592,10 @@ fn resolve_secret(
     Ok(None)
 }
 
-fn check_loopback(url: &str) -> Result<()> {
-    let parsed = url::Url::parse(url).with_context(|| format!("opencode.url {url:?} is not a valid URL"))?;
+fn check_loopback(key: &str, url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url).with_context(|| format!("{key} {url:?} is not a valid URL"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        bail!("opencode.url must use http or https");
+        bail!("{key} must use http or https");
     }
     let loopback = match parsed.host() {
         Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
@@ -530,7 +605,7 @@ fn check_loopback(url: &str) -> Result<()> {
     };
     if !loopback {
         bail!(
-            "opencode.url must point at a loopback address (127.0.0.1, ::1 or localhost); the bridge only talks to a local OpenCode service"
+            "{key} must point at a loopback address (127.0.0.1, ::1 or localhost); the bridge only talks to services on this machine"
         );
     }
     Ok(())
@@ -573,7 +648,8 @@ impl Config {
         if !(1..=50).contains(&file.telegram.poll_timeout_secs) {
             bail!("telegram.poll_timeout_secs must be between 1 and 50");
         }
-        check_loopback(&file.opencode.url)?;
+        check_loopback("opencode.url", &file.opencode.url)?;
+        let ollama = ollama_config(file.ollama)?;
 
         let project_dir = expand_home(&file.opencode.project_dir, env);
         if !project_dir.is_absolute() {
@@ -863,8 +939,47 @@ impl Config {
             },
             database,
             digest_minute_utc: digest_minute_utc(&file.digest)?,
+            ollama,
         })
     }
+}
+
+fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
+    if !f.enabled {
+        return Ok(None);
+    }
+    check_loopback("ollama.url", &f.url)?;
+    let model = f.model.as_deref().map(str::trim).unwrap_or_default().to_string();
+    if model.is_empty() || model.chars().count() > 100 || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!(
+            "ollama.model is required when the chat model is enabled (a name as `ollama list` shows it, e.g. \"qwen3:4b\")"
+        );
+    }
+    if f.system_prompt.as_deref().is_some_and(|p| p.chars().count() > 2000) {
+        bail!("ollama.system_prompt must be at most 2000 characters");
+    }
+    if f.history_turns > 30 {
+        bail!("ollama.history_turns must be between 0 and 30");
+    }
+    if !(5..=600).contains(&f.timeout_secs) {
+        bail!("ollama.timeout_secs must be between 5 and 600");
+    }
+    if !(16..=4096).contains(&f.max_reply_tokens) {
+        bail!("ollama.max_reply_tokens must be between 16 and 4096");
+    }
+    if !(1024..=32768).contains(&f.context_tokens) || f.context_tokens < f.max_reply_tokens * 2 {
+        bail!("ollama.context_tokens must be between 1024 and 32768 and at least twice max_reply_tokens");
+    }
+    Ok(Some(OllamaConfig {
+        url: f.url.trim_end_matches('/').to_string(),
+        model,
+        system_prompt: f.system_prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+        history_turns: f.history_turns,
+        timeout_secs: f.timeout_secs,
+        max_reply_tokens: f.max_reply_tokens,
+        context_tokens: f.context_tokens,
+        for_admins: f.for_admins,
+    }))
 }
 
 fn digest_minute_utc(d: &DigestFile) -> Result<Option<u32>> {
@@ -1118,6 +1233,50 @@ mod tests {
         assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
         let text = MINIMAL.replace("42", "0");
         assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
+    }
+
+    #[test]
+    fn the_chat_model_is_off_by_default_and_needs_a_model_when_on() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        assert!(Config::parse(MINIMAL, &e).unwrap().ollama.is_none());
+        let off = format!("{MINIMAL}\n[ollama]\nmodel = \"m\"\n");
+        assert!(
+            Config::parse(&off, &e).unwrap().ollama.is_none(),
+            "enabled = false stays off"
+        );
+        let no_model = format!("{MINIMAL}\n[ollama]\nenabled = true\n");
+        let err = Config::parse(&no_model, &e).unwrap_err().to_string();
+        assert!(err.contains("ollama.model"), "{err}");
+        let on = format!("{MINIMAL}\n[ollama]\nenabled = true\nmodel = \"qwen3:4b\"\n");
+        let o = Config::parse(&on, &e).unwrap().ollama.unwrap();
+        assert_eq!(o.url, "http://127.0.0.1:11434");
+        assert_eq!(
+            (o.model.as_str(), o.history_turns, o.for_admins),
+            ("qwen3:4b", 10, false)
+        );
+    }
+
+    #[test]
+    fn the_chat_model_must_be_on_this_machine_and_its_limits_sane() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let with = |lines: &str| format!("{MINIMAL}\n[ollama]\nenabled = true\nmodel = \"m\"\n{lines}\n");
+        let err = Config::parse(&with("url = \"http://192.168.1.5:11434\""), &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ollama.url") && err.contains("loopback"), "{err}");
+        assert!(Config::parse(&with("url = \"http://localhost:11434/\""), &e).is_ok());
+        for bad in [
+            "history_turns = 31",
+            "timeout_secs = 1",
+            "max_reply_tokens = 5000",
+            "context_tokens = 512",
+            "max_reply_tokens = 4096\ncontext_tokens = 4096",
+            "bogus = 1",
+        ] {
+            assert!(Config::parse(&with(bad), &e).is_err(), "{bad}");
+        }
+        let bad_model = format!("{MINIMAL}\n[ollama]\nenabled = true\nmodel = \"two words\"\n");
+        assert!(Config::parse(&bad_model, &e).is_err());
     }
 
     #[test]
