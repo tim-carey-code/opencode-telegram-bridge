@@ -90,7 +90,7 @@ there), so give each person their own, ones you can cap and revoke, never your m
     ([open request](https://github.com/anthropics/claude-code/issues/57400)), and it lasts a year. Removing their
     container stops the bot using it, but a copy their agent made would keep working.
 
-  The safer choice is an API key with a spending limit, which you can revoke at any time (`--secret`, below).
+  The safer choice is an API key with a spending limit, which you can revoke at any time (`--key-from`, below).
 - **GitHub**, so their agent can push branches and open pull requests: on github.com go to Settings > Developer
   settings > Personal access tokens > Fine-grained tokens. Create one with these settings:
   - **Resource owner:** you.
@@ -99,7 +99,7 @@ there), so give each person their own, ones you can cap and revoke, never your m
 
   Set an expiry date. Protect `main` with a ruleset that requires a pull request, so the token can't push to it.
 - **Other providers** (OpenAI, OpenRouter...): make a key just for them with a spending limit, save it in a file,
-  and pass it with the `--secret` option: the variable's name (such as `OPENAI_API_KEY`), `=`, and the file's path.
+  and pass it with the `--key-from` option: the variable's name (such as `OPENAI_API_KEY`), `=`, and the file's path.
 
 ## 4. Give them a container
 

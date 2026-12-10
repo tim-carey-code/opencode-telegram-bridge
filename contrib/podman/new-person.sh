@@ -25,7 +25,7 @@ Usage: new-person.sh --name NAME --telegram-id ID [options]
   --port PORT            loopback port for their OpenCode (default: the first free one from 4101)
   --claude-token-file F  file holding a Claude token for them (from `claude setup-token`); asked for if not given
   --github-token-file F  file holding a GitHub token limited to their repository; asked for if not given
-  --secret NAME=FILE     any other variable their OpenCode needs (such as OPENAI_API_KEY), read from FILE (repeatable)
+  --key-from VAR=FILE    another variable their OpenCode needs (such as OPENAI_API_KEY), its value read from FILE (repeatable)
   --git-name NAME        name on their commits
   --git-email EMAIL      email on their commits
   --memory SIZE          memory limit (default 4g)
@@ -49,7 +49,7 @@ while (($#)); do
         --port) port="${2:?}"; shift 2 ;;
         --claude-token-file) claude_file="${2:?}"; shift 2 ;;
         --github-token-file) github_file="${2:?}"; shift 2 ;;
-        --secret) extra_secrets+=("${2:?}"); shift 2 ;;
+        --key-from) extra_secrets+=("${2:?}"); shift 2 ;;
         --git-name) git_name="${2:?}"; shift 2 ;;
         --git-email) git_email="${2:?}"; shift 2 ;;
         --memory) memory="${2:?}"; shift 2 ;;
@@ -189,9 +189,9 @@ github_token="$(value_from "$github_file" "GitHub token for $name (limited to th
 for pair in "${extra_secrets[@]}"; do
     var="${pair%%=*}"
     file="${pair#*=}"
-    [[ "$var" =~ ^[A-Z][A-Z0-9_]{0,63}$ && "$pair" == *=* ]] || die "--secret: NAME=FILE, NAME in capitals"
+    [[ "$var" =~ ^[A-Z][A-Z0-9_]{0,63}$ && "$pair" == *=* ]] || die "--key-from: VAR=FILE, VAR in capitals"
     case "$var" in
-        OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|HOME|PATH|LD_*) die "--secret: $var can't be set this way" ;;
+        OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|HOME|PATH|LD_*) die "--key-from: $var can't be set this way" ;;
     esac
     put_secret "$container-env-$var" "$(value_from "$file" "")"
 done
