@@ -3993,6 +3993,17 @@ async fn tools_setup(
     calls: Vec<(&'static str, Value)>,
     text: &'static str,
 ) -> (Arc<Bridge>, MockServer, MockServer, MockServer) {
+    tools_setup_with(db, "", ollama_extra, tg_extra, calls, text).await
+}
+
+async fn tools_setup_with(
+    db: &std::path::Path,
+    opencode_extra: &str,
+    ollama_extra: &str,
+    tg_extra: &str,
+    calls: Vec<(&'static str, Value)>,
+    text: &'static str,
+) -> (Arc<Bridge>, MockServer, MockServer, MockServer) {
     let ol = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/chat"))
@@ -4000,7 +4011,7 @@ async fn tools_setup(
         .mount(&ol)
         .await;
     let extra = format!(
-        "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\n{ollama_extra}\n",
+        "{opencode_extra}\n[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\n{ollama_extra}\n",
         ol.uri()
     );
     let (bridge, tg, oc, _fake) = setup_full(db, tg_extra, &extra).await;
@@ -4264,4 +4275,81 @@ async fn tools_are_off_by_default_and_never_offered_in_groups_or_to_admins() {
         assert!(r.get("tools").is_none(), "{r}");
         assert!(!r.to_string().contains("confirmation button"));
     }
+}
+
+#[tokio::test]
+async fn cards_name_the_mode_and_a_hidden_character_makes_no_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = tools_setup(
+        &dir.path().join("t8.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests\u{e0041}"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    assert!(
+        cards_sent(&tg).await.is_empty(),
+        "no card for a prompt with invisible text"
+    );
+    assert!(chat_requests(&ol).await[1].to_string().contains("invisible characters"));
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _ol) = tools_setup(
+        &dir2.path().join("t9.sqlite3"),
+        "tools = true",
+        "",
+        vec![("ask_opencode", json!({"prompt": "run the tests"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    assert!(cards_sent(&tg).await[0].1.contains("Mode: 📝 plan (read-only)"));
+}
+
+#[tokio::test]
+async fn a_start_session_card_says_build_and_is_only_valid_in_its_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _ol) = tools_setup_with(
+        &dir.path().join("t10.sqlite3"),
+        "owner_starts_in_build = true",
+        "tools = true",
+        "",
+        vec![("start_session", json!({"prompt": "refactor the parser"}))],
+        "ok",
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "x"))
+        .await
+        .unwrap();
+    until(async || !cards_sent(&tg).await.is_empty()).await;
+    let card = cards_sent(&tg).await.remove(0);
+    assert!(card.1.contains("Mode: 🔨 build"), "{}", card.1);
+    assert!(card.1.contains("Project: p"), "{}", card.1);
+    // The owner moves to another project, then taps the old card: nothing is started anywhere.
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/project other"))
+        .await
+        .unwrap();
+    let before = created_session_count(&oc).await;
+    bridge.handle_update(tap(3, USER, USER, card.0, "c:q:0")).await.unwrap();
+    until(async || {
+        bodies(&tg, "/editMessageText")
+            .await
+            .iter()
+            .any(|b| b["text"].as_str().unwrap().contains("no longer the current one"))
+    })
+    .await;
+    assert_eq!(created_session_count(&oc).await, before);
+    assert_eq!(bridge.pending_count_for_test(), 0);
 }

@@ -92,7 +92,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   **Chat tools (`[ollama] tools = true`)** are offered only to the owner in their private chat (never a group or an admin;
   `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
   others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
-  the validated action (a prompt of at most 1500 characters, shown whole; a project must be a configured one), one per message,
+  the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
   and only the owner's tap runs it, once (`store.claim`), through the same code as `/ask`, `/spawn`, `/stop` and `/project`.
   Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
   that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
