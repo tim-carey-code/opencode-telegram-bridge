@@ -158,6 +158,10 @@ struct TelegramFile {
     /// Group chats (negative IDs) where the allowed user may also use the bot.
     #[serde(default)]
     allowed_chat_ids: Vec<i64>,
+    /// Which configured project a group is about (`"-100123" = "myproject"`): where the owner's chat assistant may
+    /// dispatch read-only work asked for in that group. A group without an entry gets no dispatch.
+    #[serde(default)]
+    group_projects: std::collections::BTreeMap<String, String>,
     /// The people who may use the bot: one owner, plus admins limited to one project each.
     #[serde(default)]
     users: Vec<UserFile>,
@@ -483,6 +487,9 @@ pub struct TelegramConfig {
     /// The owner: full control.
     pub allowed_user_id: i64,
     pub allowed_chat_ids: Vec<i64>,
+    /// Group chat ID and the name and folder of the project that group is about (see `group_projects` in the example
+    /// config). Only these groups get the chat assistant's dispatch tool.
+    pub group_projects: Vec<(i64, String, PathBuf)>,
     /// Guests: their own queue and sessions in one fixed project, no admin commands.
     pub guests: Vec<Guest>,
     pub api_base: String,
@@ -714,6 +721,20 @@ impl Config {
             }
         }
 
+        let mut group_projects = Vec::new();
+        for (id, name) in &file.telegram.group_projects {
+            let Ok(id) = id.trim().parse::<i64>() else {
+                bail!("telegram.group_projects: {id:?} is not a chat ID");
+            };
+            if id >= 0 || !file.telegram.allowed_chat_ids.contains(&id) {
+                bail!("telegram.group_projects: {id} must be a group listed in telegram.allowed_chat_ids");
+            }
+            let Some((n, dir)) = projects.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
+                bail!("telegram.group_projects: no project named {name:?}");
+            };
+            group_projects.push((id, n.clone(), dir.clone()));
+        }
+
         let mut pr_base = Vec::new();
         for (name, branch) in &file.opencode.pr_base {
             let Some((_, dir)) = projects.iter().find(|(n, _)| n == name) else {
@@ -932,6 +953,7 @@ impl Config {
                 token,
                 allowed_user_id: owner,
                 allowed_chat_ids: file.telegram.allowed_chat_ids,
+                group_projects,
                 guests,
                 api_base: file.telegram.api_base.trim_end_matches('/').to_string(),
                 poll_timeout_secs: file.telegram.poll_timeout_secs,
@@ -1448,6 +1470,31 @@ mod tests {
             cfg.opencode.projects,
             vec![("project".to_string(), PathBuf::from("/srv/project"))]
         );
+    }
+
+    #[test]
+    fn a_group_can_be_tied_to_a_configured_project() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let with = |g: &str| {
+            MINIMAL.replace(
+                "allowed_user_id = 42",
+                &format!("allowed_user_id = 42\nallowed_chat_ids = [-1001234]\ngroup_projects = {{ {g} }}"),
+            )
+        };
+        let ok = Config::parse(&with("\"-1001234\" = \"Project\""), &e).unwrap();
+        assert_eq!(
+            ok.telegram.group_projects,
+            vec![(-1001234, "project".to_string(), PathBuf::from("/srv/project"))]
+        );
+        assert!(Config::parse(MINIMAL, &e).unwrap().telegram.group_projects.is_empty());
+        for (bad, why) in [
+            ("\"-1001234\" = \"nope\"", "no project named"),
+            ("\"-999\" = \"project\"", "allowed_chat_ids"),
+            ("\"abc\" = \"project\"", "not a chat ID"),
+        ] {
+            let err = Config::parse(&with(bad), &e).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
     }
 
     #[test]

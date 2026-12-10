@@ -39,7 +39,8 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
 | `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[ollama]`); per person-and-chat in-memory history |
 | `src/bridge/activity.rs` | Recent commits, PRs and bot sessions of a configured project, fetched by the bridge for the owner's chat assistant (fixed `gh api` commands) |
-| `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[ollama] tools`): two read-only, four that only propose a confirm card (`Card::Tool`) |
+| `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[ollama] tools`): read-only ones, `dispatch`, and four that only propose a confirm card (`Card::Tool`) |
+| `src/bridge/dispatch.rs` | Auto-dispatch: the owner's read-only message to a new plan session, plus PR data the bridge reads with fixed `gh` commands |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
@@ -99,11 +100,30 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   so the tool rules below are unchanged. Sections of the prompt carry a random per-request code so text from tools or GitHub can't
   imitate them. Never switch this to a session-based call without redoing the lockdown. This backend sends the chat text and (for the
   owner) fetched project context to the model's provider: keep the README privacy note true.
-  **Chat tools (`[ollama] tools = true`)** are offered only to the owner in their private chat (never a group or an admin;
-  `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
+  **Chat tools (`[ollama] tools = true`)** are offered only to the owner: all in their private chat, only `dispatch` in an
+  allowed group that is tied to a project (`telegram.group_projects`), never to an admin (`tool_scope`; `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
   others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
   the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
   and only the owner's tap runs it, once (`store.claim`), through the same code as `/ask`, `/spawn`, `/stop` and `/project`.
+  **Auto-dispatch** (`bridge/dispatch.rs`, the `dispatch` tool): the one action that needs no tap, so it is only ever read-only.
+  The bridge creates a NEW session with `create_plan_session_with_id` (plan agent and plan rules whatever `owner_starts_in_build`
+  says; id `ses_telegram_dispatch_<update_id>`, so a redelivered update reuses it) and queues **the owner's own message text**,
+  never anything the model wrote (the tool takes no text); the owner's current session is untouched. Refused: not the owner,
+  empty or over 4000 characters, invisible Unicode, three dispatched prompts already pending (`MAX_PENDING`), one per message,
+  and never together with a card for the same message. When it names pull requests (numbers only after `pr`/`prs`/`pull request`
+  or a `#`, at most five) the bridge reads them with fixed `gh api repos/{owner}/{repo}/pulls/N` (facts, `/files`, diff) arguments (REST, so the author's
+  role is known; `gh pr view` has no such field) and appends them after the
+  owner's words as clipped, `reveal`ed (invisible characters written out), nonce-fenced data written by others. After a
+  dispatch the bridge's own ack is the whole reply (the model gets no more rounds). Scope (`chat_tools::Scope`, `tool_scope`):
+  the owner in the private chat gets every tool; the owner in an allowed group gets ONLY `dispatch`, and only if the group
+  has an entry in `telegram.group_projects` (config checks it is a listed group and a configured project): the work always runs in
+  THAT project, never the owner's private current project (a single global) and never one the model names (no `project` argument,
+  no overview, activity, project list or cards, no activity context, a group-specific prompt), PR data from authors without a
+  role in the repository is not passed on, so nothing private or stranger-written reaches an answer others read; admins and everyone
+  else get none. Links count only for the project's own repository (`resolve_links`). Every ack names the project. The cap is checked
+  again under `dispatch_lock` right before the enqueue (chats run side by side). The prompt is queued from the chat task, not the
+  poll loop (harmless: the session is always new). Never make a dispatched session build, never let the
+  model supply the dispatched text or project in a group, and keep every other action behind a card.
   **Recent activity** (`bridge/activity.rs`): when the owner's tools-enabled message names a configured project (matched
   loosely by letters and digits, names of 4+ characters) or asks what has been happening, the bridge itself runs fixed read-only
   commands in that project's folder (`gh api repos/{owner}/{repo}/commits` and `.../pulls`; `github::recent_*_with`) and reads the

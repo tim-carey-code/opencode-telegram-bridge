@@ -826,6 +826,39 @@ pub async fn recent_prs_with(bin: &str, top: &Path) -> Result<Vec<String>> {
     Ok(out.lines().take(8).map(str::to_string).collect())
 }
 
+/// `owner/name` of the repository behind `top`, as GitHub names it (read through `gh api`, fixed arguments).
+pub async fn repo_full_name_with(bin: &str, top: &Path) -> Result<String> {
+    let out = gh(bin, top, &["api", "repos/{owner}/{repo}", "--jq", ".full_name"]).await?;
+    Ok(out.trim().to_string())
+}
+
+/// What a reviewer needs of pull request `number`, read through the REST API with fixed arguments in the repository
+/// whose top folder is `top` (like [`recent_prs_with`], because `gh pr view` doesn't know who the author is to the
+/// repository): the facts as one JSON object (`number title state draft author association base head additions
+/// deletions changed_files body url files`) and the diff. Read-only. Everything in it is written by others (the
+/// author, and anyone who edited the description): callers clip, clean and fence it.
+pub async fn pr_for_review_with(bin: &str, top: &Path, number: u32) -> Result<(serde_json::Value, String)> {
+    let path = format!("repos/{{owner}}/{{repo}}/pulls/{number}");
+    let facts = gh(
+        bin,
+        top,
+        &[
+            "api",
+            &path,
+            "--jq",
+            r#"{number: .number, title: .title, state: (if .merged_at then "MERGED" else (.state | ascii_upcase) end), draft: .draft, author: (.user.login // "unknown"), association: (.author_association // "NONE"), base: .base.ref, head: .head.ref, additions: .additions, deletions: .deletions, changed_files: .changed_files, body: (.body // ""), url: .html_url}"#,
+        ],
+    )
+    .await?;
+    let mut view: serde_json::Value =
+        serde_json::from_str(&facts).map_err(|_| anyhow::anyhow!("gh gave no readable pull request"))?;
+    let files_path = format!("repos/{{owner}}/{{repo}}/pulls/{number}/files?per_page=100");
+    let files = gh(bin, top, &["api", &files_path, "--jq", ".[].filename"]).await?;
+    view["files"] = files.lines().take(100).map(str::to_string).collect::<Vec<_>>().into();
+    let diff = gh(bin, top, &["api", "-H", "Accept: application/vnd.github.diff", &path]).await?;
+    Ok((view, diff))
+}
+
 /// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
 pub async fn current_branch(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;

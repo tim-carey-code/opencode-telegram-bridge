@@ -135,6 +135,7 @@ mod chat;
 mod chat_tools;
 mod close;
 mod commands;
+mod dispatch;
 mod media;
 
 mod dash;
@@ -169,6 +170,8 @@ pub struct Bridge {
     chat: Option<chat::Chat>,
     /// Recent activity per project folder, reused for a minute (`activity`).
     activity_cache: activity::Cache,
+    /// Held while the cap on dispatched prompts is checked and one is queued, so two chats can't both pass it.
+    dispatch_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -435,6 +438,7 @@ impl Bridge {
             gh: std::sync::OnceLock::new(),
             chat,
             activity_cache: Default::default(),
+            dispatch_lock: Default::default(),
         }))
     }
 
@@ -1044,7 +1048,7 @@ impl Bridge {
                 None => None,
             };
             if routed.is_none() {
-                self.start_chat(who, chat, mid, prompt);
+                self.start_chat(who, chat, mid, update_id, prompt);
                 return Ok(());
             }
         }
@@ -1953,6 +1957,7 @@ mod tests {
             token: crate::config::Secret::new("1:a"),
             allowed_user_id: 42,
             allowed_chat_ids: groups.to_vec(),
+            group_projects: Vec::new(),
             guests: Vec::new(),
             api_base: String::new(),
             poll_timeout_secs: 30,

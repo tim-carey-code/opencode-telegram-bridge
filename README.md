@@ -127,8 +127,8 @@ plain text is a prompt for OpenCode.
   `doctor` checks that Ollama is reachable and has the model; the bridge also logs it at startup.
 - The owner chats by default. Admins keep sending plain messages to OpenCode in their project unless you set
   `for_admins = true` (then they use `/ask` for their project). The URL must be a loopback address.
-- **Assistant tools (`tools = true`, owner only).** In your private chat (never a group, never for admins) the chat
-  model is told it is your local project manager and gets seven small tools. Three only read: `overview` (the same
+- **Assistant tools (`tools = true`, owner only).** In your private chat (never for admins; groups below) the chat
+  model is told it is your project manager and gets eight small tools. Three only read: `overview` (the same
   sessions, queue and errors as `/dashboard`), `list_projects` (names, not folders) and `recent_activity` (a project's
   latest commits, pull requests and bot sessions, read through `gh` with fixed commands; needs `gh` logged in). You
   don't have to rely on the small model picking that tool: when your message names a project ("what's new in 4th n
@@ -141,6 +141,27 @@ plain text is a prompt for OpenCode.
   The model has no file, shell or git access, and what tools return is treated as untrusted text. So a wrong or
   tricked model can at worst put a card in front of you. Example: "have opencode add a --verbose flag" produces a card
   with that prompt; tap Confirm and it is queued as with `/ask`. Small models don't always pick the right tool; `/ask` always works.
+- **Auto-dispatch (`tools = true`).** When you ask for work that only needs *reading* ("review prs 429 430 431", "how
+  does the sfx loader work?"), the chat model calls `dispatch` and the bridge sends **your message, word for word**, to a
+  **new read-only (plan) OpenCode session**, then tells you what it did and in which project: `Sent to OpenCode (plan,
+  read-only) in myproject: review prs 429 430 431`. There is no confirmation tap, because a plan session can't edit files, run commands or push, whatever
+  your build settings are; a wrong guess by the model only costs a useless answer. The model never writes the prompt.
+  Reply to the answer to follow up in that session. Anything that could change something (edit, fix, build, push, stop,
+  switch project) still goes through `ask_opencode`/`start_session` and a Confirm card.
+  - A plan session has no shell, so when your message names pull requests (`pr 429`, `prs 1 2 3`, `#12`) the bridge
+    reads them itself through `gh api` with fixed commands (title, author, description, files and diff, clipped, at most
+    five) and appends them below your words as a fenced block marked as data written by others; invisible characters in
+    it are shown as `⟦U+XXXX⟧`. A pull request it can't read is listed as such. A link to a pull request counts only
+    when it points at the project's own repository.
+  - **In a group** the owner can dispatch too (the answer comes back to the group, as with `/ask`), but only in a group
+    you tied to a project with `telegram.group_projects = { "<chat id>" = "<project>" }`: the work runs in that
+    project, never in the one you last picked in your private chat, and the reply names it. The model gets only
+    `dispatch` there: no overview, project list, activity or confirm cards. A pull request whose author has no role in
+    the repository (a stranger's) is not passed on in a group; use `/ask` in your private chat for those. A group not
+    listed gets no dispatch at all. Admins and other members are unchanged.
+  - Limits: one dispatch per message, at most three dispatched jobs waiting or running at once (then you are told to
+    wait), messages over 4000 characters or with invisible characters are not dispatched (use `/ask`), and it uses the
+    normal queue. If the chat model is down you are told so and nothing is dispatched.
 - Replies are produced by a language model and can be wrong; it is told to say so rather than pretend to act.
 - **A bigger model through OpenCode (`backend = "opencode"`).** A 4B local model is weak at project context and tools.
   Set `backend = "opencode"` and `model = "provider/model"` (for example `zai-coding-plan/glm-5.3-flash`, a model
