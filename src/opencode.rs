@@ -695,6 +695,24 @@ impl Client {
         Ok(self.json::<R>(req, Self::SHORT).await?.interrupted)
     }
 
+    /// `POST /api/experimental/generate/text`: one stateless model call with `model`, nothing else. No session, no
+    /// tools, no project instructions and no history exist for it, so it can neither read nor change anything and
+    /// never touches a session's model. `prompt` is the whole input.
+    pub async fn generate_text(&self, model: &ModelRef, prompt: &str, timeout: Duration) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Data {
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct R {
+            data: Data,
+        }
+        let req = self
+            .request(reqwest::Method::POST, "/api/experimental/generate/text")
+            .json(&json!({ "prompt": prompt, "model": model_json(model) }));
+        Ok(self.json::<R>(req, timeout).await?.data.text)
+    }
+
     /// `POST /api/session/{id}/generate`: transient text from the session's context,
     /// without adding anything to its history.
     pub async fn generate(&self, session: &str, prompt: &str) -> Result<String, Error> {

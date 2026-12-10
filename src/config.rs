@@ -58,19 +58,26 @@ struct FileConfig {
     storage: StorageFile,
     #[serde(default)]
     digest: DigestFile,
-    #[serde(default)]
+    /// `[chat]` is accepted as another name for `[ollama]`.
+    #[serde(default, alias = "chat")]
     ollama: OllamaFile,
 }
 
-/// `[ollama]`: the local chat model that answers plain messages. Off unless `enabled = true`.
+/// `[ollama]` (or `[chat]`): the chat model that answers plain messages. Off unless `enabled = true`. It is a small
+/// local Ollama model (`backend = "ollama"`, the default) or a model OpenCode serves (`backend = "opencode"`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OllamaFile {
     #[serde(default)]
     enabled: bool,
+    /// `ollama` (default) or `opencode`.
+    #[serde(default = "default_backend")]
+    backend: String,
+    /// Ollama only: the server's loopback URL.
     #[serde(default = "default_ollama_url")]
     url: String,
-    /// The model's name as `ollama list` shows it. Required when enabled.
+    /// Ollama: the model's name as `ollama list` shows it. OpenCode: `provider/model`, e.g.
+    /// `zai-coding-plan/glm-5.3-flash`. Required when enabled.
     model: Option<String>,
     /// Extra instructions added after the built-in system prompt.
     system_prompt: Option<String>,
@@ -95,6 +102,7 @@ impl Default for OllamaFile {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: default_backend(),
             url: default_ollama_url(),
             model: None,
             system_prompt: None,
@@ -108,6 +116,9 @@ impl Default for OllamaFile {
     }
 }
 
+fn default_backend() -> String {
+    "ollama".into()
+}
 fn default_ollama_url() -> String {
     "http://127.0.0.1:11434".into()
 }
@@ -438,11 +449,24 @@ pub struct Config {
     pub ollama: Option<OllamaConfig>,
 }
 
+/// Who serves the chat model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatBackend {
+    /// A local Ollama server.
+    Ollama,
+    /// The OpenCode service, through its stateless text generation (no session, no tools).
+    OpenCode,
+}
+
 #[derive(Debug, Clone)]
 pub struct OllamaConfig {
-    /// Loopback URL of the Ollama server, without a trailing slash.
+    pub backend: ChatBackend,
+    /// Ollama: loopback URL of the server, without a trailing slash. Unused for OpenCode.
     pub url: String,
+    /// The model as configured: an Ollama name, or `provider/model` for OpenCode.
     pub model: String,
+    /// OpenCode: the model to call.
+    pub opencode_model: Option<ModelRef>,
     pub system_prompt: Option<String>,
     pub history_turns: usize,
     pub timeout_secs: u64,
@@ -954,22 +978,52 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
     if !f.enabled {
         return Ok(None);
     }
-    check_loopback("ollama.url", &f.url)?;
-    // Only a plain base URL: a path or query would break the request URLs, and a password would end up in `doctor`.
-    let parsed = url::Url::parse(&f.url)?;
-    if !matches!(parsed.path(), "" | "/")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        bail!("ollama.url must be just a scheme, host and port, like http://127.0.0.1:11434");
-    }
+    let backend = match f.backend.trim() {
+        "ollama" => ChatBackend::Ollama,
+        "opencode" => ChatBackend::OpenCode,
+        other => bail!("ollama.backend must be \"ollama\" or \"opencode\" (got {other:?})"),
+    };
     let model = f.model.as_deref().map(str::trim).unwrap_or_default().to_string();
-    if model.is_empty() || model.chars().count() > 100 || model.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        bail!(
-            "ollama.model is required when the chat model is enabled (a name as `ollama list` shows it, e.g. \"qwen3:4b\")"
-        );
+    let well_formed = !model.is_empty()
+        && model.chars().count() <= 100
+        && !model.chars().any(|c| c.is_control() || c.is_whitespace());
+    let mut opencode_model = None;
+    match backend {
+        ChatBackend::Ollama => {
+            check_loopback("ollama.url", &f.url)?;
+            // Only a plain base URL: a path or query would break the request URLs, and a password would end up in `doctor`.
+            let parsed = url::Url::parse(&f.url)?;
+            if !matches!(parsed.path(), "" | "/")
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                bail!("ollama.url must be just a scheme, host and port, like http://127.0.0.1:11434");
+            }
+            if !well_formed {
+                bail!(
+                    "ollama.model is required when the chat model is enabled (a name as `ollama list` shows it, e.g. \"qwen3:4b\")"
+                );
+            }
+        }
+        ChatBackend::OpenCode => {
+            // `provider/model`: the provider has no slash, the model id may.
+            let parsed = well_formed
+                .then(|| model.split_once('/'))
+                .flatten()
+                .filter(|(p, m)| !p.is_empty() && !m.is_empty());
+            let Some((provider, id)) = parsed else {
+                bail!(
+                    "ollama.model must be provider/model when ollama.backend is \"opencode\" (e.g. \"zai-coding-plan/glm-5.3-flash\")"
+                );
+            };
+            opencode_model = Some(ModelRef {
+                provider_id: provider.to_string(),
+                id: id.to_string(),
+                variant: None,
+            });
+        }
     }
     if f.system_prompt.as_deref().is_some_and(|p| p.chars().count() > 2000) {
         bail!("ollama.system_prompt must be at most 2000 characters");
@@ -987,8 +1041,10 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
         bail!("ollama.context_tokens must be between 1024 and 32768 and at least twice max_reply_tokens");
     }
     Ok(Some(OllamaConfig {
+        backend,
         url: f.url.trim_end_matches('/').to_string(),
         model,
+        opencode_model,
         system_prompt: f.system_prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
         history_turns: f.history_turns,
         timeout_secs: f.timeout_secs,
@@ -1250,6 +1306,50 @@ mod tests {
         assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
         let text = MINIMAL.replace("42", "0");
         assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
+    }
+
+    #[test]
+    fn the_chat_model_can_be_served_by_opencode_and_the_section_may_be_called_chat() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let section = |name: &str, lines: &str| format!("{MINIMAL}\n[{name}]\nenabled = true\n{lines}\n");
+        let on = section(
+            "chat",
+            "backend = \"opencode\"\nmodel = \"zai-coding-plan/glm-5.3-flash\"",
+        );
+        let o = Config::parse(&on, &e).unwrap().ollama.unwrap();
+        assert_eq!(o.backend, ChatBackend::OpenCode);
+        let m = o.opencode_model.unwrap();
+        assert_eq!(
+            (m.provider_id.as_str(), m.id.as_str()),
+            ("zai-coding-plan", "glm-5.3-flash")
+        );
+        // The URL belongs to Ollama only: a non-loopback one is no problem here and isn't used.
+        let other_url = section(
+            "ollama",
+            "backend = \"opencode\"\nmodel = \"p/m\"\nurl = \"http://example.com\"",
+        );
+        assert!(Config::parse(&other_url, &e).is_ok());
+        // The default stays Ollama, and a model without a provider, an unknown backend and spaces are refused.
+        let plain = section("ollama", "model = \"qwen3:4b\"");
+        assert_eq!(
+            Config::parse(&plain, &e).unwrap().ollama.unwrap().backend,
+            ChatBackend::Ollama
+        );
+        for bad in [
+            "model = \"glm\"",
+            "model = \"/m\"",
+            "model = \"p/\"",
+            "model = \"p/m x\"",
+        ] {
+            let err = Config::parse(&section("ollama", &format!("backend = \"opencode\"\n{bad}")), &e)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("provider/model"), "{bad}: {err}");
+        }
+        let err = Config::parse(&section("ollama", "backend = \"cloud\"\nmodel = \"m\""), &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ollama.backend"), "{err}");
     }
 
     #[test]

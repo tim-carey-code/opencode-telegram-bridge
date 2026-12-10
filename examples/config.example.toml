@@ -131,10 +131,11 @@ progress_after_secs = 10
 # (or /code), any other command, a reply to one of OpenCode's answers, or a photo or file. The chat model has no tools
 # and can't see files, projects or sessions. If Ollama is down you are told so; nothing falls back to OpenCode.
 # Pull the model first: `ollama pull qwen3:4b-instruct-2507-q4_K_M`
-# [ollama]
+# [ollama]                            # also accepted as [chat]
 # enabled = true
-# model = "qwen3:4b-instruct-2507-q4_K_M"
-# url = "http://127.0.0.1:11434"      # must be a loopback address
+# backend = "ollama"                  # or "opencode": a model OpenCode serves (below); its provider then sees the chat text
+# model = "qwen3:4b-instruct-2507-q4_K_M"   # for backend = "opencode": provider/model, e.g. "zai-coding-plan/glm-5.3-flash"
+# url = "http://127.0.0.1:11434"      # Ollama only; must be a loopback address
 # history_turns = 10                  # question-and-answer pairs remembered per person and chat (0 = none); kept in memory only
 # timeout_secs = 120
 # max_reply_tokens = 1024

@@ -421,7 +421,7 @@ impl Bridge {
         let chat = cfg
             .ollama
             .as_ref()
-            .map(|o| chat::Chat::new(o, &cfg.telegram.owner_name))
+            .map(|o| chat::Chat::new(o, &cfg.telegram.owner_name, &oc))
             .transpose()?;
         Ok(Arc::new(Self {
             cfg,

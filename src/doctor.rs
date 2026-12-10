@@ -139,10 +139,14 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
     out
 }
 
-/// The local chat model, when `[ollama]` is enabled. Only warnings: the bridge works without it (plain messages
-/// then say the model isn't answering), so a stopped Ollama never makes `doctor` fail.
+/// The chat model, when `[ollama]` is enabled (Ollama, or a model OpenCode serves). Only warnings: the bridge works
+/// without it (plain messages then say the model isn't answering), so a stopped Ollama never makes `doctor` fail.
 async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
+    use crate::config::ChatBackend;
     let Some(o) = &cfg.ollama else { return Vec::new() };
+    if o.backend == ChatBackend::OpenCode {
+        return vec![opencode_chat_check(cfg, o).await];
+    }
     let client = match ollama::Client::new(o) {
         Ok(c) => c,
         Err(e) => return vec![fail("Ollama", e.to_string(), "this is a bug; please report it")],
@@ -175,6 +179,44 @@ async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
             "check that ollama.url points at an Ollama server",
         ),
     }]
+}
+
+/// The chat model when OpenCode serves it (`ollama.backend = "opencode"`): listed among OpenCode's models.
+async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> Finding {
+    const NAME: &str = "OpenCode chat model";
+    let oc = match crate::opencode::Client::new(&cfg.opencode) {
+        Ok(c) => c,
+        Err(e) => return fail(NAME, e.to_string(), "this is a bug; please report it"),
+    };
+    let model = match crate::chat_model::ChatModel::new(o, &oc) {
+        Ok(m) => m,
+        Err(e) => return fail(NAME, e.to_string(), "this is a bug; please report it"),
+    };
+    let dir = cfg.opencode.project_dir.to_string_lossy().into_owned();
+    match model.missing(&dir).await {
+        Ok(None) => ok(
+            NAME,
+            format!(
+                "{} is available in OpenCode; plain messages chat with it (what you write to it, and project context for the owner, goes to its provider)",
+                o.model
+            ),
+        ),
+        Ok(Some(have)) => warn(
+            NAME,
+            format!(
+                "OpenCode has no model {:?} (it has {} models, e.g. {})",
+                o.model,
+                have.len(),
+                have.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            ),
+            "connect the model's provider in OpenCode (opencode providers login), or set ollama.model to provider/model of one it lists",
+        ),
+        Err(e) => warn(
+            NAME,
+            e.to_string(),
+            "start OpenCode; until then plain messages say the chat model isn't answering",
+        ),
+    }
 }
 
 fn project_checks(cfg: &Config) -> Vec<Finding> {

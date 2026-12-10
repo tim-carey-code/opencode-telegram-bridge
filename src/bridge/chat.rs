@@ -18,17 +18,23 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use super::{Bridge, Who, chat_tools};
+use crate::chat_model::ChatModel;
 use crate::config::OllamaConfig;
-use crate::ollama::{self, ChatMessage, Reply};
+use crate::ollama::{self, ChatMessage, Host, Reply};
 
-/// Ends every chat answer.
-const LABEL: &str = "_local chat model · /ask to work on it_";
+/// Ends every chat answer, so it is never mistaken for OpenCode's work.
+fn label(host: Host) -> &'static str {
+    match host {
+        Host::Ollama => "_local chat model · /ask to work on it_",
+        Host::OpenCode => "_chat model via OpenCode · /ask to work on it_",
+    }
+}
 
 /// How many messages from one person in one chat may wait for the model before further ones are turned away.
 const MAX_WAITING: usize = 3;
 
 pub(super) struct Chat {
-    client: ollama::Client,
+    client: ChatModel,
     cfg: OllamaConfig,
     /// A sample of the system prompt, used only to size the history budget (the date is filled in per request).
     system: String,
@@ -52,15 +58,23 @@ impl Drop for Waiting<'_> {
 }
 
 impl Chat {
-    pub(super) fn new(cfg: &OllamaConfig, owner_name: &str) -> anyhow::Result<Self> {
+    pub(super) fn new(cfg: &OllamaConfig, owner_name: &str, oc: &crate::opencode::Client) -> anyhow::Result<Self> {
         // Sized for the longer of the two prompts, since the budget only needs to be safe.
+        let client = ChatModel::new(cfg, oc)?;
+        let host = client.host();
         let system = if cfg.tools {
-            ollama::assistant_prompt(&cfg.model, "0000-00-00", owner_name, cfg.system_prompt.as_deref())
+            ollama::assistant_prompt(
+                host,
+                client.model(),
+                "0000-00-00",
+                owner_name,
+                cfg.system_prompt.as_deref(),
+            )
         } else {
-            ollama::system_prompt(&cfg.model, "0000-00-00", cfg.system_prompt.as_deref())
+            ollama::system_prompt(host, client.model(), "0000-00-00", cfg.system_prompt.as_deref())
         };
         Ok(Self {
-            client: ollama::Client::new(cfg)?,
+            client,
             cfg: cfg.clone(),
             system,
             states: Default::default(),
@@ -80,16 +94,23 @@ impl Chat {
 }
 
 /// What to tell the person when the model can't answer. Never includes a URL or a credential.
-fn failure_text(e: &ollama::Error, model: &str) -> String {
+fn failure_text(e: &ollama::Error, model: &str, host: Host) -> String {
     let how = "Your message wasn't sent anywhere else. For coding, planning or building, start it with /ask.";
-    match e {
-        ollama::Error::Unreachable(_) => {
+    match (e, host) {
+        (ollama::Error::Unreachable(_), Host::Ollama) => {
             format!("The local chat model isn't answering right now (is Ollama running?). {how}")
         }
-        ollama::Error::ModelMissing(_) => {
+        (ollama::Error::Unreachable(_), Host::OpenCode) => {
+            format!("The chat model isn't answering right now (is OpenCode running?). {how}")
+        }
+        (ollama::Error::ModelMissing(_), Host::Ollama) => {
             format!("Ollama doesn't have the chat model {model:?}. Ask whoever runs the bot to `ollama pull` it. {how}")
         }
-        _ => format!("The local chat model failed to answer. {how}"),
+        (ollama::Error::ModelMissing(_), Host::OpenCode) => format!(
+            "OpenCode can't use the chat model {model:?}. Ask whoever runs the bot to check `ollama.model` and that the model's provider is connected in OpenCode. {how}"
+        ),
+        (_, Host::Ollama) => format!("The local chat model failed to answer. {how}"),
+        (_, Host::OpenCode) => format!("The chat model failed to answer. {how}"),
     }
 }
 
@@ -105,10 +126,13 @@ impl Bridge {
     /// A short note for `/help`, when plain messages go to the chat model.
     pub(super) fn chat_help_note(&self, who: &Who) -> Option<String> {
         let c = self.chat.as_ref().filter(|_| self.chat_applies(who))?;
+        let who_is_it = match c.client.host() {
+            Host::Ollama => format!("a small local model ({})", c.cfg.model),
+            Host::OpenCode => format!("{} through OpenCode", c.cfg.model),
+        };
         Some(format!(
-            "Plain messages chat with a small local model ({}), which has no tools and can't see your files. \
-             To work with OpenCode, use /ask <prompt> (or /code), reply to one of its answers, or send a photo or file.",
-            c.cfg.model
+            "Plain messages chat with {who_is_it}, which has no coding tools and can't see your files. \
+             To work with OpenCode, use /ask <prompt> (or /code), reply to one of its answers, or send a photo or file."
         ))
     }
 
@@ -176,13 +200,14 @@ impl Bridge {
         let date = &crate::schedule::format_utc(crate::store::now_ms())[..10];
         let system = if tools_on {
             ollama::assistant_prompt(
-                &c.cfg.model,
+                c.client.host(),
+                c.client.model(),
                 date,
                 &self.cfg.telegram.owner_name,
                 c.cfg.system_prompt.as_deref(),
             )
         } else {
-            ollama::system_prompt(&c.cfg.model, date, c.cfg.system_prompt.as_deref())
+            ollama::system_prompt(c.client.host(), c.client.model(), date, c.cfg.system_prompt.as_deref())
         };
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(history.iter().cloned());
@@ -224,14 +249,14 @@ impl Bridge {
                 drop(history);
                 // The label is added by the bridge, after the model's text, so a chat answer is never mistaken for
                 // OpenCode's (or for a "Queued" acknowledgement). It is not part of the history.
-                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{LABEL}"))
+                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{}", label(c.client.host())))
                     .await;
             }
             Err(e) => {
                 // The error text holds no URL and no message content; log it for the person running the bot.
                 warn!(user = who.id, "the local chat model failed: {e}");
                 drop(history);
-                self.reply_only(chat, reply_to, &failure_text(&e, c.client.model()))
+                self.reply_only(chat, reply_to, &failure_text(&e, c.client.model(), c.client.host()))
                     .await;
             }
         }
@@ -270,15 +295,16 @@ impl Bridge {
     /// Log whether the chat model is reachable at startup. Never fails startup: Ollama can come up later.
     pub(super) async fn chat_startup_note(&self) {
         let Some(c) = &self.chat else { return };
-        match c.client.models().await {
-            Ok(have) if ollama::has_model(&have, &c.cfg.model) => {
-                info!(model = %c.cfg.model, "local chat model is available: plain messages chat with it");
+        let dir = self.cfg.opencode.project_dir.to_string_lossy().into_owned();
+        match c.client.missing(&dir).await {
+            Ok(None) => {
+                info!(model = %c.cfg.model, "the chat model is available: plain messages chat with it");
             }
-            Ok(_) => warn!(
+            Ok(Some(_)) => warn!(
                 model = %c.cfg.model,
-                "Ollama is running but doesn't have the chat model; run `ollama pull` for it (plain messages will say so until then)"
+                "the chat model isn't available (Ollama: run `ollama pull` for it; OpenCode: connect its provider); plain messages will say so until then"
             ),
-            Err(e) => warn!("the local chat model isn't reachable yet ({e}); plain messages will say so until it is"),
+            Err(e) => warn!("the chat model isn't reachable yet ({e}); plain messages will say so until it is"),
         }
     }
 }
