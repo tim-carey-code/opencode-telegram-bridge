@@ -15,7 +15,8 @@ use crate::telegram::{self, Update};
 
 /// The command menu shown in Telegram when you type "/".
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("ask", "Queue a prompt (handy in groups): /ask <prompt>"),
+    ("ask", "Queue a prompt for OpenCode (handy in groups): /ask <prompt>"),
+    ("code", "Same as /ask"),
     ("btw", "Side question from the current context, kept out of history"),
     ("status", "Turn, queue, project, branch, session, model and bridge info"),
     ("queue", "List the running and waiting prompts"),
@@ -98,6 +99,21 @@ fn plain_command(text: &str) -> Option<&'static str> {
     }
 }
 
+/// `/help` for an admin who also has the local chat model (`for_admins`): plain messages chat, `/ask` is the one command.
+fn admin_chat_help(owner: &str, project: &str, build: bool) -> String {
+    let what = if build {
+        "I can read and change the code there"
+    } else {
+        "I can read the code there and answer questions, but not change files"
+    };
+    format!(
+        "Plain messages chat with a small local model that can't see your project. To work in the {project} \
+         project ({what}), start your message with /ask, or reply to one of my project answers to continue it.\n\n\
+         Say \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh conversation (I \
+         forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
+    )
+}
+
 /// `/help` for an admin: what to say, not which commands exist.
 fn admin_help(owner: &str, project: &str, build: bool) -> String {
     let what = if build {
@@ -114,6 +130,7 @@ fn admin_help(owner: &str, project: &str, build: bool) -> String {
 }
 
 mod cards;
+mod chat;
 mod close;
 mod commands;
 mod media;
@@ -146,6 +163,8 @@ pub struct Bridge {
     started: std::time::Instant,
     /// Another GitHub CLI to run for issues instead of `gh` (a stub script in tests).
     gh: std::sync::OnceLock<String>,
+    /// The local chat model for plain messages; none unless `[ollama]` is enabled.
+    chat: Option<chat::Chat>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,7 +210,7 @@ fn parse_command(text: &str) -> Command<'_> {
     // `/cmd@botname` is how Telegram addresses commands in menus.
     let name = head.split('@').next().unwrap_or(head);
     match name.to_ascii_lowercase().as_str() {
-        "ask" => Command::Ask(args),
+        "ask" | "code" => Command::Ask(args),
         "btw" => Command::Btw(args),
         "status" => Command::Status,
         "stop" => Command::Stop(args),
@@ -395,6 +414,7 @@ impl Bridge {
     pub fn new(cfg: Config, store: Store) -> Result<Arc<Self>> {
         let oc = opencode::Client::new(&cfg.opencode)?;
         let tg = telegram::Client::new(&cfg.telegram)?;
+        let chat = cfg.ollama.as_ref().map(chat::Chat::new).transpose()?;
         Ok(Arc::new(Self {
             cfg,
             store,
@@ -405,6 +425,7 @@ impl Bridge {
             session_locks: Default::default(),
             started: std::time::Instant::now(),
             gh: std::sync::OnceLock::new(),
+            chat,
         }))
     }
 
@@ -479,6 +500,7 @@ impl Bridge {
         for g in &self.cfg.telegram.guests {
             info!(user = g.id, name = %g.name, project = %g.project.0, "admin allowed");
         }
+        self.chat_startup_note().await;
         Ok(())
     }
 
@@ -1001,6 +1023,21 @@ impl Bridge {
             self.reply_only(chat, mid, &text).await;
             return Ok(());
         }
+        // With the chat model on, a plain message chats with it, unless it continues one of OpenCode's sessions
+        // (a reply to one of their answers). Everything that works with OpenCode is explicit; see `chat`.
+        if let Command::Prompt(prompt) = command
+            && !prompt.is_empty()
+            && self.chat_applies(who)
+        {
+            let routed = match msg.reply_to_message.as_ref() {
+                Some(r) => self.store.reply_session(chat, r.message_id, who.id, who.is_owner())?,
+                None => None,
+            };
+            if routed.is_none() {
+                self.start_chat(who, chat, mid, prompt);
+                return Ok(());
+            }
+        }
         self.ensure_guest_session(who).await?;
         match command {
             Command::Prompt("") => {}
@@ -1152,14 +1189,24 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Help => match &who.guest {
-                None => self.reply_only(chat, mid, HELP).await,
+                None => {
+                    let text = self.help_text(who);
+                    self.reply_only(chat, mid, &text).await
+                }
                 Some(g) => {
-                    let text = admin_help(&self.cfg.telegram.owner_name, &g.project.0, self.starts_in_build(who));
+                    let build = self.starts_in_build(who);
+                    let owner = &self.cfg.telegram.owner_name;
+                    let text = if self.chat_applies(who) {
+                        admin_chat_help(owner, &g.project.0, build)
+                    } else {
+                        admin_help(owner, &g.project.0, build)
+                    };
                     self.reply_only(chat, mid, &text).await
                 }
             },
             Command::Unknown(name) if who.is_owner() => {
-                self.reply(chat, mid, &format!("Unknown command /{name}.\n\n{HELP}"))
+                let help = self.help_text(who);
+                self.reply(chat, mid, &format!("Unknown command /{name}.\n\n{help}"))
                     .await;
             }
             Command::Unknown(_) => {
@@ -1172,6 +1219,15 @@ impl Bridge {
             }
         }
         Ok(())
+    }
+
+    /// `/help` for the owner: the command list, led by how plain messages are handled.
+    fn help_text(&self, who: &Who) -> String {
+        match self.chat_help_note(who) {
+            // The built-in text's first paragraph says plain messages go to OpenCode; replace it.
+            Some(note) => format!("{note}\n\n{}", HELP.split_once("\n\n").map_or(HELP, |(_, rest)| rest)),
+            None => HELP.to_string(),
+        }
     }
 
     /// Send model output, rendering its Markdown.
@@ -1412,6 +1468,7 @@ impl Bridge {
     }
 
     async fn new_session(&self, who: &Who) -> Result<String> {
+        self.chat_forget(who);
         let dir = self.current_dir(who)?;
         let id = self.create_session(who, &dir).await?;
         self.store.set(&who.key(store::KEY_SESSION), &id)?;

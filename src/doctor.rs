@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, CredentialSource};
-use crate::{opencode, telegram};
+use crate::{ollama, opencode, telegram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -128,6 +128,7 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
     out.extend(file_checks(path, &cfg, env));
     out.extend(project_checks(&cfg));
     out.extend(tool_checks(env));
+    out.extend(ollama_checks(&cfg).await);
     if have_token {
         let cfg = Config::load(path, env).unwrap_or(cfg);
         out.extend(telegram_checks(&cfg).await);
@@ -136,6 +137,44 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
         out.extend(opencode_checks(&cfg).await);
     }
     out
+}
+
+/// The local chat model, when `[ollama]` is enabled. Only warnings: the bridge works without it (plain messages
+/// then say the model isn't answering), so a stopped Ollama never makes `doctor` fail.
+async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
+    let Some(o) = &cfg.ollama else { return Vec::new() };
+    let client = match ollama::Client::new(o) {
+        Ok(c) => c,
+        Err(e) => return vec![fail("Ollama", e.to_string(), "this is a bug; please report it")],
+    };
+    vec![match client.models().await {
+        Ok(have) if ollama::has_model(&have, &o.model) => ok(
+            "Ollama chat model",
+            format!("{} available at {}; plain messages chat with it", o.model, o.url),
+        ),
+        Ok(have) => warn(
+            "Ollama chat model",
+            format!(
+                "Ollama is running but has no model {:?} (it has: {})",
+                o.model,
+                have.join(", ")
+            ),
+            format!("run `ollama pull {}`, or set ollama.model to one you have", o.model),
+        ),
+        Err(e @ ollama::Error::Unreachable(_)) => warn(
+            "Ollama chat model",
+            e.to_string(),
+            format!(
+                "start Ollama (`ollama serve`) and check ollama.url ({}); until then plain messages say the chat model isn't answering",
+                o.url
+            ),
+        ),
+        Err(e) => warn(
+            "Ollama chat model",
+            e.to_string(),
+            "check that ollama.url points at an Ollama server",
+        ),
+    }]
 }
 
 fn project_checks(cfg: &Config) -> Vec<Finding> {
@@ -351,6 +390,50 @@ mod tests {
         f.iter()
             .find(|x| x.name == name)
             .unwrap_or_else(|| panic!("no finding {name}: {f:?}"))
+    }
+
+    async fn ollama_findings(url: &str) -> Vec<Finding> {
+        let text = format!(
+            "[telegram]\nallowed_user_id = 5\n[opencode]\nproject_dir = \"/srv/p\"\n[ollama]\nenabled = true\nurl = \"{url}\"\nmodel = \"qwen3:4b\"\n"
+        );
+        let cfg = Config::parse(&text, &Env(vec![("OPENCODE_TELEGRAM_BOT_TOKEN", "1:a".into())])).unwrap();
+        ollama_checks(&cfg).await
+    }
+
+    #[tokio::test]
+    async fn the_chat_model_check_reports_ok_missing_model_and_unreachable_as_warnings() {
+        let ol = MockServer::start().await;
+        Mock::given(url_path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [{"name": "qwen3:4b"}]})))
+            .mount(&ol)
+            .await;
+        let f = ollama_findings(&ol.uri()).await;
+        assert_eq!(by_name(&f, "Ollama chat model").level, Level::Ok);
+
+        ol.reset().await;
+        Mock::given(url_path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [{"name": "llama3:latest"}]})))
+            .mount(&ol)
+            .await;
+        let f = ollama_findings(&ol.uri()).await;
+        let w = by_name(&f, "Ollama chat model");
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.fix.as_deref().unwrap().contains("ollama pull qwen3:4b"));
+
+        // Nothing listens on port 1 (a dropped mock server may stay up in wiremock's pool).
+        let f = ollama_findings("http://127.0.0.1:1").await;
+        assert_eq!(by_name(&f, "Ollama chat model").level, Level::Warn);
+        assert!(healthy(&f), "a stopped Ollama is a warning, not a failure");
+    }
+
+    #[tokio::test]
+    async fn no_chat_model_check_when_it_is_off() {
+        let cfg = Config::parse(
+            "[telegram]\nallowed_user_id = 5\n[opencode]\nproject_dir = \"/srv/p\"\n",
+            &Env(vec![("OPENCODE_TELEGRAM_BOT_TOKEN", "1:a".into())]),
+        )
+        .unwrap();
+        assert!(ollama_checks(&cfg).await.is_empty());
     }
 
     #[tokio::test]

@@ -29,11 +29,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
+| `src/ollama.rs` | Local Ollama client (`/api/chat`, `/api/tags`), the chat system prompt, history trimming |
 | `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
+| `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[ollama]`); per person-and-chat in-memory history |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
@@ -79,6 +81,13 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
   and finishes a prompt only when an `idle` message follows it.
+- **The chat model is tool-less and never a fallback.** With `[ollama]` enabled, a plain message (no command, not a
+  reply to a session's answer) goes to the local model instead of the queue (`dispatch`, `src/bridge/chat.rs`); everything
+  for OpenCode is explicit (`/ask`, `/code`, other commands, replies to session answers, media). A request holds only the
+  system prompt, that person's own history for that chat and the new message: no tools, no files, nothing from OpenCode,
+  sessions or projects, and history is in memory only (keyed by person and chat, cleared by `/new`). If Ollama fails, say so
+  and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
+  plain-to-OpenCode unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
 - **Replies route by message.** Bot messages are recorded in the `replies` table with their session, so a
   Telegram reply to one continues that session.
 - **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules

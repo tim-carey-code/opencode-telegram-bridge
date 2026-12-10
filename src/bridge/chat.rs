@@ -1,0 +1,216 @@
+//! Plain chat with a local Ollama model (`[ollama]` in the config).
+//!
+//! The rule is one line: with the chat model on, a plain message (no command) is a chat with it, and everything
+//! that works with OpenCode is explicit: `/ask <prompt>` (or `/code`), any other command, a reply to one of a
+//! session's answers, or a photo or file. The chat model has no tools and sees no files, sessions or projects:
+//! each request holds the system prompt, this person's recent messages in this chat and the new one. Nothing is
+//! ever sent to OpenCode in its place: if Ollama is down, the person is told so and nothing else happens.
+//!
+//! Chat is deliberately not part of the queue: it is not coding work, it persists nothing (the history lives in
+//! memory and is forgotten on a restart or `/new`), and it runs off the poll loop so a slow model never holds
+//! up other messages.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tracing::{info, warn};
+
+use super::{Bridge, Who};
+use crate::config::OllamaConfig;
+use crate::ollama::{self, ChatMessage};
+
+/// Ends every chat answer.
+const LABEL: &str = "_local chat model · /ask to work on it_";
+
+/// How many messages from one person in one chat may wait for the model before further ones are turned away.
+const MAX_WAITING: usize = 3;
+
+pub(super) struct Chat {
+    client: ollama::Client,
+    cfg: OllamaConfig,
+    /// The built-in system prompt plus the owner's extra instructions.
+    system: String,
+    /// Per (person, chat): the recent conversation. Held while the model answers, so one person's messages in
+    /// one chat are answered in order.
+    states: std::sync::Mutex<HashMap<(i64, i64), Arc<State>>>,
+}
+
+#[derive(Default)]
+struct State {
+    history: tokio::sync::Mutex<Vec<ChatMessage>>,
+    waiting: AtomicUsize,
+}
+
+/// Counts a waiting message, and uncounts it however the task ends.
+struct Waiting<'a>(&'a AtomicUsize);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Chat {
+    pub(super) fn new(cfg: &OllamaConfig) -> anyhow::Result<Self> {
+        let system = match &cfg.system_prompt {
+            Some(extra) => format!("{}\n\n{extra}", ollama::SYSTEM_PROMPT),
+            None => ollama::SYSTEM_PROMPT.to_string(),
+        };
+        Ok(Self {
+            client: ollama::Client::new(cfg)?,
+            cfg: cfg.clone(),
+            system,
+            states: Default::default(),
+        })
+    }
+
+    /// Characters of conversation that fit besides the system prompt and the reply (about two characters per
+    /// token, on the safe side).
+    fn budget(&self) -> usize {
+        let tokens = self.cfg.context_tokens.saturating_sub(self.cfg.max_reply_tokens) as usize;
+        (tokens * 2).saturating_sub(self.system.chars().count()).max(2000)
+    }
+
+    fn state(&self, who: i64, chat: i64) -> Arc<State> {
+        Arc::clone(self.states.lock().unwrap().entry((who, chat)).or_default())
+    }
+}
+
+/// What to tell the person when the model can't answer. Never includes a URL or a credential.
+fn failure_text(e: &ollama::Error, model: &str) -> String {
+    let how = "Your message wasn't sent anywhere else. For coding, planning or building, start it with /ask.";
+    match e {
+        ollama::Error::Unreachable(_) => {
+            format!("The local chat model isn't answering right now (is Ollama running?). {how}")
+        }
+        ollama::Error::ModelMissing(_) => {
+            format!("Ollama doesn't have the chat model {model:?}. Ask whoever runs the bot to `ollama pull` it. {how}")
+        }
+        _ => format!("The local chat model failed to answer. {how}"),
+    }
+}
+
+impl Bridge {
+    /// Whether this person's plain messages go to the chat model.
+    pub(super) fn chat_applies(&self, who: &Who) -> bool {
+        match &self.chat {
+            Some(c) => who.is_owner() || c.cfg.for_admins,
+            None => false,
+        }
+    }
+
+    /// A short note for `/help`, when plain messages go to the chat model.
+    pub(super) fn chat_help_note(&self, who: &Who) -> Option<String> {
+        let c = self.chat.as_ref().filter(|_| self.chat_applies(who))?;
+        Some(format!(
+            "Plain messages chat with a small local model ({}), which has no tools and can't see your files. \
+             To work with OpenCode, use /ask <prompt> (or /code), reply to one of its answers, or send a photo or file.",
+            c.cfg.model
+        ))
+    }
+
+    /// Forget this person's chat history, in every chat (`/new`).
+    pub(super) fn chat_forget(&self, who: &Who) {
+        if let Some(c) = &self.chat {
+            let states: Vec<_> = {
+                let map = c.states.lock().unwrap();
+                map.iter()
+                    .filter(|((w, _), _)| *w == who.id)
+                    .map(|(_, s)| Arc::clone(s))
+                    .collect()
+            };
+            for s in states {
+                // The clear waits for a model still answering, so that answer is forgotten too.
+                tokio::spawn(async move { s.history.lock().await.clear() });
+            }
+        }
+    }
+
+    /// Answer a plain message with the chat model, off the poll loop.
+    pub(super) fn start_chat(self: &Arc<Self>, who: &Who, chat: i64, reply_to: Option<i64>, text: &str) {
+        let this = Arc::clone(self);
+        let who = who.clone();
+        let text = text.to_string();
+        tokio::spawn(async move { this.chat_turn(&who, chat, reply_to, &text).await });
+    }
+
+    async fn chat_turn(&self, who: &Who, chat: i64, reply_to: Option<i64>, text: &str) {
+        let Some(c) = &self.chat else { return };
+        if text.chars().count() > c.budget() / 2 {
+            self.reply_only(
+                chat,
+                reply_to,
+                "That's too long for the small chat model. Send it with /ask to work on it with OpenCode.",
+            )
+            .await;
+            return;
+        }
+        let state = c.state(who.id, chat);
+        if state.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+            state.waiting.fetch_sub(1, Ordering::SeqCst);
+            self.reply_only(
+                chat,
+                reply_to,
+                "Still answering your earlier messages; give me a moment.",
+            )
+            .await;
+            return;
+        }
+        let _waiting = Waiting(&state.waiting);
+        let mut history = state.history.lock().await;
+
+        let typing = {
+            let tg = self.tg.clone();
+            tokio::spawn(async move {
+                loop {
+                    tg.send_typing(chat).await;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            })
+        };
+        let mut messages = vec![ChatMessage {
+            role: "system",
+            content: c.system.clone(),
+        }];
+        messages.extend(history.iter().cloned());
+        messages.push(ChatMessage::user(text));
+        let result = c.client.chat(&messages).await;
+        typing.abort();
+
+        match result {
+            Ok(answer) => {
+                history.push(ChatMessage::user(text));
+                history.push(ChatMessage::assistant(answer.clone()));
+                ollama::trim_history(&mut history, c.cfg.history_turns, c.budget());
+                drop(history);
+                // The label is added by the bridge, after the model's text, so a chat answer is never mistaken for
+                // OpenCode's (or for a "Queued" acknowledgement). It is not part of the history.
+                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{LABEL}"))
+                    .await;
+            }
+            Err(e) => {
+                // The error text holds no URL and no message content; log it for the person running the bot.
+                warn!(user = who.id, "the local chat model failed: {e}");
+                drop(history);
+                self.reply_only(chat, reply_to, &failure_text(&e, c.client.model()))
+                    .await;
+            }
+        }
+    }
+
+    /// Log whether the chat model is reachable at startup. Never fails startup: Ollama can come up later.
+    pub(super) async fn chat_startup_note(&self) {
+        let Some(c) = &self.chat else { return };
+        match c.client.models().await {
+            Ok(have) if ollama::has_model(&have, &c.cfg.model) => {
+                info!(model = %c.cfg.model, "local chat model is available: plain messages chat with it");
+            }
+            Ok(_) => warn!(
+                model = %c.cfg.model,
+                "Ollama is running but doesn't have the chat model; run `ollama pull` for it (plain messages will say so until then)"
+            ),
+            Err(e) => warn!("the local chat model isn't reachable yet ({e}); plain messages will say so until it is"),
+        }
+    }
+}

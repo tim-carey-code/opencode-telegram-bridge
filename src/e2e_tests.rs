@@ -3573,3 +3573,389 @@ async fn the_pr_card_lists_every_file_pushes_once_and_never_the_secrets() {
     assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "edited");
     assert!(proj.join("newdir/.env").exists());
 }
+
+// ---- local chat model (Ollama) ----
+
+const CHAT_MODEL: &str = "qwen3:4b-instruct-2507-q4_K_M";
+
+/// A bridge whose `[ollama]` section points at a mock Ollama answering `reply`.
+async fn chat_setup(
+    db: &std::path::Path,
+    ollama_extra: &str,
+    reply: &str,
+) -> (Arc<Bridge>, MockServer, MockServer, MockServer) {
+    let ol = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"message": {"role": "assistant", "content": reply}})),
+        )
+        .mount(&ol)
+        .await;
+    let extra = format!(
+        "\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\n{ollama_extra}\n",
+        ol.uri()
+    );
+    let (bridge, tg, oc, _fake) = setup_with(db, &extra).await;
+    bridge.startup_checks().await.unwrap();
+    (bridge, tg, oc, ol)
+}
+
+async fn chat_requests(ol: &MockServer) -> Vec<Value> {
+    ol.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/chat")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+async fn opencode_prompts(oc: &MockServer) -> usize {
+    oc.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/prompt"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_plain_message_chats_with_the_local_model_and_never_touches_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, ol) = chat_setup(&dir.path().join("c1.sqlite3"), "", "Hi there!").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Hi there!"))).await;
+
+    let reqs = chat_requests(&ol).await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], CHAT_MODEL);
+    assert_eq!(reqs[0]["stream"], false);
+    assert!(reqs[0].get("tools").is_none(), "the chat model is given no tools");
+    let messages = reqs[0]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[0]["content"].as_str().unwrap().contains("/ask"));
+    assert_eq!(messages[1], json!({"role": "user", "content": "hello"}));
+    // Nothing was queued or sent to OpenCode, and no "queued" acknowledgement was sent.
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    assert_eq!(opencode_prompts(&oc).await, 0);
+    assert!(!sent_texts(&tg).await.iter().any(|t| t.contains("Queued")));
+    // The bridge labels the answer, so it can't be taken for one from OpenCode.
+    let answer = sent_texts(&tg)
+        .await
+        .into_iter()
+        .find(|t| t.starts_with("Hi there!"))
+        .unwrap();
+    assert!(
+        answer.ends_with("local chat model · /ask to work on it</i>"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_huge_answer_is_cut_and_the_label_is_not_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c1b.sqlite3"), "", &"word ".repeat(40_000)).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "go"))
+        .await
+        .unwrap();
+    until(async || !sent_texts(&tg).await.is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let texts = sent_texts(&tg).await;
+    assert!(texts.len() <= 4, "{} messages", texts.len());
+    assert!(texts.last().unwrap().contains("local chat model"));
+    assert!(texts.join("").contains("(cut short)"));
+    bridge
+        .handle_update(update(2, USER, USER, "private", "again"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    let second = chat_requests(&ol).await.remove(1).to_string();
+    assert!(
+        !second.contains("local chat model"),
+        "the label stays out of the history"
+    );
+}
+
+#[tokio::test]
+async fn the_chat_remembers_recent_messages_and_new_forgets_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c2.sqlite3"), "", "ok").await;
+    for (i, text) in ["first", "second"].iter().enumerate() {
+        bridge
+            .handle_update(update(1 + i as i64, USER, USER, "private", text))
+            .await
+            .unwrap();
+        until(async || sent_texts(&tg).await.len() > i).await;
+    }
+    let reqs = chat_requests(&ol).await;
+    let second: Vec<_> = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(&second[1..], ["first", "ok", "second"]);
+
+    bridge
+        .handle_update(update(3, USER, USER, "private", "/new"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("Started a fresh session"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bridge
+        .handle_update(update(4, USER, USER, "private", "third"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 3).await;
+    let third = &chat_requests(&ol).await[2];
+    assert_eq!(third["messages"].as_array().unwrap().len(), 2, "history was cleared");
+}
+
+#[tokio::test]
+async fn history_is_kept_per_chat_so_a_group_never_sees_the_private_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = -100;
+    let ol = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "ok"}})))
+        .mount(&ol)
+        .await;
+    let extra = format!(
+        "\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\n",
+        ol.uri()
+    );
+    let (bridge, tg, _oc, _f) = setup_full(
+        &dir.path().join("c3.sqlite3"),
+        &format!("allowed_chat_ids = [{group}]"),
+        &extra,
+    )
+    .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "private secret"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.len() == 1).await;
+    bridge
+        .handle_update(update(2, USER, group, "supergroup", "@example_bot hello group"))
+        .await
+        .unwrap();
+    until(async || chat_requests(&ol).await.len() == 2).await;
+    let group_request = chat_requests(&ol).await.remove(1).to_string();
+    assert!(group_request.contains("hello group"), "{group_request}");
+    assert!(!group_request.contains("private secret"), "{group_request}");
+}
+
+#[tokio::test]
+async fn ask_code_commands_replies_to_sessions_and_files_still_go_to_opencode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c4.sqlite3"), "", "chat answer").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/ask fix the bug"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/code add a test"))
+        .await
+        .unwrap();
+    assert_eq!(bridge.pending_count_for_test(), 2, "both went to the queue");
+    assert!(chat_requests(&ol).await.is_empty());
+    assert!(sent_texts(&tg).await.iter().all(|t| t.starts_with("Queued")));
+
+    // A reply to one of a session's messages continues that session; a reply to a chat answer chats.
+    let s = Store::open(&dir.path().join("c4.sqlite3")).unwrap();
+    s.record_replies(USER, &[555], "ses_test", USER).unwrap();
+    let reply_to = |id: i64, to: i64, text: &str| -> Update {
+        serde_json::from_value(json!({
+            "update_id": id,
+            "message": {"message_id": id * 10, "from": {"id": USER, "is_bot": false}, "chat": {"id": USER, "type": "private"},
+                        "date": 0, "text": text,
+                        "reply_to_message": {"message_id": to, "from": {"id": 1, "is_bot": true}}}
+        }))
+        .unwrap()
+    };
+    bridge.handle_update(reply_to(3, 555, "continue please")).await.unwrap();
+    assert_eq!(bridge.pending_count_for_test(), 3);
+    assert!(chat_requests(&ol).await.is_empty());
+    bridge.handle_update(reply_to(4, 999, "thanks, chat")).await.unwrap();
+    until(async || chat_requests(&ol).await.len() == 1).await;
+    assert_eq!(bridge.pending_count_for_test(), 3);
+}
+
+#[tokio::test]
+async fn when_ollama_is_down_the_person_is_told_and_nothing_goes_to_opencode() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing listens on port 1: connections are refused.
+    let extra = format!("\n[ollama]\nenabled = true\nurl = \"http://127.0.0.1:1\"\nmodel = \"{CHAT_MODEL}\"\n");
+    let (bridge, tg, oc, _fake) = setup_with(&dir.path().join("c5.sqlite3"), &extra).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "are you there?"))
+        .await
+        .unwrap();
+    until(async || !sent_texts(&tg).await.is_empty()).await;
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        text.contains("isn't answering") && text.contains("wasn't sent anywhere else") && text.contains("/ask"),
+        "{text}"
+    );
+    assert!(!text.contains("127.0.0.1"), "no URL in the message: {text}");
+    assert_eq!(bridge.pending_count_for_test(), 0);
+    assert_eq!(opencode_prompts(&oc).await, 0);
+}
+
+#[tokio::test]
+async fn a_missing_model_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c6.sqlite3"), "", "x").await;
+    ol.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "model not found"})))
+        .mount(&ol)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hi"))
+        .await
+        .unwrap();
+    until(async || !sent_texts(&tg).await.is_empty()).await;
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(text.contains("ollama pull") && text.contains(CHAT_MODEL), "{text}");
+}
+
+#[tokio::test]
+async fn a_failed_answer_is_not_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, ol) = chat_setup(&dir.path().join("c7.sqlite3"), "", "x").await;
+    ol.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&ol)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "fine"}})))
+        .mount(&ol)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "one"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.len() == 1).await;
+    bridge
+        .handle_update(update(2, USER, USER, "private", "two"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.len() == 2).await;
+    let reqs = chat_requests(&ol).await;
+    assert_eq!(
+        reqs[1]["messages"].as_array().unwrap().len(),
+        2,
+        "the failed message isn't in the history"
+    );
+}
+
+#[tokio::test]
+async fn without_the_setting_plain_text_is_still_a_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _fake) = setup(&dir.path().join("c8.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(bridge.pending_count_for_test(), 1);
+    assert!(sent_texts(&tg).await[0].starts_with("Queued"));
+}
+
+#[tokio::test]
+async fn help_explains_the_routing_when_the_chat_model_is_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _ol) = chat_setup(&dir.path().join("c9.sqlite3"), "", "x").await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/help"))
+        .await
+        .unwrap();
+    let text = sent_texts(&tg).await.last().unwrap().clone();
+    assert!(
+        text.starts_with("Plain messages chat with a small local model"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/ask <prompt>") && !text.contains("Send any text to queue it"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn admins_keep_sending_plain_messages_to_opencode_unless_the_owner_lets_them_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let ol = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"message": {"content": "chatty"}})))
+        .mount(&ol)
+        .await;
+    for (name, for_admins) in [("a1", false), ("a2", true)] {
+        let tg_extra = "[[telegram.users]]\nid = 777\nname = \"buddy\"\nrole = \"admin\"\nproject = \"other\"\nproviders = [\"claude-agent\"]";
+        let extra = format!(
+            "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nurl = \"{}\"\nmodel = \"{CHAT_MODEL}\"\nfor_admins = {for_admins}\n",
+            ol.uri()
+        );
+        let (bridge, tg, oc, _f) = setup_full(&dir.path().join(format!("{name}.sqlite3")), tg_extra, &extra).await;
+        let models = json!({"data": [{"id": "sonnet", "modelID": "sonnet", "providerID": "claude-agent", "name": "Sonnet", "variants": []}]});
+        Mock::given(method("GET"))
+            .and(path("/api/model"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(models))
+            .mount(&oc)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/api/session/[^/]+/model$"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&oc)
+            .await;
+        bridge.startup_checks().await.unwrap();
+        let before = chat_requests(&ol).await.len();
+        bridge
+            .handle_update(update(1, 777, 777, "private", "hello"))
+            .await
+            .unwrap();
+        if for_admins {
+            bridge
+                .handle_update(update(2, 777, 777, "private", "/help"))
+                .await
+                .unwrap();
+            let help = sent_texts(&tg).await.last().unwrap().clone();
+            assert!(
+                help.starts_with("Plain messages chat") && help.contains("start your message with /ask"),
+                "{help}"
+            );
+            assert!(!help.contains("Just mention me"), "{help}");
+            until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("chatty"))).await;
+            assert_eq!(chat_requests(&ol).await.len(), before + 1);
+            assert_eq!(bridge.pending_count_for_test(), 0);
+        } else {
+            assert_eq!(
+                chat_requests(&ol).await.len(),
+                before,
+                "an admin's message went to the chat model"
+            );
+            assert_eq!(bridge.pending_count_for_test(), 1);
+        }
+    }
+}
