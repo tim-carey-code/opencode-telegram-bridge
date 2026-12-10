@@ -2,6 +2,8 @@
 
 mod attachments;
 mod bridge;
+mod chat_model;
+mod chat_prompt;
 mod config;
 mod dashboard;
 mod doctor;

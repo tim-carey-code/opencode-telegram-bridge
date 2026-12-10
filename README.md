@@ -141,8 +141,26 @@ plain text is a prompt for OpenCode.
   The model has no file, shell or git access, and what tools return is treated as untrusted text. So a wrong or
   tricked model can at worst put a card in front of you. Example: "have opencode add a --verbose flag" produces a card
   with that prompt; tap Confirm and it is queued as with `/ask`. Small models don't always pick the right tool; `/ask` always works.
-- Replies are produced by a small model and can be wrong; it is told to say so rather than pretend to act.
-- Settings: `url` (default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
+- Replies are produced by a language model and can be wrong; it is told to say so rather than pretend to act.
+- **A bigger model through OpenCode (`backend = "opencode"`).** A 4B local model is weak at project context and tools.
+  Set `backend = "opencode"` and `model = "provider/model"` (for example `zai-coding-plan/glm-5.3-flash`, a model
+  your OpenCode already has) and the same chat, tools, confirmation cards and recent activity use that model instead,
+  on your OpenCode subscription, so chatter and dispatching work never spend your coding model. `[chat]` is accepted as
+  another name for the `[ollama]` section. Ollama stays the default, and neither is a fallback for the other.
+  - It uses OpenCode's stateless text generation: one call with the configured model, **no session**, so it can't
+    inherit the model you picked with `/model` for coding, has no tools, files or project instructions of its own, and
+    shows up in no session list. The bridge keeps its own tool loop: the model asks for a tool with a `TOOL_CALL` line,
+    and the bridge runs it exactly as for Ollama (read-only tools, or a card that waits for your tap).
+  - **Privacy:** unlike Ollama, what you write to the chat model, and for the owner the project context the bridge adds
+    (commit and PR titles, session titles, overview), goes to that model's provider. Don't enable it if that isn't
+    acceptable.
+  - `max_reply_tokens` has no effect with this backend (OpenCode's text generation has no output limit setting, so
+    the provider's default applies; the bridge still cuts an answer to 8000 characters). The provider must be defined
+    in OpenCode's global configuration, not only in one project's `opencode.json`.
+  - With `for_admins = true` an admin's chat goes to the provider too, on your plan.
+  - If OpenCode is down or can't use the model you are told so; the message is not sent to a coding session or to
+    Ollama. `doctor` checks that OpenCode lists the model.
+- Settings: `backend` (`ollama`, or `opencode`), `url` (Ollama only, default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
   (1024), `context_tokens` (8192), `system_prompt` (extra instructions), `for_admins` (false), `tools` (false).
 
 ## Silence alert

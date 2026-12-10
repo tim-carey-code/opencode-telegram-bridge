@@ -4655,3 +4655,203 @@ async fn the_lookups_run_side_by_side_not_one_after_another() {
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("/commits?") && calls.contains("/pulls?"), "{calls}");
 }
+
+// --- the chat model served through OpenCode (`[ollama] backend = "opencode"`) ---
+
+const GLM: &str = "zai-coding-plan/glm-5.3-flash";
+
+/// Answers OpenCode's stateless text generation: the call script's reply until a tool result is in the prompt, then
+/// `text`, as a model would.
+struct ScriptedText {
+    first: &'static str,
+    text: &'static str,
+}
+impl Respond for ScriptedText {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let prompt = body["prompt"].as_str().unwrap();
+        let text = if prompt.contains("=== TOOL RESULT") {
+            self.text
+        } else {
+            self.first
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"text": text}}))
+    }
+}
+
+async fn glm_setup(
+    ollama_extra: &str,
+    first: &'static str,
+    text: &'static str,
+    dir: &std::path::Path,
+) -> (Arc<Bridge>, MockServer, MockServer) {
+    let extra = format!(
+        "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nbackend = \"opencode\"\nmodel = \"{GLM}\"\n{ollama_extra}\n"
+    );
+    let (bridge, tg, oc, _f) = setup_full(&dir.join("glm.sqlite3"), "", &extra).await;
+    Mock::given(method("POST"))
+        .and(path("/api/experimental/generate/text"))
+        .respond_with(ScriptedText { first, text })
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    (bridge, tg, oc)
+}
+
+async fn text_requests(oc: &MockServer) -> Vec<Value> {
+    oc.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/experimental/generate/text")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_plain_message_chats_with_the_opencode_model_by_a_stateless_call_pinned_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc) = glm_setup("", "Hello there.", "", dir.path()).await;
+    // A stored /model choice for coding sessions must never reach the chat call.
+    Store::open(&dir.path().join("glm.sqlite3"))
+        .unwrap()
+        .set(crate::store::KEY_MODEL, "anthropic/claude-x")
+        .unwrap();
+    let before = oc.received_requests().await.unwrap().len();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hi bot"))
+        .await
+        .unwrap();
+    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Hello there."))).await;
+    let reqs = text_requests(&oc).await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["model"],
+        json!({"id": "glm-5.3-flash", "providerID": "zai-coding-plan"})
+    );
+    let prompt = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains(&format!("You are {GLM}")) && prompt.contains("served through OpenCode"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Ollama"), "{prompt}");
+    assert!(
+        prompt.contains("hi bot") && prompt.trim_end().ends_with("==="),
+        "{prompt}"
+    );
+    let sent = sent_texts(&tg).await;
+    assert!(
+        sent.iter()
+            .any(|t| t.starts_with("Hello there.") && t.contains("chat model via OpenCode")),
+        "{sent:?}"
+    );
+    // No session, no queue, no coding prompt: the one call is the whole thing.
+    assert_eq!(opencode_prompts(&oc).await, 0);
+    let after: Vec<String> = oc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .skip(before)
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect();
+    assert_eq!(
+        after,
+        vec!["POST /api/experimental/generate/text".to_string()],
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_opencode_model_uses_the_tools_through_the_bridge_and_a_card_still_needs_the_tap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc) = glm_setup(
+        "tools = true",
+        "TOOL_CALL {\"name\": \"list_projects\", \"arguments\": {}}\nTOOL_CALL {\"name\": \"ask_opencode\", \"arguments\": {\"prompt\": \"add a --verbose flag\"}}",
+        "I asked you to confirm it.",
+        dir.path(),
+    )
+    .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "add a verbose flag please"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("I asked you to confirm it."))
+    })
+    .await;
+    let reqs = text_requests(&oc).await;
+    assert_eq!(reqs.len(), 2);
+    let first = reqs[0]["prompt"].as_str().unwrap();
+    assert!(
+        first.contains("# Tools") && first.contains("- ask_opencode(prompt)"),
+        "{first}"
+    );
+    let second = reqs[1]["prompt"].as_str().unwrap();
+    assert!(second.contains("=== TOOL RESULT list_projects"), "{second}");
+    // Only one confirmation card, and nothing runs before its tap.
+    let cards = cards_sent(&tg).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert!(cards[0].1.contains("wants to send this to OpenCode"), "{cards:?}");
+    assert_eq!(opencode_prompts(&oc).await, 0);
+    // The call line is never shown as an answer.
+    assert!(sent_texts(&tg).await.iter().all(|t| !t.contains("TOOL_CALL")));
+}
+
+#[tokio::test]
+async fn when_opencode_cannot_serve_the_chat_model_it_says_so_and_nothing_goes_to_coding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc) = glm_setup("", "unused", "", dir.path()).await;
+    oc.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experimental/generate/text"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(json!({"_tag": "ModelNotFoundError", "message": "no such model"})),
+        )
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "hello?"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.contains("OpenCode can't use the chat model"))
+    })
+    .await;
+    let sent = sent_texts(&tg).await.join("\n");
+    assert!(
+        sent.contains("wasn't sent anywhere else") && !sent.contains("Ollama"),
+        "{sent}"
+    );
+    assert_eq!(opencode_prompts(&oc).await, 0);
+
+    oc.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/experimental/generate/text"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .set_body_json(json!({"_tag": "ProviderRequestError", "message": "upstream said sk-secret-key"})),
+        )
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(2, USER, USER, "private", "and now?"))
+        .await
+        .unwrap();
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("The chat model failed to answer"))
+    })
+    .await;
+    // The provider's message is logged at most, never sent to the chat.
+    assert!(sent_texts(&tg).await.iter().all(|t| !t.contains("sk-secret-key")));
+    assert_eq!(opencode_prompts(&oc).await, 0);
+}
