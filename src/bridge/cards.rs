@@ -293,8 +293,9 @@ impl Card {
                 },
                 'q',
             ) => n == 0,
-            // "Yes, build": a prompt sent right after must run in build, as the person chose.
+            // "Yes, build" and "Plan": a prompt sent right after must run in the mode the person chose.
             (Card::ModeConfirm { .. }, 'o') => n == 2,
+            (Card::Mode { .. }, 'o') => n == 0,
             // Closing the current session moves the person to another one; closing others can wait.
             (Card::CloseConfirm { session }, 'y') => n == 0 && session == current,
             (Card::CloseMultiConfirm { items }, 'y') => n == 0 && items.iter().any(|i| i == current),

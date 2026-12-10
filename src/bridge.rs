@@ -838,7 +838,13 @@ impl Bridge {
             let mut ack = if session == current {
                 format!("Queued{what}. {place}")
             } else {
-                format!("Queued{what} in {}. {place}", self.session_label(session).await)
+                // The title is not read in a group (others see it) or while OpenCode is slow.
+                let name = if chat < 0 || self.place_is_slow() {
+                    "another session".to_string()
+                } else {
+                    self.session_label(session).await
+                };
+                format!("Queued{what} in {name}. {place}")
             };
             // Where the prompt will run: project, plan or build, and (unless the text names it) the session.
             self.wake.notify_one();
