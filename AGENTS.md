@@ -272,6 +272,11 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   stored card (`Card::switches_context`: `/projects` and `/sessions` buttons, a chat-tool project switch or prompt confirm, "Yes, build",
   closing the current session, only when the tapper owns the card), never from the button's text; a new card that changes where messages go must be listed there and get an ordering test. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
+  Plain yes/no questions (close one or several sessions, switch to build, undo) are one card, `Card::Confirm { action:
+  ConfirmAction }` (`c:k:0` yes, `c:k:1` cancel), built by `confirm_rows` and answered by one `confirm_tap`; each action keeps its own
+  re-checks in the code it calls, and `ConfirmAction::switches_context` is the one place that says which yes must run on the
+  poll loop. The older stored forms (`CloseConfirm`, `CloseMultiConfirm`, `ModeConfirm`, `Undo`) still parse and are read through
+  `Card::confirm_parts`. The chat tools' card (`Card::Tool`, claimed once per message) and the PR card (three buttons) are separate on purpose.
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
   downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name

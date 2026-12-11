@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use super::cards::Card;
 use super::{Bridge, Who};
 use crate::store::Prompt;
-use crate::telegram::Button;
 
 /// Most files an undo may touch; more than this can't be reviewed on a phone.
 const MAX_FILES: usize = 60;
@@ -427,20 +426,19 @@ impl Bridge {
              session in a parent or child folder during the turn: those would be reverted too. This can't be undone.",
             lines.join("\n")
         );
-        let rows: Vec<Vec<Button>> = vec![vec![
-            ("↩️ Yes, undo it".into(), "c:u:0".into()),
-            ("Cancel".into(), "c:u:1".into()),
-        ]];
+        let card = Card::Confirm {
+            action: super::cards::ConfirmAction::Undo {
+                session,
+                message_id: prompt.oc_message_id,
+            },
+        };
         self.send_card(
             who,
             chat,
             reply_to,
             &text,
-            &rows,
-            &Card::Undo {
-                session,
-                message_id: prompt.oc_message_id,
-            },
+            &super::cards::confirm_rows("↩️ Yes, undo it"),
+            &card,
         )
         .await;
         Ok(())
