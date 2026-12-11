@@ -276,7 +276,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   ConfirmAction }` (`c:k:0` yes, `c:k:1` cancel), built by `confirm_rows` and answered by one `confirm_tap`; each action keeps its own
   re-checks in the code it calls, and `ConfirmAction::switches_context` is the one place that says which yes must run on the
   poll loop. The older stored forms (`CloseConfirm`, `CloseMultiConfirm`, `ModeConfirm`, `Undo`) still parse and are read through
-  `Card::confirm_parts`. The chat tools' card (`Card::Tool`, claimed once per message) and the PR card (three buttons) are separate on purpose.
+  `Card::confirm_parts`. A card that turns into a Confirm card in place (the close picker, `/mode`'s chooser) must use another action letter than `k`, or a second tap on its old button would answer the confirm (the close picker is `c:e:<i>`). The chat tools' card (`Card::Tool`, claimed once per message) and the PR card (three buttons) are separate on purpose.
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
   downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name

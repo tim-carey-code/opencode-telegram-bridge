@@ -2233,7 +2233,7 @@ async fn closing_a_session_from_the_sessions_card_archives_it_and_drops_its_wait
         .unwrap();
     until(async || edits().await == 1).await;
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
         .await
         .unwrap();
     until(async || edits().await == 2).await;
@@ -5615,7 +5615,7 @@ async fn a_message_right_after_closing_the_current_session_goes_to_the_one_they_
         .unwrap();
     until(async || edits().await == 1).await;
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
         .await
         .unwrap();
     until(async || edits().await == 2).await;
@@ -6399,5 +6399,64 @@ async fn a_long_queue_still_fits_one_card() {
     assert!(
         text.contains("prompt number 0") && !text.contains("prompt number 40"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_tap_on_the_close_picker_never_answers_the_confirm_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("dbl.sqlite3")).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "title": "Current", "time": {"created": 1, "updated": 2},
+         "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/sessions"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    let picker = card["reply_markup"]["inline_keyboard"].as_array().unwrap().clone();
+    assert_eq!(picker.last().unwrap()[0]["callback_data"], "c:x:0");
+    let edits = async || bodies(&tg, "/editMessageText").await.len();
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:x:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 1).await;
+    let archived = async || {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method.as_str() == "PATCH" && r.url.path().starts_with("/api/session/"))
+    };
+    // The picker's button (an older picker sent `c:k:0` and is still understood), tapped twice.
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 2).await;
+    bridge
+        .handle_update(tap(5, USER, USER, card_id, "c:e:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 3).await;
+    assert!(!archived().await, "a second picker tap must not close anything");
+    assert!(
+        bodies(&tg, "/editMessageText").await[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("out of date"),
+        "{:?}",
+        bodies(&tg, "/editMessageText").await
     );
 }

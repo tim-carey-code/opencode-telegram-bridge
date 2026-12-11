@@ -323,7 +323,7 @@ fn close_list_buttons(ids: &[String]) -> Vec<Vec<Button>> {
     let buttons = ids
         .iter()
         .enumerate()
-        .map(|(i, _)| button(format!("{}", i + 1), format!("c:k:{i}")))
+        .map(|(i, _)| button(format!("{}", i + 1), format!("c:e:{i}")))
         .collect();
     let mut out = rows(buttons, 5);
     out.push(vec![button("☑ Select several…", "c:m:0".into())]);
@@ -800,7 +800,9 @@ impl Bridge {
                     .await;
                 Ok(())
             }
-            (Card::CloseList { items }, 'k') => {
+            // `e` is the picker's own letter. `k` is the confirm card's, so a second tap on a picker button can never answer
+            // the confirm that replaced it; `k` here is only for picker keyboards sent by an older version.
+            (Card::CloseList { items }, 'e' | 'k') => {
                 let Some(id) = items.get(n) else {
                     return self.stale(who, chat, message, stale).await;
                 };
