@@ -122,7 +122,7 @@ ollama pull qwen3:4b-instruct-2507-q4_K_M
 ```
 
 ```toml
-[ollama]
+[chat]    # the older name [ollama] still works
 enabled = true
 model = "qwen3:4b-instruct-2507-q4_K_M"
 ```
@@ -188,8 +188,8 @@ characters or over 4000 characters (use `/ask`), nor when the assistant already 
 - **A bigger model through OpenCode (`backend = "opencode"`).** A 4B local model is weak at project context and tools.
   Set `backend = "opencode"` and `model = "provider/model"` (for example `zai-coding-plan/glm-5.3-flash`, a model
   your OpenCode already has) and the same chat, tools, confirmation cards and recent activity use that model instead,
-  on your OpenCode subscription, so chatter and dispatching work never spend your coding model. `[chat]` is accepted as
-  another name for the `[ollama]` section. Ollama stays the default, and neither is a fallback for the other.
+  on your OpenCode subscription, so chatter and dispatching work never spend your coding model. The section is `[chat]`; the
+  older name `[ollama]` still works (give only one of them). Ollama stays the default, and neither is a fallback for the other.
   - It uses OpenCode's stateless text generation: one call with the configured model, **no session**, so it can't
     inherit the model you picked with `/model` for coding, has no tools, files or project instructions of its own, and
     shows up in no session list. The bridge keeps its own tool loop: the model asks for a tool with a `TOOL_CALL` line,

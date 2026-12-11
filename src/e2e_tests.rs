@@ -455,7 +455,7 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
         .handle_update(update(23, USER, USER, "private", "/new"))
         .await
         .unwrap();
-    assert_eq!(sent_texts(&tg).await[9], "Started a fresh session.");
+    assert_eq!(sent_texts(&tg).await[9], "Started a fresh session.\n📁 p · 📝 plan");
     worker.abort();
 }
 
@@ -4498,8 +4498,18 @@ async fn activity_setup(
     calls: Vec<(&'static str, Value)>,
     fail_gh: bool,
 ) -> (Arc<Bridge>, MockServer, MockServer, std::path::PathBuf) {
-    let (bridge, tg, ol, log, _oc) = activity_setup_with(dir, "", "", ollama_extra, calls, fail_gh).await;
+    let (bridge, tg, ol, log, oc) = activity_setup_with(dir, "", "", ollama_extra, calls, fail_gh).await;
+    // The caller has no use for the OpenCode mock, but the bridge talks to it for as long as the test runs. A dropped
+    // wiremock server goes back to a shared pool and is reset (or handed to another test), which made OpenCode calls
+    // here fail with 404 at random: this was the flake in `a_card_proposed_after_reading_github_activity_says_so`.
+    keep_alive(oc);
     (bridge, tg, ol, log)
+}
+
+/// Keep a mock server alive until the test process ends (see `activity_setup`).
+fn keep_alive(server: MockServer) {
+    static KEPT: std::sync::Mutex<Vec<MockServer>> = std::sync::Mutex::new(Vec::new());
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(server);
 }
 
 async fn activity_setup_with(
@@ -6087,5 +6097,92 @@ async fn help_in_a_tied_group_does_not_promise_tools_the_group_assistant_lacks()
     assert!(
         private.contains("read project activity") && private.contains("confirm buttons"),
         "{private}"
+    );
+}
+
+// ---- no folder paths in groups; /new and /spawn say where they started ----
+
+#[tokio::test]
+async fn project_lists_and_switches_name_folders_only_in_the_private_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let (group, tied) = (-100, -200);
+    let (bridge, tg, _oc, _f) = setup_full(
+        &dir.path().join("pp.sqlite3"),
+        &format!("allowed_chat_ids = [{group}, {tied}]\ngroup_projects = {{ \"{tied}\" = \"other\" }}"),
+        "[opencode.projects]\nother = \"/srv/other\"\nsecret = \"/srv/secret\"\n",
+    )
+    .await;
+    bridge.startup_checks().await.unwrap();
+    let last = async || sent_texts(&tg).await.last().unwrap().clone();
+    let mut n = 0;
+    let mut say = async |chat: i64, kind: &str, text: &str| {
+        n += 1;
+        bridge.handle_update(update(n, USER, chat, kind, text)).await.unwrap();
+    };
+    say(USER, "private", "/projects").await;
+    let t = last().await;
+    assert!(
+        t.contains("/srv/other") && t.contains("secret"),
+        "the owner's private chat shows all, with folders: {t}"
+    );
+
+    // A group that is not tied to a project names none and never a folder.
+    for text in ["/projects", "/project", "/project nosuch"] {
+        say(group, "supergroup", text).await;
+        let t = last().await;
+        assert!(
+            !t.contains("/srv") && !t.replace("another", "").contains("other") && !t.contains("secret"),
+            "{text}: {t}"
+        );
+    }
+    // A tied group names only its own project.
+    say(tied, "supergroup", "/projects").await;
+    let t = last().await;
+    assert!(
+        t.contains("other") && !t.contains("secret") && !t.contains("/srv"),
+        "{t}"
+    );
+    say(tied, "supergroup", "/project nosuch").await;
+    let t = last().await;
+    assert!(
+        t.starts_with("No project named") && !t.contains("secret") && !t.contains("/srv"),
+        "{t}"
+    );
+    // Switching by a name the owner typed still works from a group, without echoing a folder.
+    say(tied, "supergroup", "/project secret").await;
+    let t = last().await;
+    assert!(t.starts_with("Switched to secret,") && !t.contains("/srv"), "{t}");
+    say(tied, "supergroup", "/project").await;
+    let t = last().await;
+    assert!(t.contains("(not shown in a group)") && !t.contains("secret"), "{t}");
+    say(tied, "supergroup", "/project other").await;
+    say(tied, "supergroup", "/project").await;
+    assert!(last().await.contains("Current project: other"));
+}
+
+#[tokio::test]
+async fn new_and_spawn_say_where_the_new_session_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _f) = setup(&dir.path().join("ns.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/spawn look at it"))
+        .await
+        .unwrap();
+    let t = sent_texts(&tg).await;
+    let spawn = t
+        .iter()
+        .find(|x| x.starts_with("Started a new session for this"))
+        .unwrap();
+    assert!(spawn.ends_with("\n📁 p · 📝 plan"), "{spawn}");
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/new"))
+        .await
+        .unwrap();
+    let t = sent_texts(&tg).await;
+    let fresh = t.last().unwrap();
+    assert!(
+        fresh.starts_with("Started a fresh session") && fresh.ends_with("\n📁 p · 📝 plan"),
+        "{fresh}"
     );
 }

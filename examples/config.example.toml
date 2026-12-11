@@ -135,7 +135,7 @@ progress_after_secs = 10
 # (or /code), any other command, a reply to one of OpenCode's answers, or a photo or file. The chat model has no tools
 # and can't see files, projects or sessions. If Ollama is down you are told so; nothing falls back to OpenCode.
 # Pull the model first: `ollama pull qwen3:4b-instruct-2507-q4_K_M`
-# [ollama]                            # also accepted as [chat]
+# [chat]                              # the older name [ollama] still works
 # enabled = true
 # backend = "ollama"                  # or "opencode": a model OpenCode serves (below); its provider then sees the chat text
 # model = "qwen3:4b-instruct-2507-q4_K_M"   # for backend = "opencode": provider/model, e.g. "zai-coding-plan/glm-5.3-flash"

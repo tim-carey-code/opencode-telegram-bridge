@@ -163,25 +163,25 @@ async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
                 o.model,
                 have.join(", ")
             ),
-            format!("run `ollama pull {}`, or set ollama.model to one you have", o.model),
+            format!("run `ollama pull {}`, or set chat.model to one you have", o.model),
         ),
         Err(e @ ollama::Error::Unreachable(_)) => warn(
             "Ollama chat model",
             e.to_string(),
             format!(
-                "start Ollama (`ollama serve`) and check ollama.url ({}); until then plain messages say the chat model isn't answering",
+                "start Ollama (`ollama serve`) and check chat.url ({}); until then plain messages say the chat model isn't answering",
                 o.url
             ),
         ),
         Err(e) => warn(
             "Ollama chat model",
             e.to_string(),
-            "check that ollama.url points at an Ollama server",
+            "check that chat.url points at an Ollama server",
         ),
     }]
 }
 
-/// The chat model when OpenCode serves it (`ollama.backend = "opencode"`): listed among OpenCode's models.
+/// The chat model when OpenCode serves it (`chat.backend = "opencode"`): listed among OpenCode's models.
 async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> Finding {
     const NAME: &str = "OpenCode chat model";
     let oc = match crate::opencode::Client::new(&cfg.opencode) {
@@ -209,7 +209,7 @@ async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> F
                 have.len(),
                 have.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
             ),
-            "connect the model's provider in OpenCode (opencode providers login), or set ollama.model to provider/model of one it lists; the chat call uses OpenCode's global configuration, so a provider that only a project's opencode.json defines won't work for chat",
+            "connect the model's provider in OpenCode (opencode providers login), or set chat.model to provider/model of one it lists; the chat call uses OpenCode's global configuration, so a provider that only a project's opencode.json defines won't work for chat",
         ),
         Err(e) => warn(
             NAME,

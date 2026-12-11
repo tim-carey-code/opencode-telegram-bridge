@@ -999,8 +999,14 @@ impl Bridge {
                         .reply(
                             chat,
                             mid,
-                            "Started a new session for this; it runs alongside the others. \
-                             Reply to its answer to follow up there.",
+                            &format!(
+                                "Started a new session for this; it runs alongside the others. \
+                                 Reply to its answer to follow up there.{}",
+                                match self.place_line(who, chat, &session, false).await {
+                                    l if l.is_empty() => String::new(),
+                                    l => format!("\n{l}"),
+                                }
+                            ),
                         )
                         .await;
                     self.store.record_replies(chat, &sent, &session, who.id)?;
@@ -1030,7 +1036,7 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::New => {
-                let text = self.new_session(who).await?;
+                let text = self.new_session(who, chat).await?;
                 self.reply(chat, mid, &text).await;
             }
             Command::Btw("") => self.reply_only(chat, mid, "Usage: /btw <question>").await,
@@ -1110,7 +1116,7 @@ impl Bridge {
             }
             Command::Projects => self.projects_card(who, chat, mid).await?,
             Command::Project(arg) => {
-                let text = self.project_cmd(who, arg).await;
+                let text = self.project_cmd(who, arg, chat).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Help => {
@@ -1422,7 +1428,7 @@ impl Bridge {
         })
     }
 
-    async fn new_session(&self, who: &Who) -> Result<String> {
+    async fn new_session(&self, who: &Who, chat: i64) -> Result<String> {
         self.chat_forget(who);
         let dir = self.current_dir(who)?;
         let id = self.create_session(who, &dir).await?;
@@ -1436,12 +1442,24 @@ impl Bridge {
         } else {
             !self.visible_pending(who)?.is_empty()
         };
-        Ok(if busy && !who.is_owner() {
-            "Started a fresh session. Your earlier conversation is still working; say \"stop\" to drop it.".into()
+        let said = if busy && !who.is_owner() {
+            "Started a fresh session. Your earlier conversation is still working; say \"stop\" to drop it."
         } else if busy {
-            "Started a fresh session for your next prompts. Prompts already queued stay in their sessions.".into()
+            "Started a fresh session for your next prompts. Prompts already queued stay in their sessions."
         } else {
-            "Started a fresh session.".into()
+            "Started a fresh session."
+        };
+        // Where it is: project and plan or build (no title yet), and that the chat assistant forgot the old chat.
+        let line = self.place_line(who, chat, &id, false).await;
+        let forgot = if self.chat_applies(who) {
+            "\nThe chat assistant's memory of this conversation is cleared too."
+        } else {
+            ""
+        };
+        Ok(if line.is_empty() {
+            format!("{said}{forgot}")
+        } else {
+            format!("{said}\n{line}{forgot}")
         })
     }
 
