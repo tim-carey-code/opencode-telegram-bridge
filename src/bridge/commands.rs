@@ -3,7 +3,7 @@
 use anyhow::Result;
 use tracing::warn;
 
-use super::{Bridge, Who};
+use super::{Bridge, NewPrompt, Who};
 use crate::config::ModelRef;
 use crate::opencode::{ModelInfo, SessionSummary};
 use crate::store::{self, State};
@@ -360,15 +360,8 @@ impl Bridge {
         let Some(files) = self.store.attachments(last.id)? else {
             return Ok("Can't retry that prompt: the files sent with it were deleted after 7 days.".into());
         };
-        let q = self.store.enqueue_with_files(
-            update_id,
-            chat,
-            tg_message_id,
-            &last.text,
-            &session,
-            who.id,
-            &files,
-            &[],
+        let q = self.queue_prompt(
+            NewPrompt::text(update_id, chat, tg_message_id, &last.text, &session, who.id).with_files(&files, &[]),
         )?;
         self.wake.notify_one();
         let place = match q.ahead {

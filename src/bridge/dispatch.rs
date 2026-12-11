@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::chat_tools::invisible;
-use super::{Bridge, Who, deliver};
+use super::{Bridge, NewPrompt, Who, deliver};
 use crate::github;
 
 /// Sessions made for dispatched work, so they can be counted and told apart.
@@ -357,9 +357,15 @@ impl Bridge {
                 return Err(why);
             }
             // Persist first, then acknowledge.
-            self.store
-                .enqueue(update_id, chat, mid.unwrap_or(0), &prompt, &session, who.id)
-                .map_err(|e| format!("Could not queue it: {e}"))?
+            self.queue_prompt(NewPrompt::text(
+                update_id,
+                chat,
+                mid.unwrap_or(0),
+                &prompt,
+                &session,
+                who.id,
+            ))
+            .map_err(|e| format!("Could not queue it: {e}"))?
         };
         if !q.duplicate
             || matches!(

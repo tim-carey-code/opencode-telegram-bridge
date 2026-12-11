@@ -9,7 +9,7 @@
 use anyhow::Result;
 use tracing::{info, warn};
 
-use super::{Bridge, Who};
+use super::{Bridge, NewPrompt, Who};
 use crate::schedule::{self, format_utc};
 use crate::store::NewSchedule;
 
@@ -164,8 +164,14 @@ impl Bridge {
             }
             // A stable negative update ID makes a run idempotent if we crash before recording it.
             let update_id = -((s.id << 20) | (s.runs + 1));
-            self.store
-                .enqueue(update_id, s.chat_id, s.tg_message_id, &s.prompt, &session, s.user_id)?;
+            self.queue_prompt(NewPrompt::text(
+                update_id,
+                s.chat_id,
+                s.tg_message_id,
+                &s.prompt,
+                &session,
+                s.user_id,
+            ))?;
             self.store.schedule_ran(s.id, next)?;
             info!(schedule = s.id, run = s.runs + 1, "scheduled prompt queued");
             self.wake.notify_one();

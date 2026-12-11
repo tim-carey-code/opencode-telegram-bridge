@@ -294,6 +294,8 @@ impl Store {
         Ok(f(&mut conn)?)
     }
 
+    /// Tests only: the bridge queues through `Bridge::queue_prompt`, which is `enqueue_with_files`.
+    #[cfg(test)]
     /// Store a prompt for `session` (once per Telegram update) and report its place in that session's queue.
     pub fn enqueue(
         &self,

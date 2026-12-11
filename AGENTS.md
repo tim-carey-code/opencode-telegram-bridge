@@ -70,7 +70,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 ## Invariants to keep
 
 - **Persist before acknowledging.** A prompt is written to SQLite before the user is told it is
-  queued. Never acknowledge first.
+  queued. Never acknowledge first. Every prompt enters the queue through `Bridge::queue_prompt` (plain text, `/ask`,
+  files, `/spawn`, issues, chat cards, dispatch, schedules, `/retry`); a test fails if any other bridge code calls the
+  store's enqueue. A spawned session's ID comes from `spawn_session_id(update_id)`.
 - **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
   a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
   before resubmitting. Don't generate a new ID for an existing prompt.
