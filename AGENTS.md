@@ -260,7 +260,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
   filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
-  `dashboard::collect` or the same rules (every view of the status card is built for the person who asked, and only they may tap it). `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
+  `dashboard::collect` or the same rules (every view of the status card is built for the person who asked, and only they may tap it; in a group, where everyone reads it, the card names no folder, only the project the group is tied to, no session titles, quotes no prompt from another chat, and has no Dashboard view; a view is cut to fit one Telegram message, and the queue lists at most 25 prompts). `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
   rows from their own sessions and no per-person lines.
 - **The poll loop stays quick.** Each `getUpdates` update is decoded on its own (a bad one is skipped and its ID still
   moves the offset), the offset is saved once per batch, and the commands that only look things up (`/status`, `/usage`,

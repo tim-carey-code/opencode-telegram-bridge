@@ -9,6 +9,9 @@ use crate::opencode::{ModelInfo, SessionSummary};
 use crate::store::{self, State};
 
 /// A one-line preview of a prompt.
+/// Most prompts the queue view lists; the rest are counted ("… and N more").
+const MAX_QUEUE_LINES: usize = 25;
+
 pub(super) fn preview(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let mut out: String = line.chars().take(60).collect();
@@ -249,7 +252,10 @@ impl Bridge {
             .collect())
     }
 
-    pub(super) async fn queue_text(&self, who: &Who) -> Result<String> {
+    /// The queue as seen in `chat`. In a group everyone reads it: the numbering stays the one `/cancel` uses, but a
+    /// prompt sent from another chat is not quoted and sessions are not named by their (private) titles.
+    pub(super) async fn queue_text(&self, who: &Who, chat: i64) -> Result<String> {
+        let private = Self::private_chat(who, chat);
         let pending = self.visible_pending(who)?;
         if pending.is_empty() {
             return Ok("Nothing is running or waiting.".into());
@@ -257,7 +263,7 @@ impl Bridge {
         // Name sessions only when more than one has work.
         let mut labels: Vec<(Option<String>, String)> = Vec::new();
         for p in &pending {
-            if !labels.iter().any(|(s, _)| *s == p.session_id) {
+            if private && !labels.iter().any(|(s, _)| *s == p.session_id) {
                 let label = match &p.session_id {
                     Some(s) => self.session_label(s).await,
                     None => String::new(),
@@ -275,16 +281,35 @@ impl Bridge {
                 .map(|(_, l)| format!(" · {l}"))
                 .unwrap_or_default()
         };
+        let quote = |p: &crate::store::Prompt| -> String {
+            if private || p.chat_id == chat {
+                preview(&p.text)
+            } else {
+                "(a prompt from another chat)".into()
+            }
+        };
         let mut lines = Vec::new();
         let mut n = 0;
+        let mut hidden = 0;
         for p in &pending {
+            // A card is one message: past this many lines the rest is only counted.
+            if lines.len() >= MAX_QUEUE_LINES {
+                hidden += 1;
+                if p.state != State::Active {
+                    n += 1;
+                }
+                continue;
+            }
             match p.state {
-                State::Active => lines.push(format!("▶ running: {}{}", preview(&p.text), tag(p))),
+                State::Active => lines.push(format!("▶ running: {}{}", quote(p), tag(p))),
                 _ => {
                     n += 1;
-                    lines.push(format!("{n}. {}{}", preview(&p.text), tag(p)));
+                    lines.push(format!("{n}. {}{}", quote(p), tag(p)));
                 }
             }
+        }
+        if hidden > 0 {
+            lines.push(format!("… and {hidden} more"));
         }
         if n > 0 {
             lines.push(String::new());
@@ -589,7 +614,7 @@ impl Bridge {
 
     /// Whether a reply in `chat` may name folders and every project: only the owner's private chat. Anywhere others
     /// can read (a group) only the project that group is tied to is named, never a folder.
-    fn private_chat(who: &Who, chat: i64) -> bool {
+    pub(super) fn private_chat(who: &Who, chat: i64) -> bool {
         chat == who.id
     }
 

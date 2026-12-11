@@ -1091,10 +1091,7 @@ impl Bridge {
                 let text = self.usage_text(who, msg.chat.kind == "private").await?;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Status => {
-                let private = msg.chat.kind == "private";
-                self.status_card(who, chat, mid, dash::View::Status, private).await?
-            }
+            Command::Status => self.status_card(who, chat, mid, dash::View::Status).await?,
             Command::Stop(arg) => {
                 // A reply to one of a session's messages picks that session.
                 let picked = match &msg.reply_to_message {
@@ -1123,10 +1120,7 @@ impl Bridge {
                     this.reply_markdown(chat, mid, &text).await;
                 });
             }
-            Command::Queue => {
-                let private = msg.chat.kind == "private";
-                self.status_card(who, chat, mid, dash::View::Queue, private).await?
-            }
+            Command::Queue => self.status_card(who, chat, mid, dash::View::Queue).await?,
             Command::Cancel(arg) => {
                 let text = if arg.trim().eq_ignore_ascii_case("stuck") {
                     self.cancel_stuck(who).await?
@@ -1182,10 +1176,7 @@ impl Bridge {
                 let text = self.unschedule(who, arg)?;
                 self.reply_only(chat, mid, &text).await;
             }
-            Command::Dashboard => {
-                let private = msg.chat.kind == "private";
-                self.status_card(who, chat, mid, dash::View::Dashboard, private).await?
-            }
+            Command::Dashboard => self.status_card(who, chat, mid, dash::View::Dashboard).await?,
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;
@@ -1299,7 +1290,10 @@ impl Bridge {
         }
     }
 
-    async fn status_text(&self, who: &Who, private: bool) -> Result<String> {
+    /// `/status` for the chat it was asked in: the owner's private chat shows everything; anywhere else (a group)
+    /// everyone reads it, so it names no folder, no project the chat isn't tied to and no session titles.
+    async fn status_text(&self, who: &Who, chat: i64) -> Result<String> {
+        let private = Self::private_chat(who, chat);
         let pending = self.visible_pending(who)?;
         let session = self.current_session(who)?;
         let running = match self.oc.is_running(&session).await {
@@ -1324,7 +1318,7 @@ impl Bridge {
             n => format!("{n} prompts waiting."),
         };
         let mode = self.mode_line(who, &session).await;
-        let about = self.status_details(who, &session, running.is_some(), private).await;
+        let about = self.status_details(who, chat, &session, running.is_some()).await;
         let mut text = format!("{turn} {waiting}\n{mode}\n\n{about}");
         // Other sessions with work, in the order they started.
         let mut others: Vec<(String, bool, usize)> = Vec::new();
@@ -1354,7 +1348,12 @@ impl Bridge {
                 } else {
                     String::new()
                 };
-                text.push_str(&format!("\n• {}: {state}{more}", self.session_label(id).await));
+                let label = if private {
+                    self.session_label(id).await
+                } else {
+                    "another session".to_string()
+                };
+                text.push_str(&format!("\n• {label}: {state}{more}"));
             }
         }
         Ok(text)
@@ -1363,7 +1362,8 @@ impl Bridge {
     /// The details under `/status`: who you are, the project, branch, session, model and the bridge itself. An admin
     /// gets only their own project and session, and never a folder path. The folder path and the open PR are shown
     /// only to the owner in their private chat: in a group everyone can read the answer.
-    async fn status_details(&self, who: &Who, session: &str, opencode_ok: bool, private: bool) -> String {
+    async fn status_details(&self, who: &Who, chat: i64, session: &str, opencode_ok: bool) -> String {
+        let private = Self::private_chat(who, chat);
         let full = who.is_owner() && private;
         let dir = self.current_dir(who).unwrap_or_default();
         let mut lines = Vec::new();
@@ -1376,7 +1376,18 @@ impl Bridge {
             },
         };
         lines.push(format!("👤 You: {role}"));
+        // In a group only the project the group is tied to may be named (the owner's current project can be a private one).
+        let group_project = (!private).then(|| {
+            self.nameable_projects(who, chat)
+                .into_iter()
+                .find(|(_, d)| d.to_string_lossy() == dir)
+                .map(|(n, _)| n.clone())
+        });
+        let project_shown = group_project.as_ref().is_none_or(Option::is_some);
         let project = match &who.guest {
+            _ if !private => group_project
+                .flatten()
+                .unwrap_or_else(|| "(not shown in a group)".into()),
             Some(g) => g.project.0.clone(),
             None => {
                 let name = self
@@ -1396,7 +1407,7 @@ impl Bridge {
         };
         lines.push(format!("📁 Project: {project}"));
         let path = std::path::Path::new(&dir);
-        if let Some(branch) = crate::github::current_branch(path).await {
+        if project_shown && let Some(branch) = crate::github::current_branch(path).await {
             let mut line = format!("🌿 Branch: {branch}");
             // Asking GitHub is the owner's business (`gh` is logged in as them), and it is slow, so it is capped.
             if full
@@ -1414,6 +1425,12 @@ impl Bridge {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map_or_else(|| "(untitled)".to_string(), commands::preview);
+            // A title comes from the first prompt, so it can be private work: not shown in a group.
+            let title = if private {
+                title
+            } else {
+                "(title not shown in a group)".to_string()
+            };
             let short: String = session.chars().take(16).collect();
             let mut line = format!("💬 Session: {title} [{short}]");
             if let Some(t) = &info.time {
