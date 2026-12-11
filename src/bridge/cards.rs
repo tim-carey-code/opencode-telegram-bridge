@@ -38,7 +38,9 @@ pub(super) enum Card {
     CloseMulti { items: Vec<String>, selected: Vec<usize> },
     /// "Close these sessions?" for the chosen session IDs.
     CloseMultiConfirm { items: Vec<String> },
-    /// The dashboard; a tap refreshes it.
+    /// The status card (`/status`, `/queue`, `/dashboard`): buttons switch the view and refresh it.
+    Status { view: super::dash::View },
+    /// The dashboard as older versions stored it; a tap refreshes it (and turns it into a status card).
     Dashboard,
     /// Plan or build for one session.
     Mode { session: String },
@@ -714,7 +716,15 @@ impl Bridge {
                 self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
-            (Card::Dashboard, 'd') => self.refresh_dashboard(who, chat, message).await,
+            (Card::Status { view }, 'd') => {
+                self.show_status_view(who, chat, message, view, super::dash::picked_view(n))
+                    .await
+            }
+            (Card::Dashboard, 'd') => {
+                let view = super::dash::View::Dashboard;
+                self.show_status_view(who, chat, message, view, super::dash::picked_view(n))
+                    .await
+            }
             (Card::Sessions { items }, 'x') => {
                 let list = self.sessions_inner(who, "").await?;
                 let rows = close_list_buttons(&items);
