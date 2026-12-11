@@ -674,6 +674,15 @@ impl Config {
         need_token: bool,
         config_dir: Option<&Path>,
     ) -> Result<Self> {
+        // `[chat]` and `[ollama]` are two names for one section: say so, rather than a bare "duplicate field".
+        if let Ok(table) = text.parse::<toml::Table>()
+            && table.contains_key("chat")
+            && table.contains_key("ollama")
+        {
+            bail!(
+                "the config has both [chat] and [ollama]; they are the same section (the newer name is [chat]), so keep only one"
+            );
+        }
         let file: FileConfig = toml::from_str(text).context("invalid config file")?;
 
         if file.telegram.allowed_user_id.is_some_and(|id| id <= 0) || file.telegram.users.iter().any(|u| u.id <= 0) {
@@ -1396,7 +1405,8 @@ mod tests {
         );
         // Two sections would be ambiguous: refuse rather than pick one.
         let both = format!("{MINIMAL}\n[chat]\n{body}\n[ollama]\n{body}");
-        assert!(Config::parse(&both, &e).is_err());
+        let err = Config::parse(&both, &e).unwrap_err().to_string();
+        assert!(err.contains("both [chat] and [ollama]"), "{err}");
         // Error messages name the new section.
         let err = Config::parse(&format!("{MINIMAL}\n[chat]\nenabled = true\n"), &e)
             .unwrap_err()

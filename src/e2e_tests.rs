@@ -6105,51 +6105,59 @@ async fn help_in_a_tied_group_does_not_promise_tools_the_group_assistant_lacks()
 #[tokio::test]
 async fn project_lists_and_switches_name_folders_only_in_the_private_chat() {
     let dir = tempfile::tempdir().unwrap();
-    let group = -100;
+    let (group, tied) = (-100, -200);
     let (bridge, tg, _oc, _f) = setup_full(
         &dir.path().join("pp.sqlite3"),
-        &format!("allowed_chat_ids = [{group}]"),
-        "[opencode.projects]\nother = \"/srv/other\"\n",
+        &format!("allowed_chat_ids = [{group}, {tied}]\ngroup_projects = {{ \"{tied}\" = \"other\" }}"),
+        "[opencode.projects]\nother = \"/srv/other\"\nsecret = \"/srv/secret\"\n",
     )
     .await;
     bridge.startup_checks().await.unwrap();
     let last = async || sent_texts(&tg).await.last().unwrap().clone();
-    bridge
-        .handle_update(update(1, USER, USER, "private", "/projects"))
-        .await
-        .unwrap();
-    assert!(
-        last().await.contains("/srv/other"),
-        "the owner's private chat shows folders"
-    );
-    bridge
-        .handle_update(update(2, USER, group, "supergroup", "/projects"))
-        .await
-        .unwrap();
+    let mut n = 0;
+    let mut say = async |chat: i64, kind: &str, text: &str| {
+        n += 1;
+        bridge.handle_update(update(n, USER, chat, kind, text)).await.unwrap();
+    };
+    say(USER, "private", "/projects").await;
     let t = last().await;
     assert!(
-        t.contains("other") && t.contains("Projects:") && !t.contains("/srv"),
+        t.contains("/srv/other") && t.contains("secret"),
+        "the owner's private chat shows all, with folders: {t}"
+    );
+
+    // A group that is not tied to a project names none and never a folder.
+    for text in ["/projects", "/project", "/project nosuch"] {
+        say(group, "supergroup", text).await;
+        let t = last().await;
+        assert!(
+            !t.contains("/srv") && !t.replace("another", "").contains("other") && !t.contains("secret"),
+            "{text}: {t}"
+        );
+    }
+    // A tied group names only its own project.
+    say(tied, "supergroup", "/projects").await;
+    let t = last().await;
+    assert!(
+        t.contains("other") && !t.contains("secret") && !t.contains("/srv"),
         "{t}"
     );
-    bridge
-        .handle_update(update(3, USER, group, "supergroup", "/project nosuch"))
-        .await
-        .unwrap();
+    say(tied, "supergroup", "/project nosuch").await;
     let t = last().await;
-    assert!(t.contains("No project named") && !t.contains("/srv"), "{t}");
-    bridge
-        .handle_update(update(4, USER, group, "supergroup", "/project other"))
-        .await
-        .unwrap();
+    assert!(
+        t.starts_with("No project named") && !t.contains("secret") && !t.contains("/srv"),
+        "{t}"
+    );
+    // Switching by a name the owner typed still works from a group, without echoing a folder.
+    say(tied, "supergroup", "/project secret").await;
     let t = last().await;
-    assert!(t.starts_with("Switched to other,") && !t.contains("/srv"), "{t}");
-    // The card tap in a group names no folder either (the card is sent to the group, the tap edits it).
-    bridge
-        .handle_update(update(5, USER, group, "supergroup", "/project p"))
-        .await
-        .unwrap();
+    assert!(t.starts_with("Switched to secret,") && !t.contains("/srv"), "{t}");
+    say(tied, "supergroup", "/project").await;
     let t = last().await;
-    assert!(!t.contains("/srv"), "{t}");
+    assert!(t.contains("(not shown in a group)") && !t.contains("secret"), "{t}");
+    say(tied, "supergroup", "/project other").await;
+    say(tied, "supergroup", "/project").await;
+    assert!(last().await.contains("Current project: other"));
 }
 
 #[tokio::test]
