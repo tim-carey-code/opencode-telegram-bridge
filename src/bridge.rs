@@ -1189,7 +1189,7 @@ impl Bridge {
             }
             Command::Projects => self.projects_card(who, chat, mid).await?,
             Command::Project(arg) => {
-                let text = self.project_cmd(who, arg, Self::paths_ok(who, chat)).await;
+                let text = self.project_cmd(who, arg, chat).await;
                 self.reply(chat, mid, &text).await;
             }
             Command::Help => {

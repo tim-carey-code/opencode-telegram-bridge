@@ -542,9 +542,14 @@ impl Bridge {
 
     /// `/projects`: one button per configured project (owner only, checked in `dispatch` and again on the tap).
     pub(super) async fn projects_card(&self, who: &Who, chat: i64, reply_to: Option<i64>) -> Result<()> {
-        let text = self.projects_text(who, Self::paths_ok(who, chat))?;
+        let text = self.projects_text(who, chat)?;
         let current = self.current_dir(who)?;
-        let projects = &self.cfg.opencode.projects;
+        // Only the projects this chat may name (in a group: just the one it is tied to).
+        let projects = self.nameable_projects(who, chat);
+        if projects.is_empty() {
+            self.reply_only(chat, reply_to, &text).await;
+            return Ok(());
+        }
         let names: Vec<String> = projects.iter().map(|(n, _)| n.clone()).collect();
         let buttons = projects
             .iter()
@@ -688,7 +693,7 @@ impl Bridge {
                 let Some(name) = items.get(n) else {
                     return self.stale(who, chat, message, stale).await;
                 };
-                let text = match self.project_inner(who, name, Self::paths_ok(who, chat)).await {
+                let text = match self.project_inner(who, name, chat).await {
                     Ok(t) => t,
                     Err(e) => format!("/project failed: {e:#}"),
                 };

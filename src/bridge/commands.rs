@@ -580,61 +580,73 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn project_cmd(&self, who: &Who, arg: &str, paths: bool) -> String {
-        match self.project_inner(who, arg.trim(), paths).await {
+    pub(super) async fn project_cmd(&self, who: &Who, arg: &str, chat: i64) -> String {
+        match self.project_inner(who, arg.trim(), chat).await {
             Ok(t) => t,
             Err(e) => format!("/project failed: {e:#}"),
         }
     }
 
-    /// Whether a reply in `chat` may name folders: only the owner's private chat. A group (or anywhere others can read)
-    /// gets project names only.
-    pub(super) fn paths_ok(who: &Who, chat: i64) -> bool {
+    /// Whether a reply in `chat` may name folders and every project: only the owner's private chat. Anywhere others
+    /// can read (a group) only the project that group is tied to is named, never a folder.
+    fn private_chat(who: &Who, chat: i64) -> bool {
         chat == who.id
     }
 
-    /// The project list for `/projects`, with the current one marked (folders only when `paths`).
-    pub(super) fn projects_text(&self, who: &Who, paths: bool) -> Result<String> {
-        let current = self.current_dir(who)?;
-        let lines: Vec<String> = self
-            .cfg
-            .opencode
-            .projects
-            .iter()
+    /// The projects a reply in `chat` may name: all of them in the owner's private chat, in a group only the one that
+    /// group is tied to (`telegram.group_projects`), like the where-am-I line.
+    pub(super) fn nameable_projects(&self, who: &Who, chat: i64) -> Vec<&(String, std::path::PathBuf)> {
+        let all = &self.cfg.opencode.projects;
+        if Self::private_chat(who, chat) {
+            return all.iter().collect();
+        }
+        let tied = self.cfg.telegram.group_projects.iter().find(|(id, _, _)| *id == chat);
+        all.iter()
+            .filter(|(_, dir)| tied.is_some_and(|(_, _, d)| d == dir))
+            .collect()
+    }
+
+    /// A project list (the current one marked), folders only in the private chat.
+    fn project_lines(&self, who: &Who, chat: i64, current: &str) -> Vec<String> {
+        let private = Self::private_chat(who, chat);
+        self.nameable_projects(who, chat)
+            .into_iter()
             .map(|(name, dir)| {
                 let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
-                if paths {
+                if private {
                     format!("{mark} {name} ({})", dir.display())
                 } else {
                     format!("{mark} {name}")
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// The project list for `/projects`.
+    pub(super) fn projects_text(&self, who: &Who, chat: i64) -> Result<String> {
+        let current = self.current_dir(who)?;
+        let lines = self.project_lines(who, chat, &current);
+        if lines.is_empty() {
+            return Ok(
+                "This group isn't tied to a project, so no project names are shown here. Use your private chat with the bot."
+                    .into(),
+            );
+        }
         Ok(format!("Projects:\n{}\n\nTap one to switch.", lines.join("\n")))
     }
 
-    pub(super) async fn project_inner(&self, who: &Who, arg: &str, paths: bool) -> Result<String> {
+    pub(super) async fn project_inner(&self, who: &Who, arg: &str, chat: i64) -> Result<String> {
         let projects = &self.cfg.opencode.projects;
         let current = self.current_dir(who)?;
-        let list = || {
-            projects
-                .iter()
-                .map(|(name, dir)| {
-                    let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
-                    if paths {
-                        format!("{mark} {name} ({})", dir.display())
-                    } else {
-                        format!("{mark} {name}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let list = || self.project_lines(who, chat, &current).join("\n");
         if arg.is_empty() {
-            let name = projects
-                .iter()
-                .find(|(_, d)| d.to_string_lossy() == current)
-                .map_or(current.as_str(), |(n, _)| n.as_str());
+            // In a group only the project that group is tied to is named.
+            let named = self.nameable_projects(who, chat);
+            let name = match named.iter().find(|(_, d)| d.to_string_lossy() == current) {
+                Some((n, _)) => n.as_str(),
+                None if Self::private_chat(who, chat) => current.as_str(),
+                None => "(not shown in a group)",
+            };
             let hint = if projects.len() > 1 {
                 "Send /projects to pick another with a tap, or /project <name> to switch by name."
             } else {
@@ -643,7 +655,12 @@ impl Bridge {
             return Ok(format!("Current project: {name}\n\n{hint}"));
         }
         let Some((name, dir)) = projects.iter().find(|(n, _)| n.eq_ignore_ascii_case(arg)) else {
-            return Ok(format!("No project named {arg:?}.\n\nProjects:\n{}", list()));
+            let lines = list();
+            return Ok(if lines.is_empty() {
+                format!("No project named {arg:?}.")
+            } else {
+                format!("No project named {arg:?}.\n\nProjects:\n{lines}")
+            });
         };
         let dir = dir.to_string_lossy().into_owned();
         if dir == current {
@@ -668,7 +685,11 @@ impl Bridge {
         if let Err(e) = self.apply_model(who, &session, &dir).await {
             warn!("cannot apply the model in {dir}: {e:#}");
         }
-        let at = if paths { format!(" ({dir})") } else { String::new() };
+        let at = if Self::private_chat(who, chat) {
+            format!(" ({dir})")
+        } else {
+            String::new()
+        };
         Ok(format!(
             "Switched to {name}{at}, {} session.",
             if resumed { "resuming its" } else { "with a new" }

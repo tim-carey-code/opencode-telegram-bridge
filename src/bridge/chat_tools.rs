@@ -484,7 +484,7 @@ impl Bridge {
                 }
             }
             ToolAction::Stop { all } => self.stop(who, if all { "all" } else { "" }, None).await?,
-            ToolAction::Project { name } => match self.project_inner(who, &name, Self::paths_ok(who, chat)).await {
+            ToolAction::Project { name } => match self.project_inner(who, &name, chat).await {
                 Ok(t) => t,
                 Err(e) => format!("/project failed: {e:#}"),
             },
