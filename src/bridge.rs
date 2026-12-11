@@ -13,64 +13,6 @@ use crate::opencode::{self, TurnResult};
 use crate::store::{self, Prompt, State, Store};
 use crate::telegram::{self, Update};
 
-/// The command menu shown in Telegram when you type "/".
-pub const COMMANDS: &[(&str, &str)] = &[
-    ("ask", "Queue a prompt for OpenCode (handy in groups): /ask <prompt>"),
-    ("code", "Same as /ask"),
-    ("btw", "Side question from the current context, kept out of history"),
-    ("status", "Turn, queue, project, branch, session, model and bridge info"),
-    ("queue", "List the running and waiting prompts"),
-    ("cancel", "Drop a waiting prompt: /cancel <n>, or /cancel stuck"),
-    ("stop", "Interrupt the current turn: /stop all for every session"),
-    ("retry", "Run the last finished prompt again"),
-    ("models", "List the available models: /models [filter]"),
-    ("model", "Show or switch the model: /model <name>"),
-    ("effort", "Show or set reasoning effort: /effort <level>"),
-    ("mode", "Plan (read-only) or build: /mode [plan|build]"),
-    ("compact", "Summarise the session's history to keep it small"),
-    ("projects", "List the projects; tap one to switch"),
-    ("project", "Show the current project, or switch: /project <name>"),
-    ("undo", "Put back the files the last turn changed"),
-    ("usage", "Tokens and cost, today and this week"),
-    ("spawn", "Run a prompt or GitHub issue (#12) in a new session"),
-    ("new", "Start a fresh session"),
-    ("sessions", "List this project's sessions, or switch: /sessions <n>"),
-    (
-        "schedule",
-        "Run a prompt later or repeatedly: /schedule daily 09:00 <prompt>",
-    ),
-    ("schedules", "List scheduled prompts"),
-    ("unschedule", "Remove a schedule: /unschedule <n>"),
-    ("dashboard", "Sessions, queue and recent errors in one message"),
-    ("help", "What this bot can do"),
-];
-
-const HELP: &str = "Send any text to queue it as a prompt for OpenCode. In a group, use /ask <prompt>, \
-mention the bot, or reply to one of its messages.\n\n\
-/ask <prompt> - queue a prompt\n\
-/btw <question> - side question from the session's current context; not added to its history\n\
-/status - turn and queue, then project, branch, session, model and effort, and the bridge's version and uptime\n\
-/queue - list the running and waiting prompts\n\
-/cancel <n> - drop waiting prompt n from /queue; /cancel stuck - drop a running prompt OpenCode is no longer working on\n\
-/stop [all] - interrupt the current session's turn, or every running turn\n\
-/retry - run the last finished prompt again\n\
-/models [filter] - list the available models, by provider\n\
-/model [name|default] - show or switch the model\n\
-/effort [level|default] - show or set reasoning effort\n\
-/mode [plan|build] - read-only plan mode (the default) or build mode, if you may use it (as a reply: that answer's session)\n\
-/compact - summarise the session's history\n\
-/projects - list the projects as buttons; tap one to switch (owner only)\n\
-/project [name] - show the current project, or switch to one by name (owner only)\n\
-/undo - put back the files the last turn changed and drop that turn (asks first)\n\
-/usage - tokens and cost today and this week, per model (the owner also sees per person)\n\
-/spawn <prompt> or /spawn #12 - run a prompt (or GitHub issue 12 of this project) in a new session, in parallel with the others; an issue session becomes your current one\n\
-/new - start a fresh session for your next prompts\n\
-/sessions [n] - list this project's sessions, or switch to session n\n\
-/schedule in 30m|every 2h|daily 09:00 <prompt> - run a prompt later or repeatedly in a read-only session (UTC, owner only)\n\
-/schedules, /unschedule <n> - list or remove schedules\n\n\
-/dashboard - sessions, what each is doing, the queue and recent errors, with a Refresh button\n\n\
-Reply to one of the bot's answers to continue that answer's session.";
-
 /// Added to every admin prompt. Admins just say what they want; they can't run commands or change the agent's rules,
 /// and the agent must not suggest otherwise. Deterministic, so a re-send after a restart sends the same text.
 fn admin_note(owner: &str) -> String {
@@ -99,33 +41,21 @@ fn plain_command(text: &str) -> Option<&'static str> {
     }
 }
 
-/// `/help` for an admin who also has the local chat model (`for_admins`): plain messages chat, `/ask` is the one command.
-fn admin_chat_help(owner: &str, project: &str, build: bool) -> String {
-    let what = if build {
-        "I can read and change the code there"
-    } else {
-        "I can read the code there and answer questions, but not change files"
-    };
+/// `/help` for an admin who also has the local chat model (`for_admins`): the routing table (plain messages chat,
+/// `/ask` is the one command), then the plain phrases.
+fn admin_chat_help(owner: &str, routes: &str) -> String {
     format!(
-        "Plain messages chat with a small local model that can't see your project. To work in the {project} \
-         project ({what}), start your message with /ask, or reply to one of my project answers to continue it.\n\n\
-         Say \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh conversation (I \
-         forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
+        "{routes}\n\nSay \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh \
+         conversation (I forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
     )
 }
 
 /// `/help` for an admin: what to say, not which commands exist.
-fn admin_help(owner: &str, project: &str, build: bool) -> String {
-    let what = if build {
-        "I can read and change the code there"
-    } else {
-        "I can read the code there and answer questions, but not change files"
-    };
+fn admin_help(owner: &str, routes: &str) -> String {
     format!(
-        "Just mention me (or reply to one of my messages) and say what you want. I work in the {project} project: \
-         {what}.\n\nReplying to one of my answers continues that conversation; anything else continues the \
-         latest one.\n\nSay \"stop\" to interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh \
-         conversation (I forget the old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
+        "Just mention me (or reply to one of my messages) and say what you want.\n\n{routes}\n\nSay \"stop\" to \
+         interrupt me, \"status\" to see what I'm doing, or \"start over\" for a fresh conversation (I forget the \
+         old one).\n\nIf I say I can't do something, {owner} can change what I'm allowed to do."
     )
 }
 
@@ -147,6 +77,7 @@ mod issue;
 mod mode;
 mod pr;
 mod progress;
+mod registry;
 mod schedule;
 mod silence;
 mod undo;
@@ -218,33 +149,9 @@ fn parse_command(text: &str) -> Command<'_> {
     };
     // `/cmd@botname` is how Telegram addresses commands in menus.
     let name = head.split('@').next().unwrap_or(head);
-    match name.to_ascii_lowercase().as_str() {
-        "ask" | "code" => Command::Ask(args),
-        "btw" => Command::Btw(args),
-        "status" => Command::Status,
-        "stop" => Command::Stop(args),
-        "spawn" => Command::Spawn(args),
-        "undo" => Command::Undo,
-        "usage" => Command::Usage,
-        "issue" => Command::Issue(args),
-        "new" => Command::New,
-        "queue" => Command::Queue,
-        "cancel" => Command::Cancel(args),
-        "retry" => Command::Retry,
-        "model" => Command::Model(args),
-        "models" => Command::Models(args),
-        "sessions" | "session" => Command::Sessions(args),
-        "effort" => Command::Effort(args),
-        "schedule" => Command::Schedule(args),
-        "schedules" => Command::Schedules,
-        "unschedule" => Command::Unschedule(args),
-        "dashboard" | "dash" => Command::Dashboard,
-        "mode" => Command::Mode(args),
-        "compact" => Command::Compact,
-        "project" => Command::Project(args),
-        "projects" => Command::Projects,
-        "help" | "start" => Command::Help,
-        _ => Command::Unknown(name),
+    match registry::lookup(name) {
+        Some(found) => found.id.command(args),
+        None => Command::Unknown(name),
     }
 }
 
@@ -475,9 +382,7 @@ impl Bridge {
         }
 
         // Replace any command menu another program registered for this bot.
-        if let Err(e) = self.tg.set_commands(COMMANDS).await {
-            warn!("could not update the bot's command menu: {e}");
-        }
+        self.set_menus().await;
 
         let hook = self
             .tg
@@ -990,10 +895,7 @@ impl Bridge {
         };
         // Commands that only look things up (some call OpenCode, which can be slow) and /stop run off the poll loop, so
         // they never hold up the messages after them, and /stop is never stuck behind a slow /status.
-        if matches!(
-            parse_command(&text),
-            Command::Status | Command::Usage | Command::Dashboard | Command::Queue | Command::Stop(_)
-        ) {
+        if registry::runs_off_loop(&text) {
             let this = Arc::clone(self);
             let update_id = update.update_id;
             let task = tokio::spawn(async move {
@@ -1037,15 +939,7 @@ impl Bridge {
         let chat = msg.chat.id;
         let mid = Some(msg.message_id);
         let command = parse_command(text);
-        if !who.is_owner()
-            && let Command::Project(_)
-            | Command::Projects
-            | Command::Spawn(_)
-            | Command::Issue(_)
-            | Command::Schedule(_)
-            | Command::Schedules
-            | Command::Unschedule(_) = command
-        {
+        if !who.is_owner() && registry::owner_only(text) {
             let text = format!("Only {} can do that.", self.cfg.telegram.owner_name);
             self.reply_only(chat, mid, &text).await;
             return Ok(());
@@ -1193,6 +1087,10 @@ impl Bridge {
                 };
                 self.mode_cmd(who, chat, mid, arg, picked).await?
             }
+            Command::Schedule("") => {
+                let text = self.schedules_text(who)?;
+                self.reply_only(chat, mid, &text).await;
+            }
             Command::Schedule(args) => {
                 let text = self.schedule_cmd(who, chat, msg.message_id, args)?;
                 self.reply_only(chat, mid, &text).await;
@@ -1215,24 +1113,24 @@ impl Bridge {
                 let text = self.project_cmd(who, arg).await;
                 self.reply(chat, mid, &text).await;
             }
-            Command::Help => match &who.guest {
-                None => {
-                    let text = self.help_text(who);
-                    self.reply_only(chat, mid, &text).await
-                }
-                Some(g) => {
-                    let build = self.starts_in_build(who);
-                    let owner = &self.cfg.telegram.owner_name;
-                    let text = if self.chat_applies(who) {
-                        admin_chat_help(owner, &g.project.0, build)
-                    } else {
-                        admin_help(owner, &g.project.0, build)
-                    };
-                    self.reply_only(chat, mid, &text).await
-                }
-            },
+            Command::Help => {
+                let private = msg.chat.kind == "private";
+                let text = match &who.guest {
+                    None => self.help_text(who, private, chat),
+                    Some(_) => {
+                        let routes = registry::routes_text(&self.route_ctx(who, private, chat));
+                        let owner = &self.cfg.telegram.owner_name;
+                        if self.chat_applies(who) {
+                            admin_chat_help(owner, &routes)
+                        } else {
+                            admin_help(owner, &routes)
+                        }
+                    }
+                };
+                self.reply_only(chat, mid, &text).await
+            }
             Command::Unknown(name) if who.is_owner() => {
-                let help = self.help_text(who);
+                let help = self.help_text(who, msg.chat.kind == "private", chat);
                 self.reply(chat, mid, &format!("Unknown command /{name}.\n\n{help}"))
                     .await;
             }
@@ -1248,13 +1146,43 @@ impl Bridge {
         Ok(())
     }
 
-    /// `/help` for the owner: the command list, led by how plain messages are handled.
-    fn help_text(&self, who: &Who) -> String {
-        match self.chat_help_note(who) {
-            // The built-in text's first paragraph says plain messages go to OpenCode; replace it.
-            Some(note) => format!("{note}\n\n{}", HELP.split_once("\n\n").map_or(HELP, |(_, rest)| rest)),
-            None => HELP.to_string(),
+    /// Telegram's "/" menus: the short one (ask, new, status, stop, help) for everyone, in groups and for admins, and the
+    /// full one in the owner's private chat only. Both are written from the command table; the menu hides nothing a
+    /// person can't use anyway, since every command checks who runs it.
+    async fn set_menus(&self) {
+        if let Err(e) = self.tg.clear_commands().await {
+            warn!("could not clear the bot's old command menus: {e}");
         }
+        if let Err(e) = self.tg.set_commands(&registry::menu(false), None).await {
+            warn!("could not update the bot's command menu: {e}");
+        }
+        let owner = self.cfg.telegram.allowed_user_id;
+        if let Err(e) = self.tg.set_commands(&registry::menu(true), Some(owner)).await {
+            warn!("could not set the owner's full command menu: {e}");
+        }
+    }
+
+    /// What `/help` says about where messages go, for this person here.
+    fn route_ctx(&self, who: &Who, private: bool, chat: i64) -> registry::RouteCtx {
+        let chat_desc = self.chat_applies(who).then(|| self.describe_chat()).flatten();
+        registry::RouteCtx {
+            owner: who.is_owner(),
+            private,
+            chat: chat_desc,
+            tools: self.chat.as_ref().is_some_and(|c| c.tools_enabled()),
+            group_tied: self.cfg.telegram.group_projects.iter().any(|(id, _, _)| *id == chat),
+            project: who.guest.as_ref().map(|g| g.project.0.clone()),
+            build: self.starts_in_build(who),
+        }
+    }
+
+    /// `/help` for the owner: where messages go, then every command, grouped.
+    fn help_text(&self, who: &Who, private: bool, chat: i64) -> String {
+        format!(
+            "{}\n\n{}\n\nReply to one of my work answers to continue that answer's session.",
+            registry::routes_text(&self.route_ctx(who, private, chat)),
+            registry::command_help()
+        )
     }
 
     /// Send model output, rendering its Markdown.
@@ -1919,6 +1847,16 @@ impl Bridge {
 /// The key that marks a prompt as dropped by `/cancel stuck`.
 pub(super) fn cancel_key(prompt: i64) -> String {
     format!("cancel:{prompt}")
+}
+
+/// The visible commands only the owner may run, for tests in other modules.
+#[cfg(test)]
+pub(crate) fn owner_only_names_for_test() -> Vec<&'static str> {
+    registry::SPECS
+        .iter()
+        .filter(|s| s.access == registry::Access::OwnerOnly)
+        .map(|s| s.name)
+        .collect()
 }
 
 #[cfg(test)]

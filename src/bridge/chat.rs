@@ -127,17 +127,13 @@ impl Bridge {
         }
     }
 
-    /// A short note for `/help`, when plain messages go to the chat model.
-    pub(super) fn chat_help_note(&self, who: &Who) -> Option<String> {
-        let c = self.chat.as_ref().filter(|_| self.chat_applies(who))?;
-        let who_is_it = match c.client.host() {
+    /// What the chat model is, for `/help`'s routing table.
+    pub(super) fn describe_chat(&self) -> Option<String> {
+        let c = self.chat.as_ref()?;
+        Some(match c.client.host() {
             Host::Ollama => format!("a small local model ({})", c.cfg.model),
             Host::OpenCode => format!("{} through OpenCode", c.cfg.model),
-        };
-        Some(format!(
-            "Plain messages chat with {who_is_it}, which has no coding tools and can't see your files. \
-             To work with OpenCode, use /ask <prompt> (or /code), reply to one of its answers, or send a photo or file."
-        ))
+        })
     }
 
     /// Forget this person's chat history, in every chat (`/new`).
@@ -233,21 +229,14 @@ impl Bridge {
             None => ChatMessage::user(text),
         });
         let specs = scope.map(chat_tools::specs).unwrap_or_default();
+        let mut exchange = chat_tools::Exchange {
+            update_id,
+            text: text.to_string(),
+            github: with_github,
+            ..Default::default()
+        };
         let result = self
-            .chat_rounds(
-                c,
-                &mut messages,
-                &specs,
-                who,
-                chat,
-                reply_to,
-                chat_tools::Exchange {
-                    update_id,
-                    text: text.to_string(),
-                    github: with_github,
-                    ..Default::default()
-                },
-            )
+            .chat_rounds(c, &mut messages, &specs, who, chat, reply_to, &mut exchange)
             .await;
         typing.abort();
 
@@ -268,8 +257,17 @@ impl Bridge {
                 drop(history);
                 // The label is added by the bridge, after the model's text, so a chat answer is never mistaken for
                 // OpenCode's (or for a "Queued" acknowledgement). It is not part of the history.
-                self.reply_markdown(chat, reply_to, &format!("{answer}\n\n{}", label(c.client.host())))
-                    .await;
+                let answer = format!("{answer}\n\n{}", label(c.client.host()));
+                // The owner gets a button under the answer that sends their own message, word for word, to a new
+                // read-only plan session (see `send_to_opencode_tap`): the way from "that's a coding question" to
+                // OpenCode without retyping it, and without the model deciding anything.
+                // Not when the model already proposed a confirm card for this message: two ways to act on one answer is
+                // one too many.
+                if !exchange.proposed && self.send_button_applies(who, chat, text) {
+                    self.send_with_send_button(who, chat, reply_to, &answer, text).await;
+                } else {
+                    self.reply_markdown(chat, reply_to, &answer).await;
+                }
             }
             Err(e) => {
                 // The error text holds no URL and no message content; log it for the person running the bot.
@@ -292,7 +290,7 @@ impl Bridge {
         who: &Who,
         chat: i64,
         reply_to: Option<i64>,
-        mut ex: chat_tools::Exchange,
+        ex: &mut chat_tools::Exchange,
     ) -> Result<Option<String>, ollama::Error> {
         for round in 0..chat_tools::MAX_ROUNDS {
             // The last round offers no tools, so the model has to answer in words.
@@ -302,7 +300,7 @@ impl Bridge {
                 Reply::Calls(calls) => {
                     messages.push(ChatMessage::assistant_calls(calls.clone()));
                     for call in &calls {
-                        let out = self.run_tool(who, chat, reply_to, call, &mut ex).await;
+                        let out = self.run_tool(who, chat, reply_to, call, ex).await;
                         messages.push(ChatMessage::tool(&call.name, out));
                     }
                     if ex.dispatched {

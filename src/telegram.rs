@@ -287,12 +287,9 @@ impl Client {
         self.call("getMe", json!({}), Duration::from_secs(20)).await
     }
 
-    /// Replace the bot's command menu, clearing menus left by other programs in broader scopes.
-    pub async fn set_commands(&self, commands: &[(&str, &str)]) -> Result<(), Error> {
-        let list: Vec<Value> = commands
-            .iter()
-            .map(|(c, d)| json!({ "command": c, "description": d }))
-            .collect();
+    /// Delete the command menus other programs (or an older version of this one) registered in the broad scopes, so
+    /// the default menu is the one that shows.
+    pub async fn clear_commands(&self) -> Result<(), Error> {
         for scope in ["all_private_chats", "all_group_chats", "all_chat_administrators"] {
             self.call::<Value>(
                 "deleteMyCommands",
@@ -301,7 +298,21 @@ impl Client {
             )
             .await?;
         }
-        self.call::<Value>("setMyCommands", json!({ "commands": list }), Duration::from_secs(20))
+        Ok(())
+    }
+
+    /// Set a command menu: the default one (everyone, groups included), or, with `chat`, the one that shows only in
+    /// that chat (it wins over the default there). A menu is cosmetic: who may run what is checked when a command runs.
+    pub async fn set_commands(&self, commands: &[(&str, &str)], chat: Option<i64>) -> Result<(), Error> {
+        let list: Vec<Value> = commands
+            .iter()
+            .map(|(c, d)| json!({ "command": c, "description": d }))
+            .collect();
+        let mut body = json!({ "commands": list });
+        if let Some(chat_id) = chat {
+            body["scope"] = json!({ "type": "chat", "chat_id": chat_id });
+        }
+        self.call::<Value>("setMyCommands", body, Duration::from_secs(20))
             .await
             .map(|_| ())
     }
@@ -354,10 +365,23 @@ impl Client {
     /// past the limit once rendered, is sent as plain text instead.
     /// Returns the IDs of the messages sent.
     pub async fn send_markdown(&self, chat_id: i64, text: &str, reply_to: Option<i64>) -> Result<Vec<i64>, Error> {
+        self.send_markdown_with_buttons(chat_id, text, reply_to, &[]).await
+    }
+
+    /// Like [`Self::send_markdown`], with an inline keyboard (rows of buttons) on the last message. No rows, no keyboard.
+    pub async fn send_markdown_with_buttons(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_to: Option<i64>,
+        rows: &[Vec<Button>],
+    ) -> Result<Vec<i64>, Error> {
+        let chunks = Self::markdown_chunks(text);
         let mut sent = Vec::new();
-        for (i, chunk) in Self::markdown_chunks(text).iter().enumerate() {
+        for (i, chunk) in chunks.iter().enumerate() {
+            let markup = (i + 1 == chunks.len() && !rows.is_empty()).then(|| keyboard(rows));
             sent.extend(
-                self.send_markdown_chunk(chat_id, chunk, if i == 0 { reply_to } else { None })
+                self.send_markdown_chunk_with(chat_id, chunk, if i == 0 { reply_to } else { None }, markup)
                     .await?,
             );
         }
@@ -371,10 +395,24 @@ impl Client {
         chunk: &str,
         reply_to: Option<i64>,
     ) -> Result<Vec<i64>, Error> {
+        self.send_markdown_chunk_with(chat_id, chunk, reply_to, None).await
+    }
+
+    /// One chunk, with `markup` (a keyboard) on the last message it takes.
+    async fn send_markdown_chunk_with(
+        &self,
+        chat_id: i64,
+        chunk: &str,
+        reply_to: Option<i64>,
+        markup: Option<Value>,
+    ) -> Result<Vec<i64>, Error> {
         let html = markdown::to_telegram_html(chunk);
         if !html.trim().is_empty() && utf16_len(&html) <= MAX_MESSAGE_LEN {
             let mut body = self.message_body(chat_id, &html, reply_to);
             body["parse_mode"] = json!("HTML");
+            if let Some(m) = &markup {
+                body["reply_markup"] = m.clone();
+            }
             match self.send_with_retry(body).await {
                 Ok(id) => return Ok(vec![id]),
                 Err(Error::Api {
@@ -386,11 +424,30 @@ impl Client {
             }
         }
         let mut sent = Vec::new();
-        for (j, part) in split_message(chunk, MAX_MESSAGE_LEN).iter().enumerate() {
-            let body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
+        let parts = split_message(chunk, MAX_MESSAGE_LEN);
+        for (j, part) in parts.iter().enumerate() {
+            let mut body = self.message_body(chat_id, part, if j == 0 { reply_to } else { None });
+            if j + 1 == parts.len()
+                && let Some(m) = &markup
+            {
+                body["reply_markup"] = m.clone();
+            }
             sent.push(self.send_with_retry(body).await?);
         }
         Ok(sent)
+    }
+
+    /// Take the buttons off a message, leaving its text as it is.
+    pub async fn clear_keyboard(&self, chat_id: i64, message_id: i64) -> Result<(), Error> {
+        let body = json!({ "chat_id": chat_id, "message_id": message_id, "reply_markup": keyboard(&[]) });
+        match self
+            .call::<Value>("editMessageReplyMarkup", body, Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Error::Api { description, .. }) if description.contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Send one plain-text message with an inline keyboard (rows of buttons); returns its ID.
