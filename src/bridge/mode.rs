@@ -247,8 +247,10 @@ impl Bridge {
                     return Ok(());
                 }
                 let (text, rows) = self.confirm_card(who, &session).await;
-                self.send_card(who, chat, reply_to, &text, &rows, &Card::ModeConfirm { session })
-                    .await;
+                let card = Card::Confirm {
+                    action: super::cards::ConfirmAction::Build { session },
+                };
+                self.send_card(who, chat, reply_to, &text, &rows, &card).await;
             }
             _ => {
                 self.reply_only(chat, reply_to, "Usage: /mode, /mode plan or /mode build")
@@ -285,11 +287,7 @@ impl Bridge {
         let text = format!(
             "Switch {label} to build mode?\n\nThe agent will be able to {what} /mode plan switches back.{issue}"
         );
-        let rows = vec![vec![
-            ("✅ Yes, build".to_string(), "c:o:2".to_string()),
-            ("Cancel".to_string(), "c:o:3".to_string()),
-        ]];
-        (text, rows)
+        (text, super::cards::confirm_rows("✅ Yes, build"))
     }
 
     /// Switch `session` to build or plan. Refused while it runs a turn, so a turn never changes mode midway.

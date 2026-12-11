@@ -32,11 +32,13 @@ pub(super) enum Card {
     Sessions { items: Vec<String> },
     /// Session IDs offered by "Close a session…".
     CloseList { items: Vec<String> },
-    /// "Close this session?" for one session.
+    /// A yes/no question (`ConfirmAction`): one card, one set of buttons (`c:k:0` yes, `c:k:1` cancel), one tap path.
+    Confirm { action: ConfirmAction },
+    /// Older versions' "Close this session?"; still answered, through [`Card::confirm_parts`].
     CloseConfirm { session: String },
     /// Toggle buttons for closing several sessions at once; `selected` are indexes into `items`.
     CloseMulti { items: Vec<String>, selected: Vec<usize> },
-    /// "Close these sessions?" for the chosen session IDs.
+    /// Older versions' "Close these sessions?" for the chosen session IDs.
     CloseMultiConfirm { items: Vec<String> },
     /// The status card (`/status`, `/queue`, `/dashboard`): buttons switch the view and refresh it.
     Status { view: super::dash::View },
@@ -44,9 +46,9 @@ pub(super) enum Card {
     Dashboard,
     /// Plan or build for one session.
     Mode { session: String },
-    /// "Switch to build?" for one session.
+    /// Older versions' "Switch to build?" for one session.
     ModeConfirm { session: String },
-    /// "Undo the last turn?" for one session; `message_id` is that turn's prompt.
+    /// Older versions' "Undo the last turn?" for one session; `message_id` is that turn's prompt.
     Undo { session: String, message_id: String },
     /// "Do what the chat assistant proposed?" (`chat_tools`): Confirm runs the stored action, once.
     Tool { action: super::chat_tools::ToolAction },
@@ -81,6 +83,72 @@ pub(super) enum Card {
         /// The listed files, committed exactly as shown.
         files: Vec<crate::github::Entry>,
     },
+}
+
+/// What a [`Card::Confirm`] will do when the person taps yes. The tap re-checks everything the action depends on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub(super) enum ConfirmAction {
+    /// Archive these sessions (one or several), each re-checked as the person's own.
+    Close { sessions: Vec<String> },
+    /// Switch one session to build mode.
+    Build { session: String },
+    /// Undo one session's last turn; `message_id` is that turn's prompt.
+    Undo { session: String, message_id: String },
+}
+
+impl ConfirmAction {
+    /// Whether a yes moves the person's current session or mode, so the tap has to run on the poll loop (see
+    /// [`Card::switches_context`]): building changes the mode the next message runs in, and closing the current
+    /// session moves them to another one. Closing others and undoing can wait.
+    fn switches_context(&self, current: &str) -> bool {
+        match self {
+            ConfirmAction::Close { sessions } => sessions.iter().any(|s| s == current),
+            ConfirmAction::Build { .. } => true,
+            ConfirmAction::Undo { .. } => false,
+        }
+    }
+}
+
+/// The two buttons of every confirm card.
+pub(super) fn confirm_rows(yes: &str) -> Vec<Vec<Button>> {
+    vec![vec![button(yes, "c:k:0".into()), button("Cancel", "c:k:1".into())]]
+}
+
+impl Card {
+    /// A yes/no card as its action and whether this tap says yes: the current [`Card::Confirm`], or one of the four
+    /// older cards (stored by older versions, with their own button numbers) read the same way.
+    fn confirm_parts(&self, action: char, n: usize) -> Option<(ConfirmAction, bool)> {
+        match (self, action) {
+            (Card::Confirm { action: a }, 'k') => Some((a.clone(), n == 0)),
+            (Card::CloseConfirm { session }, 'y') => Some((
+                ConfirmAction::Close {
+                    sessions: vec![session.clone()],
+                },
+                n == 0,
+            )),
+            (Card::CloseMultiConfirm { items }, 'y') => Some((
+                ConfirmAction::Close {
+                    sessions: items.clone(),
+                },
+                n == 0,
+            )),
+            (Card::ModeConfirm { session }, 'o') => Some((
+                ConfirmAction::Build {
+                    session: session.clone(),
+                },
+                n == 2,
+            )),
+            (Card::Undo { session, message_id }, 'u') => Some((
+                ConfirmAction::Undo {
+                    session: session.clone(),
+                    message_id: message_id.clone(),
+                },
+                n == 0,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// A card as stored: who asked for it, and what it offers. Only that person may tap it.
@@ -255,7 +323,7 @@ fn close_list_buttons(ids: &[String]) -> Vec<Vec<Button>> {
     let buttons = ids
         .iter()
         .enumerate()
-        .map(|(i, _)| button(format!("{}", i + 1), format!("c:k:{i}")))
+        .map(|(i, _)| button(format!("{}", i + 1), format!("c:e:{i}")))
         .collect();
     let mut out = rows(buttons, 5);
     out.push(vec![button("☑ Select several…", "c:m:0".into())]);
@@ -308,13 +376,12 @@ impl Card {
                 },
                 'q',
             ) => n == 0,
-            // "Yes, build" and "Plan": a prompt sent right after must run in the mode the person chose.
-            (Card::ModeConfirm { .. }, 'o') => n == 2,
+            // "Plan": a prompt sent right after must run in the mode the person chose.
             (Card::Mode { .. }, 'o') => n == 0,
-            // Closing the current session moves the person to another one; closing others can wait.
-            (Card::CloseConfirm { session }, 'y') => n == 0 && session == current,
-            (Card::CloseMultiConfirm { items }, 'y') => n == 0 && items.iter().any(|i| i == current),
-            _ => false,
+            // The yes/no cards (and their older forms) say for themselves.
+            _ => self
+                .confirm_parts(action, n)
+                .is_some_and(|(a, yes)| yes && a.switches_context(current)),
         }
     }
 }
@@ -733,7 +800,9 @@ impl Bridge {
                     .await;
                 Ok(())
             }
-            (Card::CloseList { items }, 'k') => {
+            // `e` is the picker's own letter. `k` is the confirm card's, so a second tap on a picker button can never answer
+            // the confirm that replaced it; `k` here is only for picker keyboards sent by an older version.
+            (Card::CloseList { items }, 'e' | 'k') => {
                 let Some(id) = items.get(n) else {
                     return self.stale(who, chat, message, stale).await;
                 };
@@ -742,17 +811,18 @@ impl Bridge {
                     "Close {label}?\n\nIt stops its running turn and drops its waiting prompts. The session is \
                      archived, not deleted: its history stays in OpenCode."
                 );
-                let rows = vec![vec![
-                    button("✅ Yes, close it", "c:y:0".into()),
-                    button("Cancel", "c:y:1".into()),
-                ]];
+                let card = Card::Confirm {
+                    action: ConfirmAction::Close {
+                        sessions: vec![id.clone()],
+                    },
+                };
                 self.edit(
                     who,
                     chat,
                     message,
                     &text,
-                    &rows,
-                    Some(&Card::CloseConfirm { session: id.clone() }),
+                    &confirm_rows("✅ Yes, close it"),
+                    Some(&card),
                 )
                 .await;
                 Ok(())
@@ -828,48 +898,32 @@ impl Bridge {
                     chosen.len(),
                     labels.join("\n")
                 );
-                let rows = vec![vec![
-                    button("✅ Yes, close them", "c:y:0".into()),
-                    button("Cancel", "c:y:1".into()),
-                ]];
+                let card = Card::Confirm {
+                    action: ConfirmAction::Close { sessions: chosen },
+                };
                 self.edit(
                     who,
                     chat,
                     message,
                     &text,
-                    &rows,
-                    Some(&Card::CloseMultiConfirm { items: chosen }),
+                    &confirm_rows("✅ Yes, close them"),
+                    Some(&card),
                 )
                 .await;
                 Ok(())
             }
-            (Card::CloseMultiConfirm { items }, 'y') => {
-                let text = if n == 0 {
-                    let mut lines = Vec::new();
-                    for id in &items {
-                        // Each close re-checks that the session is still this person's.
-                        match self.close_session(who, id).await {
-                            Ok(t) => lines.push(t),
-                            Err(e) => lines.push(format!("Could not close a session: {e:#}")),
-                        }
-                    }
-                    lines.join("\n")
-                } else {
-                    "Cancelled. Nothing was closed.".into()
-                };
-                self.edit(who, chat, message, &text, &[], None).await;
-                Ok(())
-            }
-            (Card::CloseConfirm { session }, 'y') => {
-                let text = if n == 0 {
-                    self.close_session(who, &session).await?
-                } else {
-                    "Cancelled. Nothing was closed.".into()
-                };
-                self.edit(who, chat, message, &text, &[], None).await;
-                Ok(())
-            }
-            (Card::Mode { session } | Card::ModeConfirm { session }, 'o') if !self.may_switch(who, &session).await => {
+            (
+                card @ (Card::Confirm { .. }
+                | Card::CloseConfirm { .. }
+                | Card::CloseMultiConfirm { .. }
+                | Card::ModeConfirm { .. }
+                | Card::Undo { .. }),
+                action,
+            ) => match card.confirm_parts(action, n) {
+                Some((a, yes)) => self.confirm_tap(who, chat, message, a, yes, stale).await,
+                None => self.stale(who, chat, message, stale).await,
+            },
+            (Card::Mode { session }, 'o') if !self.may_switch(who, &session).await => {
                 // The session is no longer one of this person's in their current project (they moved to another
                 // project since the card was sent, or it was closed).
                 self.stale(who, chat, message, stale).await
@@ -877,26 +931,14 @@ impl Bridge {
             (Card::Mode { session }, 'o') => {
                 if n == 1 {
                     let (text, rows) = self.confirm_card(who, &session).await;
-                    self.edit(who, chat, message, &text, &rows, Some(&Card::ModeConfirm { session }))
-                        .await;
+                    let card = Card::Confirm {
+                        action: ConfirmAction::Build { session },
+                    };
+                    self.edit(who, chat, message, &text, &rows, Some(&card)).await;
                 } else {
                     let text = self.switch_mode(who, &session, false).await?;
                     self.edit(who, chat, message, &text, &[], None).await;
                 }
-                Ok(())
-            }
-            (Card::ModeConfirm { session }, 'o') => {
-                let text = match n {
-                    2 => self.switch_mode(who, &session, true).await?,
-                    _ => "Cancelled. The session stays as it was.".into(),
-                };
-                self.edit(who, chat, message, &text, &[], None).await;
-                Ok(())
-            }
-            (Card::Undo { session, message_id }, 'u') => {
-                self.edit(who, chat, message, "Working on it…", &[], None).await;
-                let text = self.undo_tap(who, &session, &message_id, n == 0).await?;
-                self.edit(who, chat, message, &text, &[], None).await;
                 Ok(())
             }
             (
@@ -963,6 +1005,55 @@ impl Bridge {
             }
             _ => self.stale(who, chat, message, stale).await,
         }
+    }
+
+    /// The one tap path of every yes/no card. Each action keeps its own re-checks (the session is still the person's,
+    /// still the current one, the files unchanged...) in the code it calls; this only says what each answer does.
+    async fn confirm_tap(
+        &self,
+        who: &Who,
+        chat: i64,
+        message: i64,
+        action: ConfirmAction,
+        yes: bool,
+        stale: &str,
+    ) -> Result<()> {
+        let text = match action {
+            ConfirmAction::Close { sessions } if yes => {
+                if let [only] = sessions.as_slice() {
+                    self.close_session(who, only).await?
+                } else {
+                    let mut lines = Vec::new();
+                    for id in &sessions {
+                        // Each close re-checks that the session is still this person's.
+                        match self.close_session(who, id).await {
+                            Ok(t) => lines.push(t),
+                            Err(e) => lines.push(format!("Could not close a session: {e:#}")),
+                        }
+                    }
+                    lines.join("\n")
+                }
+            }
+            ConfirmAction::Close { .. } => "Cancelled. Nothing was closed.".into(),
+            ConfirmAction::Build { session } => {
+                // The session may no longer be one of this person's in their current project (they moved to another
+                // project since the card was sent, or it was closed).
+                if !self.may_switch(who, &session).await {
+                    return self.stale(who, chat, message, stale).await;
+                }
+                if yes {
+                    self.switch_mode(who, &session, true).await?
+                } else {
+                    "Cancelled. The session stays as it was.".into()
+                }
+            }
+            ConfirmAction::Undo { session, message_id } => {
+                self.edit(who, chat, message, "Working on it…", &[], None).await;
+                self.undo_tap(who, &session, &message_id, yes).await?
+            }
+        };
+        self.edit(who, chat, message, &text, &[], None).await;
+        Ok(())
     }
 
     async fn stale(&self, who: &Who, chat: i64, message: i64, text: &str) -> Result<()> {

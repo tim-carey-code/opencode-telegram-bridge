@@ -1436,7 +1436,7 @@ async fn mode_sent_as_a_reply_switches_that_messages_session() {
     bridge.handle_update(reply).await.unwrap();
     let confirm_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
     bridge
-        .handle_update(tap(3, USER, USER, confirm_id, "c:o:2"))
+        .handle_update(tap(3, USER, USER, confirm_id, "c:k:0"))
         .await
         .unwrap();
     until(async || agent_and_rules(&fake, &spawned).await.0 == "build").await;
@@ -1468,7 +1468,7 @@ async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
 
     let confirm_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
     bridge
-        .handle_update(tap(2, USER, USER, confirm_id, "c:o:2"))
+        .handle_update(tap(2, USER, USER, confirm_id, "c:k:0"))
         .await
         .unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
@@ -1504,6 +1504,60 @@ async fn owner_switches_to_build_after_confirming_and_back_to_plan() {
     );
 }
 
+#[tokio::test]
+async fn yes_no_cards_stored_by_older_versions_are_still_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, fake) = setup(&dir.path().join("legacy.sqlite3")).await;
+    bridge.startup_checks().await.unwrap();
+    let store = crate::store::Store::open(&dir.path().join("legacy.sqlite3")).unwrap();
+    // The four older forms, as they were stored, with their own button numbers.
+    for (id, card, data, expect) in [
+        (
+            1,
+            r#""kind":"close_confirm","session":"ses_test""#,
+            "c:y:1",
+            "Cancelled. Nothing was closed.",
+        ),
+        (
+            2,
+            r#""kind":"close_multi_confirm","items":["ses_test"]"#,
+            "c:y:1",
+            "Cancelled. Nothing was closed.",
+        ),
+        (
+            3,
+            r#""kind":"mode_confirm","session":"ses_test""#,
+            "c:o:3",
+            "Cancelled. The session stays as it was.",
+        ),
+        (
+            4,
+            r#""kind":"undo","session":"ses_test","message_id":"msg_x""#,
+            "c:u:1",
+            "Cancelled. Nothing was changed.",
+        ),
+    ] {
+        store
+            .set(
+                &format!("card:{USER}:{}", 500 + id),
+                &format!(r#"{{"user":{USER},{card}}}"#),
+            )
+            .unwrap();
+        bridge
+            .handle_update(tap(10 + id, USER, USER, 500 + id, data))
+            .await
+            .unwrap();
+        until(async || {
+            bodies(&tg, "/editMessageText")
+                .await
+                .iter()
+                .any(|e| e["text"] == expect)
+        })
+        .await;
+    }
+    assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
+}
+
 async fn card_text(tg: &MockServer) -> String {
     sent_texts(tg).await.last().unwrap().clone()
 }
@@ -1517,7 +1571,7 @@ async fn cancel_leaves_the_session_in_plan_and_a_new_session_starts_in_plan() {
         .handle_update(update(1, USER, USER, "private", "/mode build"))
         .await
         .unwrap();
-    bridge.handle_update(tap(2, USER, USER, 1000, "c:o:3")).await.unwrap();
+    bridge.handle_update(tap(2, USER, USER, 1000, "c:k:1")).await.unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
     assert_eq!(agent_and_rules(&fake, "ses_test").await.0, "plan");
     // New sessions are created with the plan agent and deny rules (checked on the create request).
@@ -1626,7 +1680,7 @@ async fn an_admin_with_edit_only_build_gets_fenced_rules_and_no_shell() {
         "{confirm}"
     );
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
-    bridge.handle_update(tap(2, 777, 777, card_id, "c:o:2")).await.unwrap();
+    bridge.handle_update(tap(2, 777, 777, card_id, "c:k:0")).await.unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
     let sessions = fake.sessions.lock().unwrap().clone();
     let (agent, rules) = sessions.values().next().cloned().unwrap();
@@ -1666,7 +1720,7 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
         .await
         .unwrap();
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
-    bridge.handle_update(tap(2, 777, 777, card_id, "c:o:2")).await.unwrap();
+    bridge.handle_update(tap(2, 777, 777, card_id, "c:k:0")).await.unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
     let session = fake.sessions.lock().unwrap().keys().next().cloned().unwrap();
     drop(bridge);
@@ -2106,7 +2160,7 @@ async fn build_rules_deny_everything_not_needed_including_subagents() {
         .unwrap();
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
     bridge
-        .handle_update(tap(2, USER, USER, card_id, "c:o:2"))
+        .handle_update(tap(2, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
@@ -2134,7 +2188,7 @@ async fn an_old_mode_card_is_refused_after_the_session_changed() {
     // The person's current session is now another one.
     bridge.set_current_session_for_test(USER, "ses_other");
     bridge
-        .handle_update(tap(2, USER, USER, card_id, "c:o:2"))
+        .handle_update(tap(2, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
@@ -2179,7 +2233,7 @@ async fn closing_a_session_from_the_sessions_card_archives_it_and_drops_its_wait
         .unwrap();
     until(async || edits().await == 1).await;
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
         .await
         .unwrap();
     until(async || edits().await == 2).await;
@@ -2194,7 +2248,7 @@ async fn closing_a_session_from_the_sessions_card_archives_it_and_drops_its_wait
         "nothing dropped before confirming"
     );
     bridge
-        .handle_update(tap(5, USER, USER, card_id, "c:y:0"))
+        .handle_update(tap(5, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     until(async || edits().await == 3).await;
@@ -2266,7 +2320,7 @@ async fn several_sessions_can_be_closed_at_once_from_the_sessions_card() {
     };
     assert!(!patched("ses_b").await, "nothing closed before confirming");
     bridge
-        .handle_update(tap(9, USER, USER, card_id, "c:y:0"))
+        .handle_update(tap(9, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     until(async || edits().await == 6).await;
@@ -3183,10 +3237,10 @@ async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap_and_only_on
     );
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
     // Cancel and a stranger's tap do nothing.
-    bridge.handle_update(tap(4, 99, USER, card_id, "c:u:0")).await.unwrap();
+    bridge.handle_update(tap(4, 99, USER, card_id, "c:k:0")).await.unwrap();
     assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
     bridge
-        .handle_update(tap(5, USER, USER, card_id, "c:u:0"))
+        .handle_update(tap(5, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     until(async || revert_calls(&oc.received_requests().await.unwrap()) == 2).await;
@@ -5561,13 +5615,13 @@ async fn a_message_right_after_closing_the_current_session_goes_to_the_one_they_
         .unwrap();
     until(async || edits().await == 1).await;
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
         .await
         .unwrap();
     until(async || edits().await == 2).await;
     // Confirm, and straight away a prompt: it must not land in the session that was just closed.
     bridge
-        .handle_update(tap(5, USER, USER, card_id, "c:y:0"))
+        .handle_update(tap(5, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     assert_eq!(bridge.current_session_for_test(USER).as_deref(), Some("ses_old"));
@@ -5613,7 +5667,7 @@ async fn an_acknowledgement_says_where_the_prompt_will_run_by_name_and_mode_neve
         .unwrap();
     let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
     bridge
-        .handle_update(tap(4, USER, USER, card_id, "c:o:2"))
+        .handle_update(tap(4, USER, USER, card_id, "c:k:0"))
         .await
         .unwrap();
     bridge
@@ -6345,5 +6399,64 @@ async fn a_long_queue_still_fits_one_card() {
     assert!(
         text.contains("prompt number 0") && !text.contains("prompt number 40"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_tap_on_the_close_picker_never_answers_the_confirm_that_replaced_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, oc, _fake) = setup(&dir.path().join("dbl.sqlite3")).await;
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_old", "title": "Old work", "time": {"created": 1, "updated": 1},
+         "metadata": {"createdBy": "opencode-telegram"}},
+        {"id": "ses_test", "title": "Current", "time": {"created": 1, "updated": 2},
+         "metadata": {"createdBy": "opencode-telegram"}}
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge.startup_checks().await.unwrap();
+    bridge
+        .handle_update(update(2, USER, USER, "private", "/sessions"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    let picker = card["reply_markup"]["inline_keyboard"].as_array().unwrap().clone();
+    assert_eq!(picker.last().unwrap()[0]["callback_data"], "c:x:0");
+    let edits = async || bodies(&tg, "/editMessageText").await.len();
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:x:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 1).await;
+    let archived = async || {
+        oc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.method.as_str() == "PATCH" && r.url.path().starts_with("/api/session/"))
+    };
+    // The picker's button (an older picker sent `c:k:0` and is still understood), tapped twice.
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:e:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 2).await;
+    bridge
+        .handle_update(tap(5, USER, USER, card_id, "c:e:0"))
+        .await
+        .unwrap();
+    until(async || edits().await == 3).await;
+    assert!(!archived().await, "a second picker tap must not close anything");
+    assert!(
+        bodies(&tg, "/editMessageText").await[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("out of date"),
+        "{:?}",
+        bodies(&tg, "/editMessageText").await
     );
 }
