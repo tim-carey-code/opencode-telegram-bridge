@@ -1623,8 +1623,9 @@ async fn the_owners_status_in_a_group_shows_no_folder_path() {
         .unwrap();
     let status = sent_texts(&tg).await.last().unwrap().clone();
     assert!(status.contains("👤 You: owner"), "{status}");
-    assert!(status.contains("📁 Project: p\n"), "{status}");
-    assert!(!status.contains("/srv"), "a group can't see folder paths: {status}");
+    // This group is not tied to a project, so no project is named (the current one can be a private one).
+    assert!(status.contains("📁 Project: (not shown in a group)\n"), "{status}");
+    assert!(!status.contains("/srv") && !status.contains("Project: p"), "{status}");
     // In the private chat the owner does see it.
     bridge
         .handle_update(update(2, USER, USER, "private", "/status"))
@@ -6305,5 +6306,98 @@ async fn new_and_spawn_say_where_the_new_session_is() {
     assert!(
         fresh.starts_with("Started a fresh session") && fresh.ends_with("\n📁 p · 📝 plan"),
         "{fresh}"
+    );
+}
+
+#[tokio::test]
+async fn a_group_status_card_hides_private_prompts_projects_titles_and_the_dashboard() {
+    let dir = tempfile::tempdir().unwrap();
+    const GROUP: i64 = -1001234;
+    let tg_extra = format!("allowed_chat_ids = [{GROUP}]\ngroup_projects = {{ \"{GROUP}\" = \"other\" }}");
+    let (bridge, tg, oc, _fake) = setup_full(
+        &dir.path().join("grp.sqlite3"),
+        &tg_extra,
+        "[opencode.projects]\nother = \"/srv/other\"",
+    )
+    .await;
+    bridge.startup_checks().await.unwrap();
+    let sessions = json!({"cursor": {}, "data": [
+        {"id": "ses_owner", "title": "Owner secret plan", "time": {"created": 1, "updated": 3},
+         "metadata": {"createdBy": "opencode-telegram", "telegramUser": USER}}]});
+    Mock::given(method("GET"))
+        .and(path("/api/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(sessions))
+        .mount(&oc)
+        .await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "private work"))
+        .await
+        .unwrap();
+    bridge
+        .handle_update(update(2, USER, GROUP, "supergroup", "group work"))
+        .await
+        .unwrap();
+    for (i, cmd) in ["/queue", "/dashboard", "/status"].into_iter().enumerate() {
+        bridge
+            .handle_update(update(3 + i as i64, USER, GROUP, "supergroup", cmd))
+            .await
+            .unwrap();
+        let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+        let text = card["text"].as_str().unwrap();
+        for hidden in ["private work", "Owner secret plan", "Project: p", "/srv"] {
+            assert!(!text.contains(hidden), "{cmd} in a group showed {hidden}: {text}");
+        }
+        let labels: Vec<String> = card["reply_markup"]["inline_keyboard"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["text"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!labels.iter().any(|l| l.contains("Dashboard")), "{labels:?}");
+    }
+    let queue = bodies(&tg, "/sendMessage").await;
+    let queue = queue
+        .iter()
+        .find(|b| b["text"].as_str().unwrap().contains("(a prompt from another chat)"));
+    assert!(queue.is_some(), "the private prompt keeps its number but is not quoted");
+    // The same views in the private chat show everything.
+    bridge
+        .handle_update(update(9, USER, USER, "private", "/queue"))
+        .await
+        .unwrap();
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert!(card["text"].as_str().unwrap().contains("private work"), "{card}");
+    assert!(card["reply_markup"]["inline_keyboard"][0].as_array().unwrap().len() == 3);
+}
+
+#[tokio::test]
+async fn a_long_queue_still_fits_one_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("longq.sqlite3");
+    let (bridge, tg, _oc, _fake) = setup(&db).await;
+    bridge.startup_checks().await.unwrap();
+    let s = Store::open(&db).unwrap();
+    for i in 0..90 {
+        s.enqueue(
+            100 + i,
+            USER,
+            5000 + i,
+            &format!("prompt number {i} {}", "word ".repeat(30)),
+            "ses_x",
+            USER,
+        )
+        .unwrap();
+    }
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/queue"))
+        .await
+        .unwrap();
+    let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    let text = card["text"].as_str().unwrap();
+    assert!(text.chars().count() < 4096, "{}", text.chars().count());
+    assert!(text.contains("… and 65 more"), "{text}");
+    assert!(
+        text.contains("prompt number 0") && !text.contains("prompt number 40"),
+        "{text}"
     );
 }

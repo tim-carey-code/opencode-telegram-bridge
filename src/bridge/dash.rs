@@ -34,11 +34,29 @@ const VIEWS: [(View, &str); 3] = [
     (View::Dashboard, "Dashboard"),
 ];
 
-/// The buttons: a row naming each view (the one shown is marked), then Refresh. `c:d:0` refreshes, `c:d:1..3` pick a view.
-fn buttons(shown: View) -> Vec<Vec<Button>> {
+/// Telegram refuses a message over 4096 characters, and a card is one message, so a view is cut well before that.
+const MAX_CARD_CHARS: usize = 3800;
+
+/// Cut `text` to fit one card, at a line break when there is one.
+fn fit(text: String) -> String {
+    if text.chars().count() <= MAX_CARD_CHARS {
+        return text;
+    }
+    let cut: String = text.chars().take(MAX_CARD_CHARS).collect();
+    let cut = match cut.rfind('\n') {
+        Some(i) if i > MAX_CARD_CHARS / 2 => &cut[..i],
+        _ => &cut[..],
+    };
+    format!("{cut}\n… (cut: too long for one message)")
+}
+
+/// The buttons: a row naming each view (the one shown is marked), then Refresh. `c:d:0` refreshes, `c:d:1..3` pick a
+/// view. The dashboard lists sessions and projects, so it is offered only in the private chat.
+fn buttons(shown: View, private: bool) -> Vec<Vec<Button>> {
     let tabs = VIEWS
         .iter()
         .enumerate()
+        .filter(|(_, (v, _))| private || *v != View::Dashboard)
         .map(|(i, (v, name))| {
             let label = if *v == shown {
                 format!("• {name}")
@@ -82,28 +100,33 @@ impl Bridge {
         Ok(dashboard::render(&snapshot, &clock()))
     }
 
-    /// The text of one view. `private` is whether the chat is a private one (folder paths and the open PR are shown
-    /// only to the owner there).
-    async fn view_text(&self, who: &Who, view: View, private: bool) -> Result<String> {
-        match view {
-            View::Status => self.status_text(who, private).await,
-            View::Queue => self.queue_text(who).await,
-            View::Dashboard => self.dashboard_text(who).await,
-        }
+    /// The text of one view, for the person's own private chat or for a group (where everyone reads it: no folder
+    /// paths, no private project names, no session titles or prompt text from other chats, no dashboard).
+    async fn view_text(&self, who: &Who, view: View, chat: i64) -> Result<String> {
+        let text = match view {
+            View::Status => self.status_text(who, chat).await?,
+            View::Queue => self.queue_text(who, chat).await?,
+            View::Dashboard if Self::private_chat(who, chat) => self.dashboard_text(who).await?,
+            View::Dashboard => "The dashboard lists your sessions and projects, so it is shown only in your private \
+                                chat with the bot."
+                .to_string(),
+        };
+        Ok(fit(text))
     }
 
     /// `/status`, `/queue` and `/dashboard`: the card, opened on `view`.
-    pub(super) async fn status_card(
-        &self,
-        who: &Who,
-        chat: i64,
-        reply_to: Option<i64>,
-        view: View,
-        private: bool,
-    ) -> Result<()> {
-        let text = self.view_text(who, view, private).await?;
-        self.send_card(who, chat, reply_to, &text, &buttons(view), &Card::Status { view })
-            .await;
+    pub(super) async fn status_card(&self, who: &Who, chat: i64, reply_to: Option<i64>, view: View) -> Result<()> {
+        let text = self.view_text(who, view, chat).await?;
+        let private = Self::private_chat(who, chat);
+        self.send_card(
+            who,
+            chat,
+            reply_to,
+            &text,
+            &buttons(view, private),
+            &Card::Status { view },
+        )
+        .await;
         Ok(())
     }
 
@@ -117,10 +140,17 @@ impl Bridge {
         pick: Option<View>,
     ) -> Result<()> {
         let view = pick.unwrap_or(shown);
-        // Telegram private chats have positive IDs.
-        let text = self.view_text(who, view, chat > 0).await?;
-        self.edit(who, chat, message, &text, &buttons(view), Some(&Card::Status { view }))
-            .await;
+        let text = self.view_text(who, view, chat).await?;
+        let private = Self::private_chat(who, chat);
+        self.edit(
+            who,
+            chat,
+            message,
+            &text,
+            &buttons(view, private),
+            Some(&Card::Status { view }),
+        )
+        .await;
         Ok(())
     }
 }
