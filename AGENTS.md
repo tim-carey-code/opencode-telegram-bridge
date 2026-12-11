@@ -53,7 +53,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/pr.rs` | After an owner's build turn: the "Push and open a PR" card, the git/gh steps, CI report back |
 | `src/bridge/schedule.rs` | `/schedule` `/schedules` `/unschedule` and queuing due runs |
 | `src/dashboard.rs` | Read-only snapshot of sessions, queue and errors for one `Viewer`; used by `/dashboard` and any other front end |
-| `src/bridge/dash.rs` | `/dashboard` message and its Refresh button |
+| `src/bridge/dash.rs` | The status card: `/status`, `/queue` and `/dashboard` are one message with three views (`View`), switched and refreshed in place by its buttons (`c:d:0` refresh, `c:d:1..3` a view); older stored dashboard cards still work |
 | `src/bridge/cards.rs` | Inline-keyboard cards for /models /effort /sessions and button taps |
 | `src/bridge/media.rs` | Photos and files: intake, album grouping, download, refusals, `files` for the worker |
 | `src/attachments.rs` | Accepted file types (sniffed from bytes), size limits, safe display names, `data:` URLs |
@@ -260,7 +260,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
   filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
-  `dashboard::collect` or the same rules. `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
+  `dashboard::collect` or the same rules (every view of the status card is built for the person who asked, and only they may tap it). `/usage` (`src/bridge/usage.rs`) follows the same rule: an admin only gets
   rows from their own sessions and no per-person lines.
 - **The poll loop stays quick.** Each `getUpdates` update is decoded on its own (a bad one is skipped and its ID still
   moves the offset), the offset is saved once per batch, and the commands that only look things up (`/status`, `/usage`,

@@ -1092,8 +1092,8 @@ impl Bridge {
                 self.reply(chat, mid, &text).await;
             }
             Command::Status => {
-                let text = self.status_text(who, msg.chat.kind == "private").await?;
-                self.reply(chat, mid, &text).await;
+                let private = msg.chat.kind == "private";
+                self.status_card(who, chat, mid, dash::View::Status, private).await?
             }
             Command::Stop(arg) => {
                 // A reply to one of a session's messages picks that session.
@@ -1124,8 +1124,8 @@ impl Bridge {
                 });
             }
             Command::Queue => {
-                let text = self.queue_text(who).await?;
-                self.reply(chat, mid, &text).await;
+                let private = msg.chat.kind == "private";
+                self.status_card(who, chat, mid, dash::View::Queue, private).await?
             }
             Command::Cancel(arg) => {
                 let text = if arg.trim().eq_ignore_ascii_case("stuck") {
@@ -1182,7 +1182,10 @@ impl Bridge {
                 let text = self.unschedule(who, arg)?;
                 self.reply_only(chat, mid, &text).await;
             }
-            Command::Dashboard => self.dashboard_card(who, chat, mid).await?,
+            Command::Dashboard => {
+                let private = msg.chat.kind == "private";
+                self.status_card(who, chat, mid, dash::View::Dashboard, private).await?
+            }
             Command::Compact => {
                 let text = self.compact(who, update_id).await;
                 self.reply(chat, mid, &text).await;

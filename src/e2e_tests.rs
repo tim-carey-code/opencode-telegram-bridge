@@ -2743,7 +2743,9 @@ async fn the_owner_dashboard_shows_everyone_and_scrubs_paths() {
     assert!(text.contains("cannot read <path> and <path>"), "{text}");
     assert!(!text.contains("/home/alice") && !text.contains("/srv/other"), "{text}");
     let card = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
-    assert_eq!(card["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+    let rows = &card["reply_markup"]["inline_keyboard"];
+    assert_eq!(rows[0][2]["text"], "• Dashboard", "the shown view is marked");
+    assert_eq!(rows[1][0]["callback_data"], "c:d:0");
 }
 
 #[tokio::test]
@@ -2783,7 +2785,72 @@ async fn refresh_edits_the_dashboard_in_place_and_only_for_its_owner() {
     until(async || !bodies(&tg, "/editMessageText").await.is_empty()).await;
     let edit = bodies(&tg, "/editMessageText").await[0].clone();
     assert!(edit["text"].as_str().unwrap().starts_with("📊 Dashboard"));
-    assert_eq!(edit["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "c:d:0");
+    assert_eq!(edit["reply_markup"]["inline_keyboard"][1][0]["callback_data"], "c:d:0");
+}
+
+#[tokio::test]
+async fn status_queue_and_dashboard_are_one_card_whose_buttons_switch_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d4.sqlite3")).await;
+    bridge
+        .handle_update(update(1, USER, USER, "private", "/status"))
+        .await
+        .unwrap();
+    let first = bodies(&tg, "/sendMessage").await.last().unwrap().clone();
+    assert!(first["text"].as_str().unwrap().contains("👤 You: owner"), "{first}");
+    assert_eq!(first["reply_markup"]["inline_keyboard"][0][0]["text"], "• Status");
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    // Queue, then Dashboard, in place; a person who didn't ask for the card can't change it.
+    bridge.handle_update(tap(2, 777, USER, card_id, "c:d:2")).await.unwrap();
+    until(async || !bodies(&tg, "/answerCallbackQuery").await.is_empty()).await;
+    assert!(bodies(&tg, "/editMessageText").await.is_empty());
+    bridge
+        .handle_update(tap(3, USER, USER, card_id, "c:d:2"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 1).await;
+    let queue = bodies(&tg, "/editMessageText").await[0].clone();
+    assert!(queue["text"].as_str().unwrap().contains("waiting"), "{queue}");
+    assert_eq!(queue["reply_markup"]["inline_keyboard"][0][1]["text"], "• Queue");
+    // Refresh keeps the view that is shown.
+    bridge
+        .handle_update(tap(4, USER, USER, card_id, "c:d:0"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 2).await;
+    let again = bodies(&tg, "/editMessageText").await[1].clone();
+    assert_eq!(again["reply_markup"]["inline_keyboard"][0][1]["text"], "• Queue");
+    bridge
+        .handle_update(tap(5, USER, USER, card_id, "c:d:3"))
+        .await
+        .unwrap();
+    until(async || bodies(&tg, "/editMessageText").await.len() == 3).await;
+    let dash = bodies(&tg, "/editMessageText").await[2].clone();
+    assert!(dash["text"].as_str().unwrap().starts_with("📊 Dashboard"), "{dash}");
+}
+
+#[tokio::test]
+async fn an_admin_switching_views_never_sees_the_owners_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bridge, tg, _oc, _s) = dashboard_fixture(&dir.path().join("d5.sqlite3")).await;
+    bridge
+        .handle_update(update(1, 777, 777, "private", "/queue"))
+        .await
+        .unwrap();
+    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
+    for (i, pick) in ["c:d:1", "c:d:2", "c:d:3"].into_iter().enumerate() {
+        bridge
+            .handle_update(tap(2 + i as i64, 777, 777, card_id, pick))
+            .await
+            .unwrap();
+    }
+    until(async || bodies(&tg, "/editMessageText").await.len() == 3).await;
+    for edit in bodies(&tg, "/editMessageText").await {
+        let text = edit["text"].as_str().unwrap();
+        for hidden in ["Owner secret plan", "cannot read", "/srv", "/home/alice"] {
+            assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+        }
+    }
 }
 
 #[tokio::test]
