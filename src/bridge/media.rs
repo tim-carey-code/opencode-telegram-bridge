@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use super::{Bridge, Command, parse_command, registry, short_error};
+use super::{Bridge, Command, NewPrompt, parse_command, registry, short_error};
 use crate::attachments::{self, ACCEPTED, Attachment, MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES};
 use crate::store::{self, MediaPart, Prompt};
 use crate::telegram::{self, DownloadError};
@@ -240,15 +240,9 @@ impl Bridge {
                 (true, _) => attachments::NO_CAPTION_MANY.to_string(),
             };
             // Persist first (files, prompt and the parts' end together), then acknowledge.
-            let q = self.store.enqueue_with_files(
-                parts[0].update_id,
-                chat,
-                first.tg_message_id,
-                &text,
-                &session,
-                who.id,
-                &files,
-                &ids,
+            let q = self.queue_prompt(
+                NewPrompt::text(parts[0].update_id, chat, first.tg_message_id, &text, &session, who.id)
+                    .with_files(&files, &ids),
             )?;
             let what = match files.len() {
                 1 => " with 1 file".to_string(),

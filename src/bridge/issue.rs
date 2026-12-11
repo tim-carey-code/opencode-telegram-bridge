@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 
-use super::Bridge;
+use super::{Bridge, NewPrompt, spawn_session_id};
 use crate::bridge::Who;
 use crate::github;
 use crate::store::{self, State};
@@ -56,7 +56,7 @@ impl Bridge {
         };
         let build = provenance == github::Provenance::Trusted;
         // Derived from the update, so a redelivered update reuses the session.
-        let session = format!("ses_telegram_spawn_{update_id}");
+        let session = spawn_session_id(update_id);
         // Issue text is written by others, so the session starts in plan unless the check above proved otherwise.
         if build {
             self.create_session_inner(who, &dir, &session, true).await?;
@@ -69,14 +69,14 @@ impl Bridge {
         // Remembered, so the build confirmation can say this session holds text written by others.
         self.store.set(&issue_key(&session), "1")?;
         self.store.set(&issue_number_key(&session), &number.to_string())?;
-        let q = self.store.enqueue(
+        let q = self.queue_prompt(NewPrompt::text(
             update_id,
             chat,
             message_id,
             &github::issue_prompt_for(&issue, build),
             &session,
             who.id,
-        )?;
+        ))?;
         if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
             let title: String = issue.title.chars().take(80).collect();
             let mode = match &provenance {

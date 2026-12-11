@@ -280,6 +280,53 @@ fn parse_model_label(label: &str) -> Option<ModelRef> {
     })
 }
 
+/// A prompt on its way into the queue: who sent it, where, and which session runs it.
+pub(super) struct NewPrompt<'a> {
+    pub update_id: i64,
+    pub chat: i64,
+    pub tg_message_id: i64,
+    pub text: &'a str,
+    pub session: &'a str,
+    pub user_id: i64,
+    pub files: &'a [crate::attachments::Attachment],
+    /// Album parts (Telegram update IDs) that this prompt was built from.
+    pub parts: &'a [i64],
+}
+
+impl<'a> NewPrompt<'a> {
+    pub(super) fn text(
+        update_id: i64,
+        chat: i64,
+        tg_message_id: i64,
+        text: &'a str,
+        session: &'a str,
+        user_id: i64,
+    ) -> Self {
+        Self {
+            update_id,
+            chat,
+            tg_message_id,
+            text,
+            session,
+            user_id,
+            files: &[],
+            parts: &[],
+        }
+    }
+
+    pub(super) fn with_files(mut self, files: &'a [crate::attachments::Attachment], parts: &'a [i64]) -> Self {
+        self.files = files;
+        self.parts = parts;
+        self
+    }
+}
+
+/// The ID of the session a `/spawn` (or a confirmed chat-card spawn) starts for a Telegram update. Derived from the
+/// update, so a redelivered update reuses the session instead of making another.
+pub(super) fn spawn_session_id(update_id: i64) -> String {
+    format!("ses_telegram_spawn_{update_id}")
+}
+
 fn new_session_id() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -464,6 +511,22 @@ impl Bridge {
     pub(crate) fn set_current_session_for_test(&self, user: i64, session: &str) {
         let who = self.who(user).unwrap();
         self.store.set(&who.key(store::KEY_SESSION), session).unwrap();
+    }
+
+    /// The one place a prompt enters the queue: written to SQLite (with its files and album parts, in one transaction)
+    /// before anything is acknowledged. Callers acknowledge, then wake the worker (`self.wake`). The test
+    /// `prompts_enter_the_queue_only_through_queue_prompt` keeps it the only caller of the store's enqueue.
+    pub(super) fn queue_prompt(&self, p: NewPrompt<'_>) -> Result<store::Enqueued> {
+        self.store.enqueue_with_files(
+            p.update_id,
+            p.chat,
+            p.tg_message_id,
+            p.text,
+            p.session,
+            p.user_id,
+            p.files,
+            p.parts,
+        )
     }
 
     /// The lock that orders `/mode` switches and prompt hand-overs on one session.
@@ -967,9 +1030,14 @@ impl Bridge {
                 let reply_to = msg.reply_to_message.as_ref().map(|r| r.message_id);
                 let (session, current) = self.prompt_session(who, chat, reply_to).await?;
                 // Persist first, then acknowledge.
-                let q = self
-                    .store
-                    .enqueue(update_id, chat, msg.message_id, prompt, &session, who.id)?;
+                let q = self.queue_prompt(NewPrompt::text(
+                    update_id,
+                    chat,
+                    msg.message_id,
+                    prompt,
+                    &session,
+                    who.id,
+                ))?;
                 self.ack_queued(who, chat, mid, &q, &session, &current, "").await?;
                 self.wake.notify_one();
             }
@@ -989,11 +1057,16 @@ impl Bridge {
             Command::Spawn(prompt) => {
                 let dir = self.current_dir(who)?;
                 // The session ID is derived from the update, so a redelivered update reuses it.
-                let session = format!("ses_telegram_spawn_{}", update_id);
+                let session = spawn_session_id(update_id);
                 self.create_session_with_id(who, &dir, &session).await?;
-                let q = self
-                    .store
-                    .enqueue(update_id, chat, msg.message_id, prompt, &session, who.id)?;
+                let q = self.queue_prompt(NewPrompt::text(
+                    update_id,
+                    chat,
+                    msg.message_id,
+                    prompt,
+                    &session,
+                    who.id,
+                ))?;
                 if !q.duplicate || matches!(q.prompt.state, State::Queued | State::Active) {
                     let sent = self
                         .reply(
@@ -2018,6 +2091,43 @@ mod tests {
             accepted(&msg_with(42, -100, "channel", false, "/status", None), g),
             Intake::Ignore
         );
+    }
+
+    /// Every prompt enters the queue through `Bridge::queue_prompt`: no other bridge code calls the store's enqueue,
+    /// so a rule added there (a cap, a log line, a check) holds for plain text, `/ask`, files, `/spawn`, issues,
+    /// chat cards, dispatch, schedules and `/retry` alike.
+    #[test]
+    fn prompts_enter_the_queue_only_through_queue_prompt() {
+        let files: &[(&str, &str)] = &[
+            ("bridge.rs", include_str!("bridge.rs")),
+            ("bridge/activity.rs", include_str!("bridge/activity.rs")),
+            ("bridge/cards.rs", include_str!("bridge/cards.rs")),
+            ("bridge/chat.rs", include_str!("bridge/chat.rs")),
+            ("bridge/chat_tools.rs", include_str!("bridge/chat_tools.rs")),
+            ("bridge/close.rs", include_str!("bridge/close.rs")),
+            ("bridge/commands.rs", include_str!("bridge/commands.rs")),
+            ("bridge/dash.rs", include_str!("bridge/dash.rs")),
+            ("bridge/deliver.rs", include_str!("bridge/deliver.rs")),
+            ("bridge/digest.rs", include_str!("bridge/digest.rs")),
+            ("bridge/dispatch.rs", include_str!("bridge/dispatch.rs")),
+            ("bridge/issue.rs", include_str!("bridge/issue.rs")),
+            ("bridge/media.rs", include_str!("bridge/media.rs")),
+            ("bridge/mode.rs", include_str!("bridge/mode.rs")),
+            ("bridge/pr.rs", include_str!("bridge/pr.rs")),
+            ("bridge/progress.rs", include_str!("bridge/progress.rs")),
+            ("bridge/registry.rs", include_str!("bridge/registry.rs")),
+            ("bridge/schedule.rs", include_str!("bridge/schedule.rs")),
+            ("bridge/silence.rs", include_str!("bridge/silence.rs")),
+            ("bridge/undo.rs", include_str!("bridge/undo.rs")),
+            ("bridge/usage.rs", include_str!("bridge/usage.rs")),
+        ];
+        for (name, src) in files {
+            // Only the part before the tests: tests may seed the queue directly.
+            let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let calls = code.matches(".enqueue(").count() + code.matches(".enqueue_with_files(").count();
+            let allowed = usize::from(*name == "bridge.rs");
+            assert_eq!(calls, allowed, "{name} queues a prompt without `queue_prompt`");
+        }
     }
 
     #[test]

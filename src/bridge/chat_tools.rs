@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::cards::Card;
-use super::{Bridge, Who};
+use super::{Bridge, NewPrompt, Who, spawn_session_id};
 use crate::ollama::ToolCall;
 
 /// Rounds of "model calls tools, bridge answers" before the model must give a text answer.
@@ -453,9 +453,7 @@ impl Bridge {
                     "That session's mode changed since the card was made. Ask again.".to_string()
                 } else {
                     let current = self.current_session(who)?;
-                    let q = self
-                        .store
-                        .enqueue(update_id, chat, message, &prompt, &session, who.id)?;
+                    let q = self.queue_prompt(NewPrompt::text(update_id, chat, message, &prompt, &session, who.id))?;
                     self.ack_queued(who, chat, Some(message), &q, &session, &current, "")
                         .await?;
                     self.wake.notify_one();
@@ -469,10 +467,9 @@ impl Bridge {
                 } else {
                     let dir = self.current_dir(who)?;
                     // Derived from the tap's update, so a redelivered update reuses the session.
-                    let session = format!("ses_telegram_spawn_{update_id}");
+                    let session = spawn_session_id(update_id);
                     self.create_session_with_id(who, &dir, &session).await?;
-                    self.store
-                        .enqueue(update_id, chat, message, &prompt, &session, who.id)?;
+                    self.queue_prompt(NewPrompt::text(update_id, chat, message, &prompt, &session, who.id))?;
                     let sent = self
                         .reply(
                             chat,
