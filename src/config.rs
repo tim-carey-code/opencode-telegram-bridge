@@ -1003,7 +1003,7 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
     let backend = match f.backend.trim() {
         "ollama" => ChatBackend::Ollama,
         "opencode" => ChatBackend::OpenCode,
-        other => bail!("ollama.backend must be \"ollama\" or \"opencode\" (got {other:?})"),
+        other => bail!("chat.backend must be \"ollama\" or \"opencode\" (got {other:?})"),
     };
     let model = f.model.as_deref().map(str::trim).unwrap_or_default().to_string();
     let well_formed = !model.is_empty()
@@ -1012,7 +1012,7 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
     let mut opencode_model = None;
     match backend {
         ChatBackend::Ollama => {
-            check_loopback("ollama.url", &f.url)?;
+            check_loopback("chat.url", &f.url)?;
             // Only a plain base URL: a path or query would break the request URLs, and a password would end up in `doctor`.
             let parsed = url::Url::parse(&f.url)?;
             if !matches!(parsed.path(), "" | "/")
@@ -1021,11 +1021,11 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
                 || !parsed.username().is_empty()
                 || parsed.password().is_some()
             {
-                bail!("ollama.url must be just a scheme, host and port, like http://127.0.0.1:11434");
+                bail!("chat.url must be just a scheme, host and port, like http://127.0.0.1:11434");
             }
             if !well_formed {
                 bail!(
-                    "ollama.model is required when the chat model is enabled (a name as `ollama list` shows it, e.g. \"qwen3:4b\")"
+                    "chat.model is required when the chat model is enabled (a name as `ollama list` shows it, e.g. \"qwen3:4b\")"
                 );
             }
         }
@@ -1037,7 +1037,7 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
                 .filter(|(p, m)| !p.is_empty() && !m.is_empty());
             let Some((provider, id)) = parsed else {
                 bail!(
-                    "ollama.model must be provider/model when ollama.backend is \"opencode\" (e.g. \"zai-coding-plan/glm-5.3-flash\")"
+                    "chat.model must be provider/model when chat.backend is \"opencode\" (e.g. \"zai-coding-plan/glm-5.3-flash\")"
                 );
             };
             opencode_model = Some(ModelRef {
@@ -1048,19 +1048,19 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
         }
     }
     if f.system_prompt.as_deref().is_some_and(|p| p.chars().count() > 2000) {
-        bail!("ollama.system_prompt must be at most 2000 characters");
+        bail!("chat.system_prompt must be at most 2000 characters");
     }
     if f.history_turns > 30 {
-        bail!("ollama.history_turns must be between 0 and 30");
+        bail!("chat.history_turns must be between 0 and 30");
     }
     if !(5..=600).contains(&f.timeout_secs) {
-        bail!("ollama.timeout_secs must be between 5 and 600");
+        bail!("chat.timeout_secs must be between 5 and 600");
     }
     if !(16..=4096).contains(&f.max_reply_tokens) {
-        bail!("ollama.max_reply_tokens must be between 16 and 4096");
+        bail!("chat.max_reply_tokens must be between 16 and 4096");
     }
     if !(1024..=32768).contains(&f.context_tokens) || f.context_tokens < f.max_reply_tokens * 2 {
-        bail!("ollama.context_tokens must be between 1024 and 32768 and at least twice max_reply_tokens");
+        bail!("chat.context_tokens must be between 1024 and 32768 and at least twice max_reply_tokens");
     }
     Ok(Some(OllamaConfig {
         backend,
@@ -1371,7 +1371,37 @@ mod tests {
         let err = Config::parse(&section("ollama", "backend = \"cloud\"\nmodel = \"m\""), &e)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ollama.backend"), "{err}");
+        assert!(err.contains("chat.backend"), "{err}");
+    }
+
+    #[test]
+    fn chat_is_the_section_name_and_ollama_still_works_but_not_both() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let body = "enabled = true\nmodel = \"qwen3:4b\"\ntools = true\nfor_admins = true\n";
+        let new = Config::parse(&format!("{MINIMAL}\n[chat]\n{body}"), &e)
+            .unwrap()
+            .ollama
+            .unwrap();
+        let old = Config::parse(&format!("{MINIMAL}\n[ollama]\n{body}"), &e)
+            .unwrap()
+            .ollama
+            .unwrap();
+        assert_eq!(
+            (new.model.as_str(), new.tools, new.for_admins),
+            ("qwen3:4b", true, true)
+        );
+        assert_eq!(
+            (old.model.as_str(), old.tools, old.for_admins),
+            ("qwen3:4b", true, true)
+        );
+        // Two sections would be ambiguous: refuse rather than pick one.
+        let both = format!("{MINIMAL}\n[chat]\n{body}\n[ollama]\n{body}");
+        assert!(Config::parse(&both, &e).is_err());
+        // Error messages name the new section.
+        let err = Config::parse(&format!("{MINIMAL}\n[chat]\nenabled = true\n"), &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chat.model"), "{err}");
     }
 
     #[test]
@@ -1385,7 +1415,7 @@ mod tests {
         );
         let no_model = format!("{MINIMAL}\n[ollama]\nenabled = true\n");
         let err = Config::parse(&no_model, &e).unwrap_err().to_string();
-        assert!(err.contains("ollama.model"), "{err}");
+        assert!(err.contains("chat.model"), "{err}");
         let on = format!("{MINIMAL}\n[ollama]\nenabled = true\nmodel = \"qwen3:4b\"\n");
         let o = Config::parse(&on, &e).unwrap().ollama.unwrap();
         assert_eq!(o.url, "http://127.0.0.1:11434");
@@ -1402,7 +1432,7 @@ mod tests {
         let err = Config::parse(&with("url = \"http://192.168.1.5:11434\""), &e)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ollama.url") && err.contains("loopback"), "{err}");
+        assert!(err.contains("chat.url") && err.contains("loopback"), "{err}");
         assert!(Config::parse(&with("url = \"http://localhost:11434/\""), &e).is_ok());
         for bad in [
             "http://127.0.0.1:11434/api",

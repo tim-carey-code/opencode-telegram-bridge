@@ -587,15 +587,21 @@ impl Bridge {
         }
     }
 
-    pub(super) async fn project_cmd(&self, who: &Who, arg: &str) -> String {
-        match self.project_inner(who, arg.trim()).await {
+    pub(super) async fn project_cmd(&self, who: &Who, arg: &str, paths: bool) -> String {
+        match self.project_inner(who, arg.trim(), paths).await {
             Ok(t) => t,
             Err(e) => format!("/project failed: {e:#}"),
         }
     }
 
-    /// The project list for `/projects`, with the current one marked.
-    pub(super) fn projects_text(&self, who: &Who) -> Result<String> {
+    /// Whether a reply in `chat` may name folders: only the owner's private chat. A group (or anywhere others can read)
+    /// gets project names only.
+    pub(super) fn paths_ok(who: &Who, chat: i64) -> bool {
+        chat == who.id
+    }
+
+    /// The project list for `/projects`, with the current one marked (folders only when `paths`).
+    pub(super) fn projects_text(&self, who: &Who, paths: bool) -> Result<String> {
         let current = self.current_dir(who)?;
         let lines: Vec<String> = self
             .cfg
@@ -604,13 +610,17 @@ impl Bridge {
             .iter()
             .map(|(name, dir)| {
                 let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
-                format!("{mark} {name} ({})", dir.display())
+                if paths {
+                    format!("{mark} {name} ({})", dir.display())
+                } else {
+                    format!("{mark} {name}")
+                }
             })
             .collect();
         Ok(format!("Projects:\n{}\n\nTap one to switch.", lines.join("\n")))
     }
 
-    pub(super) async fn project_inner(&self, who: &Who, arg: &str) -> Result<String> {
+    pub(super) async fn project_inner(&self, who: &Who, arg: &str, paths: bool) -> Result<String> {
         let projects = &self.cfg.opencode.projects;
         let current = self.current_dir(who)?;
         let list = || {
@@ -618,7 +628,11 @@ impl Bridge {
                 .iter()
                 .map(|(name, dir)| {
                     let mark = if dir.to_string_lossy() == current { "▶" } else { "•" };
-                    format!("{mark} {name} ({})", dir.display())
+                    if paths {
+                        format!("{mark} {name} ({})", dir.display())
+                    } else {
+                        format!("{mark} {name}")
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -661,8 +675,9 @@ impl Bridge {
         if let Err(e) = self.apply_model(who, &session, &dir).await {
             warn!("cannot apply the model in {dir}: {e:#}");
         }
+        let at = if paths { format!(" ({dir})") } else { String::new() };
         Ok(format!(
-            "Switched to {name} ({dir}), {} session.",
+            "Switched to {name}{at}, {} session.",
             if resumed { "resuming its" } else { "with a new" }
         ))
     }

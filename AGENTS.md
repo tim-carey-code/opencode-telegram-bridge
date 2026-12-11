@@ -30,16 +30,16 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/ollama.rs` | Local Ollama client (`/api/chat`, `/api/tags`), the chat system prompts (`Host`), history trimming |
-| `src/chat_model.rs` | The chat model behind plain messages: Ollama, or a model OpenCode serves by stateless text generation (`[ollama] backend`) |
+| `src/chat_model.rs` | The chat model behind plain messages: Ollama, or a model OpenCode serves by stateless text generation (`[chat] backend`) |
 | `src/chat_prompt.rs` | For the OpenCode backend: the conversation and tools as one prompt (nonce-marked sections) and the `TOOL_CALL` lines read back |
 | `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
 | `src/bridge/deliver.rs` | Saving a finished answer and sending it piece by piece, resumable after a restart |
-| `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[ollama]`); per person-and-chat in-memory history |
+| `src/bridge/chat.rs` | Plain messages answered by the local chat model (opt-in `[chat]`); per person-and-chat in-memory history |
 | `src/bridge/activity.rs` | Recent commits, PRs and bot sessions of a configured project, fetched by the bridge for the owner's chat assistant (fixed `gh api` commands) |
-| `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[ollama] tools`): read-only ones, `dispatch`, and four that only propose a confirm card (`Card::Tool`) |
+| `src/bridge/chat_tools.rs` | Owner-only tools for the chat model (`[chat] tools`): read-only ones, `dispatch`, and four that only propose a confirm card (`Card::Tool`) |
 | `src/bridge/dispatch.rs` | Auto-dispatch: the owner's read-only message to a new plan session, plus PR data the bridge reads with fixed `gh` commands |
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
@@ -87,21 +87,21 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
   once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
   and finishes a prompt only when an `idle` message follows it.
-- **The chat model is tool-less and never a fallback.** With `[ollama]` enabled, a plain message (no command, not a
+- **The chat model is tool-less and never a fallback.** (The section is `[chat]`; the older name `[ollama]` is still accepted, never both.) With `[chat]` enabled, a plain message (no command, not a
   reply to a session's answer) goes to the local model instead of the queue (`dispatch`, `src/bridge/chat.rs`); everything
   for OpenCode is explicit (`/ask`, `/code`, other commands, replies to session answers, media). A request holds only the
   system prompt, that person's own history for that chat and the new message: no tools, no files, nothing from OpenCode,
   sessions or projects, and history is in memory only (keyed by person and chat, cleared by `/new`). If Ollama fails, say so
   and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
   plain-to-OpenCode unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
-  **Backends.** `[ollama] backend` is `ollama` (default) or `opencode`; the config picks one and the other is never a fallback. The OpenCode
+  **Backends.** `[chat] backend` is `ollama` (default) or `opencode`; the config picks one and the other is never a fallback. The OpenCode
   backend calls `POST /api/experimental/generate/text` (`opencode::Client::generate_text`): stateless, no session, so it can't use a
   session's agent, rules or the stored `/model`, has no tools, files or instructions, and passes the configured model on every call. The
   bridge runs the tool loop itself from `TOOL_CALL` lines (`chat_prompt`); every call goes through the same `run_tool` as with Ollama,
   so the tool rules below are unchanged. Sections of the prompt carry a random per-request code so text from tools or GitHub can't
   imitate them. Never switch this to a session-based call without redoing the lockdown. This backend sends the chat text and (for the
   owner) fetched project context to the model's provider: keep the README privacy note true.
-  **Chat tools (`[ollama] tools = true`)** are offered only to the owner: all in their private chat, only `dispatch` in an
+  **Chat tools (`[chat] tools = true`)** are offered only to the owner: all in their private chat, only `dispatch` in an
   allowed group that is tied to a project (`telegram.group_projects`), never to an admin (`tool_scope`; `run_tool` checks again). `overview` and `list_projects` read what the owner could already see (names, no folders). The four
   others (`ask_opencode`, `start_session`, `stop_work`, `switch_project`) never act: they send a bridge-written card showing
   the validated action (a prompt of at most 1500 characters, shown whole, refused if it holds invisible Unicode; a project must be a configured one; the card states plan or build and the project, and the tap refuses if the session's mode or the project changed), one per message,
