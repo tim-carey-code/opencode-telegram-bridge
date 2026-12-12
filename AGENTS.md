@@ -114,7 +114,7 @@ Run all four before committing. Tests need no credentials and no `claude` login.
   and never together with a card for the same message. When it names pull requests (numbers only after `pr`/`prs`/`pull request`
   or a `#`, at most five) the bridge reads them with fixed `gh api repos/{owner}/{repo}/pulls/N` (facts, `/files`, diff) arguments (REST, so the author's
   role is known; `gh pr view` has no such field) and appends them after the
-  owner's words as clipped, `reveal`ed (invisible characters written out), nonce-fenced data written by others. After a
+  owner's words as clipped, `reveal`ed (invisible characters written out), nonce-fenced data written by others. A number whose `pulls/N` answers 404 is read as an issue (`github::issue_thread_with`, REST `issues/N` and its comments); every issue and comment line names its author and role, a stranger's (no OWNER/MEMBER/COLLABORATOR role) is marked as such in the private chat and, in a group, an issue by a stranger is not read and strangers' comments are left out. After a
   dispatch the bridge's own ack is the whole reply (the model gets no more rounds). Scope (`chat_tools::Scope`, `tool_scope`):
   the owner in the private chat gets every tool; the owner in an allowed group gets ONLY `dispatch`, and only if the group
   has an entry in `telegram.group_projects` (config checks it is a listed group and a configured project): the work always runs in

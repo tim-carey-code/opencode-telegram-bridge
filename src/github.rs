@@ -859,6 +859,56 @@ pub async fn pr_for_review_with(bin: &str, top: &Path, number: u32) -> Result<(s
     Ok((view, diff))
 }
 
+/// Issue `number` as a reviewer's data, for a number that is not a pull request (`pulls/N` answered 404): its facts
+/// as one JSON object (`number title state author association labels body url comments`) and up to 30 comments, each
+/// `{author association body}`. Read through the REST API with fixed arguments (`issues/N` also answers for pull
+/// requests). Read-only. Everything in it is written by others (anyone can file an issue or comment on a public
+/// repository): callers clip, clean, fence and label it.
+pub async fn issue_thread_with(
+    bin: &str,
+    top: &Path,
+    number: u32,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let path = format!("repos/{{owner}}/{{repo}}/issues/{number}");
+    let facts = gh(
+        bin,
+        top,
+        &[
+            "api",
+            &path,
+            "--jq",
+            r#"{number: .number, title: .title, state: (.state | ascii_upcase), author: (.user.login // "unknown"), association: (.author_association // "NONE"), labels: [.labels[].name], body: (.body // ""), url: .html_url, comments: .comments}"#,
+        ],
+    )
+    .await?;
+    let view: serde_json::Value =
+        serde_json::from_str(&facts).map_err(|_| anyhow::anyhow!("gh gave no readable issue"))?;
+    // A moved issue answers with a redirect that gh follows, possibly into another (private) repository: only the
+    // issue that was asked for, in this repository, counts.
+    let full = repo_full_name_with(bin, top).await?;
+    let url = view.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let same = view.get("number").and_then(|n| n.as_u64()) == Some(u64::from(number))
+        && url.ends_with(&format!("/{full}/issues/{number}"));
+    if !same {
+        anyhow::bail!("issue #{number} is not in this repository (it may have been moved)");
+    }
+    let comments_path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=30");
+    let comments = gh(
+        bin,
+        top,
+        &[
+            "api",
+            &comments_path,
+            "--jq",
+            r#"[.[] | {author: (.user.login // "unknown"), association: (.author_association // "NONE"), body: (.body // "")}]"#,
+        ],
+    )
+    .await?;
+    let comments: Vec<serde_json::Value> =
+        serde_json::from_str(&comments).map_err(|_| anyhow::anyhow!("gh gave no readable comments"))?;
+    Ok((view, comments))
+}
+
 /// The checked-out branch of the repository holding `dir` (`None` outside git or on a detached HEAD).
 pub async fn current_branch(dir: &Path) -> Option<String> {
     let top = top_of(dir).await.ok()?;

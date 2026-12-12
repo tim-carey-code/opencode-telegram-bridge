@@ -191,7 +191,7 @@ characters or over 4000 characters (use `/ask`), nor when the assistant already 
   - A plan session has no shell, so when your message names pull requests (`pr 429`, `prs 1 2 3`, `#12`) the bridge
     reads them itself through `gh api` with fixed commands (title, author, description, files and diff, clipped, at most
     five) and appends them below your words as a fenced block marked as data written by others; invisible characters in
-    it are shown as `⟦U+XXXX⟧`. A pull request it can't read is listed as such. A link to a pull request counts only
+    it are shown as `⟦U+XXXX⟧`. A number that isn't a pull request is read as an issue (body and up to 30 comments, each with its author and role; a stranger's text is marked, and left out in a group). Anything it can't read is listed as such. A link to a pull request counts only
     when it points at the project's own repository.
   - **In a group** the owner can dispatch too (the answer comes back to the group, as with `/ask`), but only in a group
     you tied to a project with `telegram.group_projects = { "<chat id>" = "<project>" }`: the work runs in that
