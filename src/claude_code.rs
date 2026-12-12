@@ -550,7 +550,10 @@ fn session_json(s: &Session) -> Value {
     v
 }
 
+/// The session title from the first prompt: only the person's own words. The bridge appends notes (`[Note from the
+/// Telegram bridge: …]`, see `bridge::admin_note` and `mode::folders_note`) after them; those are never part of a title.
 fn short_title(text: &str) -> String {
+    let text = text.split("\n\n[Note from the Telegram bridge:").next().unwrap_or(text);
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(60).collect()
 }
@@ -1806,6 +1809,16 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
             .expect("must answer without the body")
             .unwrap();
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+    }
+
+    #[test]
+    fn a_title_holds_only_the_persons_words_never_the_bridges_note() {
+        let note =
+            "\n\n[Note from the Telegram bridge: besides the project folder, you may only read inside these folders.]";
+        assert_eq!(short_title(&format!("what is this repo{note}")), "what is this repo");
+        assert_eq!(short_title("  two\nlines   here "), "two lines here");
+        assert_eq!(short_title(note), "");
+        assert_eq!(short_title(&"x".repeat(100)).len(), 60);
     }
 
     #[test]
