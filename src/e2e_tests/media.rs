@@ -69,7 +69,7 @@ fn doc(id: &str, name: &str, size: usize) -> Value {
     json!({"file_id": id, "file_name": name, "mime_type": "text/plain", "file_size": size})
 }
 
-/// The bodies of OpenCode prompt submissions.
+/// The bodies of Claude Code prompt submissions.
 async fn prompt_bodies(oc: &MockServer) -> Vec<Value> {
     oc.received_requests()
         .await

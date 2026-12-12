@@ -20,7 +20,7 @@ fn admin_note(owner: &str) -> String {
         "\n\n[Note from the Telegram bridge: this person only chats with you; they can't run commands, switch modes \
          or agents, or change what you may do. If your rules block a step, don't look for a way around it: say in \
          plain words what you couldn't do, and that {owner} can allow it. Never tell them to type a slash command, \
-         use the OpenCode app or switch agents. Being asked again or more forcefully doesn't change your rules.]"
+         use the Claude Code app or switch agents. Being asked again or more forcefully doesn't change your rules.]"
     )
 }
 
@@ -80,7 +80,6 @@ mod progress;
 mod registry;
 mod schedule;
 mod silence;
-mod undo;
 mod usage;
 
 pub struct Bridge {
@@ -103,7 +102,7 @@ pub struct Bridge {
     activity_cache: activity::Cache,
     /// Held while the cap on dispatched prompts is checked and one is queued, so two chats can't both pass it.
     dispatch_lock: tokio::sync::Mutex<()>,
-    /// Until when (ms since the epoch) the "where am I" line is skipped because OpenCode just timed out.
+    /// Until when (ms since the epoch) the "where am I" line is skipped because Claude Code just timed out.
     place_slow_until: std::sync::atomic::AtomicI64,
 }
 
@@ -116,7 +115,6 @@ enum Command<'a> {
     Stop(&'a str),
     New,
     Spawn(&'a str),
-    Undo,
     Usage,
     Issue(&'a str),
     Queue,
@@ -357,12 +355,12 @@ fn format_reply(r: &TurnResult) -> String {
         "failed" => {
             let why = r.error.as_deref().unwrap_or("unknown error");
             if r.text.trim().is_empty() {
-                format!("The OpenCode turn failed: {why}")
+                format!("The Claude Code turn failed: {why}")
             } else {
-                format!("The OpenCode turn failed: {why}\n\nPartial reply:\n\n{}", r.text)
+                format!("The Claude Code turn failed: {why}\n\nPartial reply:\n\n{}", r.text)
             }
         }
-        _ if r.text.trim().is_empty() => "(OpenCode finished without a text reply.)".into(),
+        _ if r.text.trim().is_empty() => "(Claude Code finished without a text reply.)".into(),
         _ => r.text.clone(),
     }
 }
@@ -410,7 +408,7 @@ impl Bridge {
         let _ = self.gh.set(bin.to_string());
     }
 
-    /// Check the bot token and the OpenCode connection, and make sure the session exists.
+    /// Check the bot token and the Claude Code connection, and make sure the session exists.
     /// Errors never include credentials.
     pub async fn startup_checks(&self) -> Result<()> {
         let me = self.tg.get_me().await.map_err(|e| match e.code() {
@@ -447,19 +445,19 @@ impl Bridge {
             );
         }
 
-        // `list_agents` waits out the empty list a folder OpenCode is still loading answers with.
+        // `list_agents` waits out the empty list a folder Claude Code is still loading answers with.
         let agents = self.list_agents_checked(&self.current_dir(&self.owner())?).await?;
         if !agents.iter().any(|a| a.id == self.cfg.opencode.agent) {
             let names: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
             bail!(
-                "OpenCode has no agent {:?}; available: {}",
+                "Claude Code has no agent {:?}; available: {}",
                 self.cfg.opencode.agent,
                 names.join(", ")
             );
         }
         let owner = self.owner();
         let dir = self.current_dir(&owner)?;
-        info!(url = %self.cfg.opencode.url, dir = %dir, "OpenCode connection OK");
+        info!(url = %self.cfg.opencode.url, dir = %dir, "Claude Code connection OK");
 
         let session = self.ensure_session(&owner).await?;
         // Prompts queued by a version without parallel sessions belong to the current session.
@@ -476,12 +474,10 @@ impl Bridge {
         self.oc.list_agents(dir).await.map_err(|e| {
             if e.is_unauthorized() {
                 anyhow::anyhow!(
-                    "OpenCode rejected the credentials, or needs a password and none was configured. OpenCode always \
-                     has one: show it with `opencode service get password` and store it as the opencode-password \
-                     credential (see README)"
+                    "the Claude Code service rejected the bridge's credentials (this is a bug; please report it)"
                 )
             } else {
-                anyhow::anyhow!("OpenCode check at {} failed: {e}", self.cfg.opencode.url)
+                anyhow::anyhow!("Claude Code check at {} failed: {e}", self.cfg.opencode.url)
             }
         })
     }
@@ -574,7 +570,7 @@ impl Bridge {
                     .or(owner.map(|m| ModelRef { variant: None, ..m }).filter(allowed))
                 {
                     Some(m) => Some(m),
-                    // Nothing set: the first model OpenCode lists from an allowed provider.
+                    // Nothing set: the first model Claude Code lists from an allowed provider.
                     None => self
                         .oc
                         .list_models(dir)
@@ -600,7 +596,7 @@ impl Bridge {
     }
 
     /// Pin the wanted model on the session (also on a session created before it was chosen),
-    /// or log which default model OpenCode will use.
+    /// or log which default model Claude Code will use.
     async fn apply_model(&self, who: &Who, session: &str, dir: &str) -> Result<()> {
         let Some(want) = self.wanted_model(who, dir).await? else {
             if let Some(effort) = self.store.get(&who.key(store::KEY_EFFORT))? {
@@ -615,13 +611,17 @@ impl Bridge {
                 return Ok(());
             }
             match self.oc.default_model(dir).await {
-                Ok(Some(m)) => info!(model = %m.label(), "no model configured; OpenCode's default applies"),
-                Ok(None) => warn!("no model configured and OpenCode reports no default model"),
-                Err(e) => warn!("cannot read OpenCode's default model: {e}"),
+                Ok(Some(m)) => info!(model = %m.label(), "no model configured; Claude Code's default applies"),
+                Ok(None) => warn!("no model configured and Claude Code reports no default model"),
+                Err(e) => warn!("cannot read Claude Code's default model: {e}"),
             }
             return Ok(());
         };
-        let models = self.oc.list_models(dir).await.context("cannot list OpenCode models")?;
+        let models = self
+            .oc
+            .list_models(dir)
+            .await
+            .context("cannot list Claude Code models")?;
         if !models.iter().any(|m| m.matches(&want)) {
             if self.store.get(&who.key(store::KEY_MODEL))?.is_some() {
                 warn!(model = %format!("{}/{}", want.provider_id, want.id), "the /model choice is no longer available; using the configured model");
@@ -633,7 +633,7 @@ impl Bridge {
             names.sort();
             names.dedup();
             bail!(
-                "OpenCode has no model {}/{} available; available models: {}",
+                "Claude Code has no model {}/{} available; available models: {}",
                 want.provider_id,
                 want.id,
                 names.join(", ")
@@ -647,7 +647,7 @@ impl Bridge {
         Ok(())
     }
 
-    /// The model the session uses now, falling back to OpenCode's default.
+    /// The model the session uses now, falling back to Claude Code's default.
     async fn session_model(&self, session: &str, dir: &str) -> Result<Option<ModelRef>> {
         if let Some(m) = self.oc.get_session(session).await?.model {
             return Ok(Some(ModelRef {
@@ -703,8 +703,8 @@ impl Bridge {
             .oc
             .create_session(dir, id, agent, model.as_ref(), &rules, who.id)
             .await
-            .context("cannot create OpenCode session")?;
-        info!(session = %info.id, user = who.id, "created OpenCode session");
+            .context("cannot create Claude Code session")?;
+        info!(session = %info.id, user = who.id, "created Claude Code session");
         Ok(info.id)
     }
 
@@ -722,13 +722,13 @@ impl Bridge {
         if let Some(id) = self.store.get(&who.key(store::KEY_SESSION))? {
             match self.oc.get_session(&id).await {
                 Ok(_) => {
-                    info!(session = %id, user = who.id, "using persisted OpenCode session");
+                    info!(session = %id, user = who.id, "using persisted Claude Code session");
                     return Ok(id);
                 }
                 Err(e) if e.is_not_found() => {
                     warn!(session = %id, "persisted session no longer exists; creating a new one")
                 }
-                Err(e) => return Err(e).context("cannot read the persisted OpenCode session"),
+                Err(e) => return Err(e).context("cannot read the persisted Claude Code session"),
             }
         }
         let id = self.create_session(who, &dir).await?;
@@ -744,7 +744,7 @@ impl Bridge {
     }
 
     /// An admin's first message creates their session, a new project assignment a new one, and so does a session
-    /// that no longer exists in OpenCode (so an admin who never types a command isn't stuck with a deleted one).
+    /// that no longer exists in Claude Code (so an admin who never types a command isn't stuck with a deleted one).
     async fn ensure_guest_session(&self, who: &Who) -> Result<()> {
         if !who.is_owner() {
             let dir = self.current_dir(who)?;
@@ -806,7 +806,7 @@ impl Bridge {
             let mut ack = if session == current {
                 format!("Queued{what}. {place}")
             } else {
-                // The title is not read in a group (others see it) or while OpenCode is slow.
+                // The title is not read in a group (others see it) or while Claude Code is slow.
                 let name = if chat < 0 || self.place_is_slow() {
                     "another session".to_string()
                 } else {
@@ -956,7 +956,7 @@ impl Bridge {
             Some(_) => plain_command(&text).map(str::to_string).unwrap_or(text),
             None => text,
         };
-        // Commands that only look things up (some call OpenCode, which can be slow) and /stop run off the poll loop, so
+        // Commands that only look things up (some call Claude Code, which can be slow) and /stop run off the poll loop, so
         // they never hold up the messages after them, and /stop is never stuck behind a slow /status.
         if registry::runs_off_loop(&text) {
             let this = Arc::clone(self);
@@ -988,7 +988,7 @@ impl Bridge {
             Ok(()) => Ok(()),
             // A storage failure is retried: the update stays unacknowledged and comes back.
             Err(e) if e.chain().any(|c| c.is::<rusqlite::Error>()) => Err(e),
-            // Anything else (OpenCode down, no usable model, …) is reported, and the update counts as handled,
+            // Anything else (Claude Code down, no usable model, …) is reported, and the update counts as handled,
             // so one failing message never holds up the ones after it.
             Err(e) => {
                 warn!(user = who.id, "handling a message failed: {e:#}");
@@ -1007,8 +1007,8 @@ impl Bridge {
             self.reply_only(chat, mid, &text).await;
             return Ok(());
         }
-        // With the chat model on, a plain message chats with it, unless it continues one of OpenCode's sessions
-        // (a reply to one of their answers). Everything that works with OpenCode is explicit; see `chat`.
+        // With the chat model on, a plain message chats with it, unless it continues one of Claude Code's sessions
+        // (a reply to one of their answers). Everything that works with Claude Code is explicit; see `chat`.
         if let Command::Prompt(prompt) = command
             && !prompt.is_empty()
             && self.chat_applies(who)
@@ -1086,7 +1086,6 @@ impl Bridge {
                 }
                 self.wake.notify_one();
             }
-            Command::Undo => self.undo_card(who, chat, mid).await?,
             Command::Usage => {
                 let text = self.usage_text(who, msg.chat.kind == "private").await?;
                 self.reply(chat, mid, &text).await;
@@ -1279,7 +1278,7 @@ impl Bridge {
         self.reply(chat, reply_to, text).await;
     }
 
-    /// A short name for a session: its title (OpenCode names it after the first prompt), else its ID.
+    /// A short name for a session: its title (Claude Code names it after the first prompt), else its ID.
     async fn session_label(&self, session: &str) -> String {
         match self.oc.get_session(session).await {
             Ok(info) => match info.title.as_deref().map(str::trim) {
@@ -1299,7 +1298,7 @@ impl Bridge {
         let running = match self.oc.is_running(&session).await {
             Ok(r) => Some(r),
             Err(e) => {
-                warn!("cannot read OpenCode activity: {e}");
+                warn!("cannot read Claude Code activity: {e}");
                 None
             }
         };
@@ -1308,8 +1307,8 @@ impl Bridge {
         let waiting = pending.iter().filter(mine).filter(|p| p.state == State::Queued).count();
         let turn = match (active, running) {
             (_, Some(true)) => "A turn is running.",
-            (true, Some(false)) => "A prompt is being handed to OpenCode.",
-            (true, None) => "A prompt is active (OpenCode is unreachable right now).",
+            (true, Some(false)) => "A prompt is being handed to Claude Code.",
+            (true, None) => "A prompt is active (Claude Code is unreachable right now).",
             (false, _) => "No turn is running.",
         };
         let waiting = match waiting {
@@ -1455,7 +1454,7 @@ impl Bridge {
             _ => format!("{}d {}h", up / 86_400, up % 86_400 / 3600),
         };
         lines.push(format!(
-            "⚙️ Bridge v{}, up {uptime} · OpenCode {}",
+            "⚙️ Bridge v{}, up {uptime} · Claude Code {}",
             env!("CARGO_PKG_VERSION"),
             if opencode_ok { "connected" } else { "unreachable" }
         ));
@@ -1498,8 +1497,8 @@ impl Bridge {
             }
         }
         Ok(match stopped {
-            0 => "OpenCode had no running turn to stop.".into(),
-            1 => "Stopping the turn. That session's next prompt starts once OpenCode confirms it has ended.".into(),
+            0 => "Claude Code had no running turn to stop.".into(),
+            1 => "Stopping the turn. That session's next prompt starts once Claude Code confirms it has ended.".into(),
             n => format!("Stopping {n} turns."),
         })
     }
@@ -1713,8 +1712,6 @@ impl Bridge {
         // Kept across restarts: a turn resumed after a restart still started when it first did.
         let start_key = format!("turn_start:{}", p.id);
         let recorded_start = self.store.get(&start_key)?.and_then(|v| v.parse::<i64>().ok());
-        // A turn that was already started before a restart may have ended while the bridge was down.
-        let resumed = recorded_start.is_some();
         let turn_started_ms = match recorded_start {
             Some(t) => t,
             None => {
@@ -1732,7 +1729,7 @@ impl Bridge {
         // Files can be large; don't hold them for the whole turn (a re-send reads them again).
         drop(files);
         if let Err(e) = submitted {
-            let text = format!("Could not hand the prompt to OpenCode: {e}");
+            let text = format!("Could not hand the prompt to Claude Code: {e}");
             self.store.finish(p.id, State::Failed, Some(&e.to_string()))?;
             self.reply(p.chat_id, Some(p.tg_message_id), &text).await;
             return Ok(());
@@ -1783,10 +1780,6 @@ impl Bridge {
         // Save before sending, so a restart resumes delivery instead of running or sending it again.
         self.save_answer(&p, &saved)?;
         info!(prompt = p.id, outcome = %result.outcome, "turn finished");
-        // What a later /undo needs to check that undoing is safe (owner's build turns only).
-        if build && who.is_owner() && !resumed {
-            self.record_turn(&session, &p, turn_started_ms).await;
-        }
         let delivered = self.deliver(&p, &saved).await;
         if build && result.outcome == "succeeded" && delivered.is_ok() {
             let since = self
@@ -1801,7 +1794,7 @@ impl Bridge {
         delivered
     }
 
-    /// Submit once. After a restart, check OpenCode first; the message ID makes a resubmission a no-op anyway.
+    /// Submit once. After a restart, check Claude Code first; the message ID makes a resubmission a no-op anyway.
     async fn submit(&self, p: &Prompt, session: &str, files: &[serde_json::Value]) -> Result<(), opencode::Error> {
         let mut attempt = 0;
         loop {
@@ -1905,7 +1898,7 @@ impl Bridge {
                     }
                 } else {
                     idle_polls += 1;
-                    // Idle for this long with no end of turn: OpenCode lost the prompt (killed mid-turn, history
+                    // Idle for this long with no end of turn: Claude Code lost the prompt (killed mid-turn, history
                     // compacted, too long a history to find it). Don't hold a session slot for ever.
                     let stuck = self.cfg.opencode.stuck_after_secs;
                     if stuck > 0
@@ -1914,11 +1907,11 @@ impl Bridge {
                         return Ok(Some(TurnResult {
                             outcome: "failed".into(),
                             text: String::new(),
-                            error: Some("OpenCode stopped working on this prompt and never reported an end".into()),
+                            error: Some("Claude Code stopped working on this prompt and never reported an end".into()),
                         }));
                     }
                     // Idle but no result: the prompt may still sit in the inbox (for example after an
-                    // OpenCode restart). Re-sending it with the same ID is a no-op that also wakes the agent.
+                    // Claude Code restart). Re-sending it with the same ID is a no-op that also wakes the agent.
                     if idle_polls.is_multiple_of(30) {
                         match self.prompt_files(p) {
                             Ok(files) => self.oc.prompt(session, &p.oc_message_id, &p.text, &files).await?,
@@ -1937,7 +1930,7 @@ impl Bridge {
                     break TurnResult {
                         outcome: "failed".into(),
                         text: String::new(),
-                        error: Some(format!("the session or prompt disappeared from OpenCode ({e})")),
+                        error: Some(format!("the session or prompt disappeared from Claude Code ({e})")),
                     };
                 }
                 Err(e) => {
@@ -2138,7 +2131,6 @@ mod tests {
             ("bridge/registry.rs", include_str!("bridge/registry.rs")),
             ("bridge/schedule.rs", include_str!("bridge/schedule.rs")),
             ("bridge/silence.rs", include_str!("bridge/silence.rs")),
-            ("bridge/undo.rs", include_str!("bridge/undo.rs")),
             ("bridge/usage.rs", include_str!("bridge/usage.rs")),
         ];
         for (name, src) in files {

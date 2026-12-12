@@ -2,7 +2,7 @@
 //! and `build`. Build needs a confirmation tap, and what it may do depends on the person: the owner gets
 //! edits and shell, an admin only what their `build` setting allows (default: no build mode at all).
 //!
-//! OpenCode evaluates the agent's permission rules first and the session's after them, last match wins.
+//! Claude Code evaluates the agent's permission rules first and the session's after them, last match wins.
 //! The bridge's plan rules hard-deny `edit` and `shell`, so switching only the agent would leave a
 //! `build` session that can't build. A switch therefore changes both, in the order that keeps every
 //! in-between state at most as permissive as the two ends:
@@ -20,7 +20,7 @@ use super::{Bridge, Who};
 use crate::config::{BuildLevel, build_permissions};
 use crate::telegram::Button;
 
-/// OpenCode's built-in write-capable agent.
+/// Claude Code's built-in write-capable agent.
 pub(super) const BUILD_AGENT: &str = "build";
 
 const NOT_ALLOWED: &str = "Build mode isn't enabled for you, so your sessions stay in read-only plan mode. \
@@ -134,7 +134,7 @@ impl Bridge {
                 && info.permissions.as_ref() != Some(&self.cfg.opencode.permissions))
     }
 
-    /// Whether the last "where am I" read timed out a moment ago, so OpenCode is probably hung.
+    /// Whether the last "where am I" read timed out a moment ago, so Claude Code is probably hung.
     pub(super) fn place_is_slow(&self) -> bool {
         self.place_slow_until.load(std::sync::atomic::Ordering::Relaxed) > now_ms()
     }
@@ -142,9 +142,9 @@ impl Bridge {
     /// The "where am I" line for a session, names only (never a folder): `📁 project · 🔨 build · 🧵 “title”`.
     /// The project is left out for an admin, who has just the one. In a group (`chat < 0`, where others read it)
     /// the title is left out, and the project is named only for the project that group is tied to, since the
-    /// session may be one the owner started in private. One OpenCode read with a short cap; after a timeout no
-    /// read is made for 30 seconds, so a hung OpenCode can't hold up the poll loop on every message. Empty when
-    /// OpenCode can't answer, and callers then leave the line out.
+    /// session may be one the owner started in private. One Claude Code read with a short cap; after a timeout no
+    /// read is made for 30 seconds, so a hung Claude Code can't hold up the poll loop on every message. Empty when
+    /// Claude Code can't answer, and callers then leave the line out.
     pub(super) async fn place_line(&self, who: &Who, chat: i64, session: &str, with_title: bool) -> String {
         if self.place_is_slow() {
             return String::new();
@@ -198,7 +198,7 @@ impl Bridge {
             Ok(false) => "Mode: 📝 plan (read-only).".into(),
             Err(e) => {
                 warn!("cannot read the session's agent: {e:#}");
-                "Mode: unknown (OpenCode is unreachable).".into()
+                "Mode: unknown (Claude Code is unreachable).".into()
             }
         }
     }
@@ -265,7 +265,7 @@ impl Bridge {
         let label = self.session_label(session).await;
         let what = match who.build_level() {
             BuildLevel::Full => "create and edit files in the project folder and run shell commands. \
-                Shell commands run as the OpenCode service's user, so they are not limited to the folder."
+                Shell commands run as the Claude Code service's user, so they are not limited to the folder."
                 .to_string(),
             level => format!(
                 "make {}. Config and dot folders such as .opencode and .git stay locked.",
@@ -313,9 +313,13 @@ impl Bridge {
         let label = self.session_label(session).await;
         if build {
             let dir = self.current_dir(who)?;
-            let agents = self.oc.list_agents(&dir).await.context("cannot list OpenCode agents")?;
+            let agents = self
+                .oc
+                .list_agents(&dir)
+                .await
+                .context("cannot list Claude Code agents")?;
             if !agents.iter().any(|a| a.id == BUILD_AGENT) {
-                anyhow::bail!("OpenCode has no {BUILD_AGENT:?} agent in this project");
+                anyhow::bail!("Claude Code has no {BUILD_AGENT:?} agent in this project");
             }
             self.oc
                 .set_agent(session, BUILD_AGENT)

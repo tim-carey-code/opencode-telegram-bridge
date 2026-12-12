@@ -48,11 +48,9 @@ pub(super) enum Card {
     Mode { session: String },
     /// Older versions' "Switch to build?" for one session.
     ModeConfirm { session: String },
-    /// Older versions' "Undo the last turn?" for one session; `message_id` is that turn's prompt.
-    Undo { session: String, message_id: String },
     /// "Do what the chat assistant proposed?" (`chat_tools`): Confirm runs the stored action, once.
     Tool { action: super::chat_tools::ToolAction },
-    /// The "Send to OpenCode" button under a chat answer: the owner's own message, sent by their tap to a new read-only
+    /// The "Send to Claude Code" button under a chat answer: the owner's own message, sent by their tap to a new read-only
     /// plan session. `reply_to` is that message's ID (0: none).
     SendToOpenCode {
         text: String,
@@ -93,19 +91,16 @@ pub(super) enum ConfirmAction {
     Close { sessions: Vec<String> },
     /// Switch one session to build mode.
     Build { session: String },
-    /// Undo one session's last turn; `message_id` is that turn's prompt.
-    Undo { session: String, message_id: String },
 }
 
 impl ConfirmAction {
     /// Whether a yes moves the person's current session or mode, so the tap has to run on the poll loop (see
     /// [`Card::switches_context`]): building changes the mode the next message runs in, and closing the current
-    /// session moves them to another one. Closing others and undoing can wait.
+    /// session moves them to another one. Closing others can wait.
     fn switches_context(&self, current: &str) -> bool {
         match self {
             ConfirmAction::Close { sessions } => sessions.iter().any(|s| s == current),
             ConfirmAction::Build { .. } => true,
-            ConfirmAction::Undo { .. } => false,
         }
     }
 }
@@ -139,13 +134,6 @@ impl Card {
                 },
                 n == 2,
             )),
-            (Card::Undo { session, message_id }, 'u') => Some((
-                ConfirmAction::Undo {
-                    session: session.clone(),
-                    message_id: message_id.clone(),
-                },
-                n == 0,
-            )),
             _ => None,
         }
     }
@@ -160,7 +148,7 @@ struct Stored {
 }
 
 /// The label of the button under a chat answer.
-const SEND_BUTTON: &str = "▶ Send to OpenCode (plan, read-only)";
+const SEND_BUTTON: &str = "▶ Send to Claude Code (plan, read-only)";
 
 fn card_key(chat: i64, message: i64) -> String {
     format!("card:{chat}:{message}")
@@ -187,7 +175,7 @@ fn rows(buttons: Vec<Button>, per_row: usize) -> Vec<Vec<Button>> {
     buttons.chunks(per_row).map(<[Button]>::to_vec).collect()
 }
 
-/// Providers in OpenCode's order, with how many models each has.
+/// Providers in Claude Code's order, with how many models each has.
 fn providers(models: &[ModelInfo]) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
     for m in models {
@@ -408,7 +396,7 @@ impl Bridge {
         stored.user == who.id && stored.card.switches_context(action, n, &current)
     }
 
-    /// Whether a chat answer to `text` gets the "Send to OpenCode" button: only the owner, only where a read-only plan
+    /// Whether a chat answer to `text` gets the "Send to Claude Code" button: only the owner, only where a read-only plan
     /// session may start (their private chat, or a group tied to a project, as with the chat model's `dispatch`), and
     /// only for a message `dispatch_plan` would accept.
     pub(super) fn send_button_applies(&self, who: &Who, chat: i64, text: &str) -> bool {
@@ -421,7 +409,7 @@ impl Bridge {
             && !text.chars().any(super::chat_tools::invisible)
     }
 
-    /// Send a chat answer with the "Send to OpenCode" button on its last message, and remember what the button does.
+    /// Send a chat answer with the "Send to Claude Code" button on its last message, and remember what the button does.
     pub(super) async fn send_with_send_button(
         &self,
         who: &Who,
@@ -456,7 +444,7 @@ impl Bridge {
         }
     }
 
-    /// A tap on "Send to OpenCode": queue the owner's own message, word for word, in a new plan session (the same code
+    /// A tap on "Send to Claude Code": queue the owner's own message, word for word, in a new plan session (the same code
     /// as the chat model's `dispatch`: read-only whatever the owner's build settings, in the current project, or the
     /// group's own project). The tap is the owner's decision; nothing the model wrote is sent.
     #[allow(clippy::too_many_arguments)]
@@ -497,7 +485,7 @@ impl Bridge {
         let mid = (reply_to > 0).then_some(reply_to);
         match self.dispatch_plan(who, chat, mid, update_id, text, None).await {
             Ok(()) => {
-                // The acknowledgement is the bridge's own "Sent to OpenCode (plan, read-only) in <project>" reply.
+                // The acknowledgement is the bridge's own "Sent to Claude Code (plan, read-only) in <project>" reply.
                 if let Err(e) = self.tg.clear_keyboard(chat, message).await {
                     warn!("removing a button failed: {e}");
                 }
@@ -561,7 +549,7 @@ impl Bridge {
             self.reply(
                 chat,
                 reply_to,
-                "OpenCode reports no available models. Connect a provider in OpenCode first.",
+                "Claude Code reports no available models. Check that Claude Code is installed and logged in (run `claude` once).",
             )
             .await;
             return Ok(());
@@ -809,7 +797,7 @@ impl Bridge {
                 let label = self.session_label(id).await;
                 let text = format!(
                     "Close {label}?\n\nIt stops its running turn and drops its waiting prompts. The session is \
-                     archived, not deleted: its history stays in OpenCode."
+                     archived, not deleted: its history stays in Claude Code."
                 );
                 let card = Card::Confirm {
                     action: ConfirmAction::Close {
@@ -894,7 +882,7 @@ impl Bridge {
                 }
                 let text = format!(
                     "Close {} sessions?\n\n{}\n\nEach stops its running turn and drops its waiting prompts. They are \
-                     archived, not deleted: their history stays in OpenCode.",
+                     archived, not deleted: their history stays in Claude Code.",
                     chosen.len(),
                     labels.join("\n")
                 );
@@ -916,8 +904,7 @@ impl Bridge {
                 card @ (Card::Confirm { .. }
                 | Card::CloseConfirm { .. }
                 | Card::CloseMultiConfirm { .. }
-                | Card::ModeConfirm { .. }
-                | Card::Undo { .. }),
+                | Card::ModeConfirm { .. }),
                 action,
             ) => match card.confirm_parts(action, n) {
                 Some((a, yes)) => self.confirm_tap(who, chat, message, a, yes, stale).await,
@@ -1046,10 +1033,6 @@ impl Bridge {
                 } else {
                     "Cancelled. The session stays as it was.".into()
                 }
-            }
-            ConfirmAction::Undo { session, message_id } => {
-                self.edit(who, chat, message, "Working on it…", &[], None).await;
-                self.undo_tap(who, &session, &message_id, yes).await?
             }
         };
         self.edit(who, chat, message, &text, &[], None).await;

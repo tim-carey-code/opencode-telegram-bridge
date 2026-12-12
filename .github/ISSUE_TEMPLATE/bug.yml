@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do not paste bot tokens, OpenCode passwords, config files with secrets, or private chat content.
+        Do not paste bot tokens, config files with secrets, or private chat content.
         Security problems go through private vulnerability reporting, not here.
   - type: textarea
     id: what
@@ -23,9 +23,9 @@ body:
     attributes:
       label: Bridge version or commit
   - type: input
-    id: opencode
+    id: claude
     attributes:
-      label: OpenCode version
+      label: Claude Code version (`claude --version`)
   - type: textarea
     id: logs
     attributes:

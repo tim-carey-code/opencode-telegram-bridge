@@ -1,7 +1,7 @@
 //! Configuration loading.
 //!
 //! Non-secret settings live in a TOML file. The Telegram bot token and the
-//! OpenCode password are read separately, from systemd credentials, environment
+//! credential are read separately, from systemd credentials, environment
 //! variables, or files named in the config, and are wrapped in [`Secret`] so
 //! they never end up in logs or error messages.
 
@@ -16,12 +16,8 @@ use crate::opencode::PermissionRule;
 
 /// Name of the systemd credential (or file in `$CREDENTIALS_DIRECTORY`) holding the bot token.
 pub const BOT_TOKEN_CREDENTIAL: &str = "telegram-bot-token";
-/// Name of the systemd credential holding the OpenCode server password.
-pub const OPENCODE_PASSWORD_CREDENTIAL: &str = "opencode-password";
 /// Environment variable fallback for the bot token.
 pub const BOT_TOKEN_ENV: &str = "OPENCODE_TELEGRAM_BOT_TOKEN";
-/// Environment variable fallback for the OpenCode password (the same name the OpenCode CLI uses).
-pub const OPENCODE_PASSWORD_ENV: &str = "OPENCODE_PASSWORD";
 
 /// A credential that redacts itself in `Debug` and `Display`.
 #[derive(Clone)]
@@ -64,20 +60,20 @@ struct FileConfig {
 }
 
 /// `[ollama]` (or `[chat]`): the chat model that answers plain messages. Off unless `enabled = true`. It is a small
-/// local Ollama model (`backend = "ollama"`, the default) or a model OpenCode serves (`backend = "opencode"`).
+/// local Ollama model (`backend = "ollama"`, the default) or a model Claude Code serves (`backend = "claude_code"`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OllamaFile {
     #[serde(default)]
     enabled: bool,
-    /// `ollama` (default) or `opencode`.
+    /// `ollama` (default) or `claude_code` (`opencode` is the older name for it).
     #[serde(default = "default_backend")]
     backend: String,
     /// Ollama only: the server's loopback URL.
     #[serde(default = "default_ollama_url")]
     url: String,
-    /// Ollama: the model's name as `ollama list` shows it. OpenCode: `provider/model`, e.g.
-    /// `zai-coding-plan/glm-5.3-flash`. Required when enabled.
+    /// Ollama: the model's name as `ollama list` shows it. Claude Code: `provider/model`, e.g.
+    /// `claude-agent/haiku`. Required when enabled.
     model: Option<String>,
     /// Extra instructions added after the built-in system prompt.
     system_prompt: Option<String>,
@@ -90,7 +86,7 @@ struct OllamaFile {
     max_reply_tokens: u32,
     #[serde(default = "default_ollama_context")]
     context_tokens: u32,
-    /// Let admins chat too. Off: an admin's plain messages keep going to OpenCode in their project.
+    /// Let admins chat too. Off: an admin's plain messages keep going to Claude Code in their project.
     #[serde(default)]
     for_admins: bool,
     /// Let the owner's private chat use a few bridge tools (see README, "Chat assistant tools"). Off by default.
@@ -228,18 +224,13 @@ impl BuildLevel {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenCodeFile {
-    /// What runs the coding sessions: `claude_code` (the default; the `claude` CLI) or `opencode` (an OpenCode V2
-    /// service at `url`).
+    /// Kept only so an old config says why it no longer works: the only value is `claude_code`.
     #[serde(default = "default_coding_backend")]
     backend: String,
-    /// Claude Code backend: the command to run (a name on PATH or an absolute path).
+    /// The Claude Code command to run (a name on PATH or an absolute path). Point it at a Claude-Code-compatible
+    /// program to use another harness.
     #[serde(default = "default_claude_command")]
     claude_command: String,
-    #[serde(default = "default_opencode_url")]
-    url: String,
-    #[serde(default = "default_username")]
-    username: String,
-    password_file: Option<PathBuf>,
     project_dir: PathBuf,
     #[serde(default = "default_agent")]
     agent: String,
@@ -259,7 +250,7 @@ struct OpenCodeFile {
     /// issue session starts in plan.
     #[serde(default)]
     build_issues_from: Vec<String>,
-    /// Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
+    /// Seconds Claude Code may sit idle without reporting a prompt's end before the prompt is failed (0 turns it off).
     #[serde(default = "default_stuck_after")]
     stuck_after_secs: u64,
     /// Seconds a turn runs before the bot shows a live progress message (0 turns it off).
@@ -304,18 +295,11 @@ pub fn default_api_base() -> String {
 fn default_poll_timeout() -> u64 {
     30
 }
-/// `opencode` service default port for the latest/dev/beta/next channels (0xC0DE).
 fn default_coding_backend() -> String {
     "claude_code".into()
 }
 fn default_claude_command() -> String {
     "claude".into()
-}
-fn default_opencode_url() -> String {
-    "http://127.0.0.1:49374".into()
-}
-fn default_username() -> String {
-    "opencode".into()
 }
 fn default_agent() -> String {
     "plan".into()
@@ -347,10 +331,10 @@ fn default_btw() -> bool {
 }
 
 /// The rules applied on top of the agent's own permissions when the bridge
-/// creates its session. OpenCode v2.4.6 agents start from "allow everything", so a list of denies
+/// creates its session. The rule model (kept from OpenCode v2.4.6) starts from "allow everything", so a list of denies
 /// would leave session search (reads every project's sessions), automations, session moves,
 /// worktree creation, subagents and web tools open. Instead everything is denied, then only the
-/// read-only tools are allowed back (OpenCode evaluates the last matching rule). Nobody is at a
+/// read-only tools are allowed back (the last matching rule wins; `claude_code::fence` turns the rules into `claude` flags). Nobody is at a
 /// terminal to answer an `ask`, so nothing is left as `ask`: `.env` files are denied outright.
 pub fn default_permissions() -> Vec<PermissionRule> {
     let mut rules = vec![rule("*", "*", "deny")];
@@ -404,10 +388,10 @@ fn rule(action: &str, resource: &str, effect: &str) -> PermissionRule {
     }
 }
 
-/// Paths (relative to the project folder) that edits-only build mode may never write. OpenCode loads
-/// `.opencode/`, `.claude/`, `.agents/` and `opencode.json[c]` from the project as config, which can run
-/// commands (formatters, MCP servers, plugins); `.git/hooks` runs on the owner's next git command.
-/// OpenCode's `*` also matches `/`, so `*/.*` covers dot files and folders at any depth.
+/// Paths (relative to the project folder) that edits-only build mode may never write. Claude Code loads
+/// `.claude/`, `.agents/` and similar dot folders from the project as config, which can run
+/// commands (hooks, MCP servers, plugins); `.git/hooks` runs on the owner's next git command.
+/// In the rule globs `*` also matches `/`, so `*/.*` covers dot files and folders at any depth.
 const PROTECTED: &[&str] = &[
     ".*",
     "*/.*",
@@ -417,7 +401,7 @@ const PROTECTED: &[&str] = &[
     "*/opencode.jsonc",
 ];
 
-/// The session rules for build mode. OpenCode evaluates the agent's rules and then these, last match
+/// The session rules for build mode. The session's rules are evaluated after the agent's, last match
 /// wins, so they decide every action they name. Nothing outside the project folder (`external_directory`)
 /// and no `question` either way: nobody can answer an `ask` from Telegram.
 pub fn build_permissions(level: BuildLevel, external_dirs: &[PathBuf]) -> Vec<PermissionRule> {
@@ -448,15 +432,6 @@ pub fn build_permissions(level: BuildLevel, external_dirs: &[PathBuf]) -> Vec<Pe
     rules
 }
 
-/// Which program runs the coding sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// The `claude` CLI, behind a loopback service the bridge starts itself (`src/claude_code.rs`).
-    ClaudeCode,
-    /// An OpenCode V2 service at `opencode.url`.
-    OpenCode,
-}
-
 #[derive(Debug, Clone)]
 pub struct ModelRef {
     pub provider_id: String,
@@ -480,18 +455,18 @@ pub struct Config {
 pub enum ChatBackend {
     /// A local Ollama server.
     Ollama,
-    /// The OpenCode service, through its stateless text generation (no session, no tools).
-    OpenCode,
+    /// A model the coding backend (Claude Code) serves, through its stateless text generation (no session, no tools).
+    ClaudeCode,
 }
 
 #[derive(Debug, Clone)]
 pub struct OllamaConfig {
     pub backend: ChatBackend,
-    /// Ollama: loopback URL of the server, without a trailing slash. Unused for OpenCode.
+    /// Ollama: loopback URL of the server, without a trailing slash. Unused for Claude Code.
     pub url: String,
-    /// The model as configured: an Ollama name, or `provider/model` for OpenCode.
+    /// The model as configured: an Ollama name, or `provider/model` for Claude Code.
     pub model: String,
-    /// OpenCode: the model to call.
+    /// Claude Code: the model to call.
     pub opencode_model: Option<ModelRef>,
     pub system_prompt: Option<String>,
     pub history_turns: usize,
@@ -538,7 +513,6 @@ pub struct Guest {
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeConfig {
-    pub backend: Backend,
     pub claude_command: String,
     pub url: String,
     pub username: String,
@@ -707,6 +681,16 @@ impl Config {
                 "the config has both [chat] and [ollama]; they are the same section (the newer name is [chat]), so keep only one"
             );
         }
+        if let Ok(table) = text.parse::<toml::Table>()
+            && let Some(section) = table.get("opencode").and_then(|v| v.as_table())
+            && let Some(key) = ["url", "username", "password_file"]
+                .into_iter()
+                .find(|k| section.contains_key(*k))
+        {
+            bail!(
+                "opencode.{key} is no longer used: OpenCode was removed and the bridge runs Claude Code itself; delete the line"
+            );
+        }
         let file: FileConfig = toml::from_str(text).context("invalid config file")?;
 
         if file.telegram.allowed_user_id.is_some_and(|id| id <= 0) || file.telegram.users.iter().any(|u| u.id <= 0) {
@@ -718,11 +702,12 @@ impl Config {
         if !(1..=50).contains(&file.telegram.poll_timeout_secs) {
             bail!("telegram.poll_timeout_secs must be between 1 and 50");
         }
-        check_loopback("opencode.url", &file.opencode.url)?;
-        let backend = match file.opencode.backend.as_str() {
-            "claude_code" => Backend::ClaudeCode,
-            "opencode" => Backend::OpenCode,
-            other => bail!("opencode.backend must be \"claude_code\" or \"opencode\" (got {other:?})"),
+        match file.opencode.backend.as_str() {
+            "claude_code" => {}
+            "opencode" => bail!(
+                "opencode.backend = \"opencode\" is no longer supported: OpenCode was removed and Claude Code is the only coding backend; delete the backend line (and opencode.url, opencode.username and opencode.password_file)"
+            ),
+            other => bail!("opencode.backend must be \"claude_code\" (got {other:?})"),
         };
         if file.opencode.claude_command.trim().is_empty() || file.opencode.claude_command.contains('\0') {
             bail!("opencode.claude_command must not be empty");
@@ -924,16 +909,7 @@ impl Config {
             Secret::new("0:unused-by-watch".to_string())
         };
 
-        let password = resolve_secret(
-            env,
-            OPENCODE_PASSWORD_CREDENTIAL,
-            OPENCODE_PASSWORD_ENV,
-            file.opencode.password_file.as_deref(),
-            config_dir.map(|d| d.join("credentials").join(OPENCODE_PASSWORD_CREDENTIAL)),
-            "OpenCode password",
-        )?;
-
-        // OpenCode agents start from "allow everything", so a custom list that does not begin by denying everything
+        // The rule model starts from "allow everything", so a custom list that does not begin by denying everything
         // would leave web tools, session search, subagents and more open in every session.
         if let Some(rules) = &file.opencode.permissions {
             let first = rules.first();
@@ -959,20 +935,19 @@ impl Config {
             bail!("storage.database must not be inside a project folder (it is inside project {name})");
         }
 
-        // Likewise the bot token and OpenCode password: a project like `~/.config` would let a read-only session read
+        // Likewise the bot token: a project like `~/.config` would let a read-only session read
         // them (and send them to the model provider and the chat).
         let secret_places: Vec<PathBuf> = config_dir
             .map(Path::to_path_buf)
             .into_iter()
             .chain(file.telegram.token_file.iter().map(|f| expand_home(f, env)))
-            .chain(file.opencode.password_file.iter().map(|f| expand_home(f, env)))
             .collect();
         for (name, dir) in &projects {
             let dir = resolved(dir);
             if secret_places.iter().any(|f| resolved(f).starts_with(&dir)) {
                 bail!(
                     "project {name} contains the bridge's config or credential files; choose a narrower project folder \
-                     (a session that can read it could read the bot token and OpenCode password)"
+                     (a session that can read it could read the bot token)"
                 );
             }
         }
@@ -1001,11 +976,11 @@ impl Config {
                 owner_name,
             },
             opencode: OpenCodeConfig {
-                backend,
                 claude_command: file.opencode.claude_command,
-                url: file.opencode.url.trim_end_matches('/').to_string(),
-                username: file.opencode.username,
-                password,
+                // Set by `main` once it has started the loopback service (tests point it at a mock).
+                url: String::new(),
+                username: "opencode".into(),
+                password: None,
                 project_dir,
                 agent: file.opencode.agent,
                 model: file.opencode.model.map(|m| ModelRef {
@@ -1045,8 +1020,9 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
     }
     let backend = match f.backend.trim() {
         "ollama" => ChatBackend::Ollama,
-        "opencode" => ChatBackend::OpenCode,
-        other => bail!("chat.backend must be \"ollama\" or \"opencode\" (got {other:?})"),
+        // "opencode" is the older name for the same thing: a model the coding backend serves.
+        "claude_code" | "opencode" => ChatBackend::ClaudeCode,
+        other => bail!("chat.backend must be \"ollama\" or \"claude_code\" (got {other:?})"),
     };
     let model = f.model.as_deref().map(str::trim).unwrap_or_default().to_string();
     let well_formed = !model.is_empty()
@@ -1072,7 +1048,7 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
                 );
             }
         }
-        ChatBackend::OpenCode => {
+        ChatBackend::ClaudeCode => {
             // `provider/model`: the provider has no slash, the model id may.
             let parsed = well_formed
                 .then(|| model.split_once('/'))
@@ -1080,9 +1056,16 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
                 .filter(|(p, m)| !p.is_empty() && !m.is_empty());
             let Some((provider, id)) = parsed else {
                 bail!(
-                    "chat.model must be provider/model when chat.backend is \"opencode\" (e.g. \"zai-coding-plan/glm-5.3-flash\")"
+                    "chat.model must be provider/model when chat.backend is \"claude_code\" (e.g. \"claude-agent/haiku\")"
                 );
             };
+            if provider != crate::claude_code::PROVIDER {
+                bail!(
+                    "chat.model must be {}/<model> (for example \"{}/haiku\") when chat.backend is \"claude_code\"; got provider {provider:?}. An older OpenCode model such as a GLM one no longer works",
+                    crate::claude_code::PROVIDER,
+                    crate::claude_code::PROVIDER
+                );
+            }
             opencode_model = Some(ModelRef {
                 provider_id: provider.to_string(),
                 id: id.to_string(),
@@ -1160,21 +1143,28 @@ mod tests {
     "#;
 
     #[test]
-    fn the_coding_backend_is_claude_code_unless_the_config_says_opencode() {
+    fn claude_code_is_the_only_coding_backend() {
         let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
         let cfg = Config::parse(MINIMAL, &e).unwrap();
-        assert_eq!(cfg.opencode.backend, Backend::ClaudeCode);
         assert_eq!(cfg.opencode.claude_command, "claude");
         let oc = MINIMAL.replace(
             "[opencode]",
-            "[opencode]\nbackend = \"opencode\"\nclaude_command = \"/x/claude\"",
+            "[opencode]\nbackend = \"claude_code\"\nclaude_command = \"/x/claude\"",
         );
-        let cfg = Config::parse(&oc, &e).unwrap();
-        assert_eq!(cfg.opencode.backend, Backend::OpenCode);
-        assert_eq!(cfg.opencode.claude_command, "/x/claude");
+        assert_eq!(Config::parse(&oc, &e).unwrap().opencode.claude_command, "/x/claude");
         for bad in ["backend = \"codex\"", "claude_command = \"\""] {
             let t = MINIMAL.replace("[opencode]", &format!("[opencode]\n{bad}"));
             assert!(Config::parse(&t, &e).is_err(), "{bad}");
+        }
+        // Old OpenCode settings fail with a message that says what to delete.
+        for old in [
+            "backend = \"opencode\"",
+            "url = \"http://127.0.0.1:49374\"",
+            "password_file = \"/x\"",
+        ] {
+            let t = MINIMAL.replace("[opencode]", &format!("[opencode]\n{old}"));
+            let err = Config::parse(&t, &e).unwrap_err().to_string();
+            assert!(err.contains("OpenCode was removed"), "{old}: {err}");
         }
     }
 
@@ -1229,10 +1219,7 @@ mod tests {
     fn minimal_config_uses_defaults() {
         let cfg = Config::parse(MINIMAL, &env(&[(BOT_TOKEN_ENV, "123:abc"), ("HOME", "/home/u")])).unwrap();
         assert_eq!(cfg.telegram.allowed_user_id, 42);
-        assert_eq!(cfg.opencode.url, "http://127.0.0.1:49374");
-        assert_eq!(cfg.opencode.username, "opencode");
         assert_eq!(cfg.opencode.agent, "plan");
-        assert!(cfg.opencode.password.is_none());
         assert!(cfg.opencode.btw_during_turn);
         assert_eq!(cfg.opencode.silence_alert_secs, 300);
         assert_eq!(cfg.opencode.progress_after_secs, 10);
@@ -1244,7 +1231,7 @@ mod tests {
         assert_eq!(cfg.opencode.permissions, default_permissions());
     }
 
-    /// OpenCode's last-match-wins evaluation with `*` globs (no match is an `ask`, which nobody can answer).
+    /// The last-match-wins evaluation with `*` globs (no match is an `ask`, which nobody can answer).
     fn effect(rules: &[PermissionRule], action: &str, resource: &str) -> String {
         let glob = |pattern: &str, text: &str| {
             let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
@@ -1327,7 +1314,6 @@ mod tests {
     fn systemd_credentials_take_priority() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(BOT_TOKEN_CREDENTIAL), "999:from-cred\n").unwrap();
-        std::fs::write(dir.path().join(OPENCODE_PASSWORD_CREDENTIAL), "pw\n").unwrap();
         let e = env(&[
             ("CREDENTIALS_DIRECTORY", dir.path().to_str().unwrap()),
             (BOT_TOKEN_ENV, "123:from-env"),
@@ -1335,7 +1321,6 @@ mod tests {
         ]);
         let cfg = Config::parse(MINIMAL, &e).unwrap();
         assert_eq!(cfg.telegram.token.expose(), "999:from-cred");
-        assert_eq!(cfg.opencode.password.unwrap().expose(), "pw");
         assert_eq!(cfg.database, PathBuf::from("/var/lib/x/queue.sqlite3"));
     }
 
@@ -1372,19 +1357,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback_url() {
-        let text = MINIMAL.replace("[opencode]", "[opencode]\nurl = \"http://10.0.0.5:4096\"");
-        let err = Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")]))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("loopback"), "{err}");
-        for ok in ["http://localhost:1", "http://[::1]:2", "http://127.0.0.2:3"] {
-            let text = MINIMAL.replace("[opencode]", &format!("[opencode]\nurl = \"{ok}\""));
-            Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).unwrap();
-        }
-    }
-
-    #[test]
     fn rejects_relative_project_dir_and_bad_user() {
         let text = MINIMAL.replace("/srv/project", "relative/dir");
         assert!(Config::parse(&text, &env(&[(BOT_TOKEN_ENV, "1:a")])).is_err());
@@ -1393,24 +1365,24 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_model_can_be_served_by_opencode_and_the_section_may_be_called_chat() {
+    fn the_chat_model_can_be_served_by_claude_code_and_the_section_may_be_called_chat() {
         let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
         let section = |name: &str, lines: &str| format!("{MINIMAL}\n[{name}]\nenabled = true\n{lines}\n");
-        let on = section(
-            "chat",
-            "backend = \"opencode\"\nmodel = \"zai-coding-plan/glm-5.3-flash\"",
-        );
+        let on = section("chat", "backend = \"claude_code\"\nmodel = \"claude-agent/haiku\"");
         let o = Config::parse(&on, &e).unwrap().ollama.unwrap();
-        assert_eq!(o.backend, ChatBackend::OpenCode);
+        assert_eq!(o.backend, ChatBackend::ClaudeCode);
         let m = o.opencode_model.unwrap();
+        assert_eq!((m.provider_id.as_str(), m.id.as_str()), ("claude-agent", "haiku"));
+        // The older name for the same backend still works.
+        let old = section("chat", "backend = \"opencode\"\nmodel = \"claude-agent/haiku\"");
         assert_eq!(
-            (m.provider_id.as_str(), m.id.as_str()),
-            ("zai-coding-plan", "glm-5.3-flash")
+            Config::parse(&old, &e).unwrap().ollama.unwrap().backend,
+            ChatBackend::ClaudeCode
         );
         // The URL belongs to Ollama only: a non-loopback one is no problem here and isn't used.
         let other_url = section(
             "ollama",
-            "backend = \"opencode\"\nmodel = \"p/m\"\nurl = \"http://example.com\"",
+            "backend = \"claude_code\"\nmodel = \"claude-agent/m\"\nurl = \"http://example.com\"",
         );
         assert!(Config::parse(&other_url, &e).is_ok());
         // The default stays Ollama, and a model without a provider, an unknown backend and spaces are refused.
@@ -1425,7 +1397,7 @@ mod tests {
             "model = \"p/\"",
             "model = \"p/m x\"",
         ] {
-            let err = Config::parse(&section("ollama", &format!("backend = \"opencode\"\n{bad}")), &e)
+            let err = Config::parse(&section("ollama", &format!("backend = \"claude_code\"\n{bad}")), &e)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("provider/model"), "{bad}: {err}");
@@ -1434,6 +1406,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("chat.backend"), "{err}");
+        // A model from another provider (such as the earlier GLM one) is refused up front, not at the first chat message.
+        let glm = section(
+            "chat",
+            "backend = \"opencode\"\nmodel = \"zai-coding-plan/glm-5.3-flash\"",
+        );
+        let err = Config::parse(&glm, &e).unwrap_err().to_string();
+        assert!(err.contains("claude-agent/"), "{err}");
     }
 
     #[test]
@@ -1657,12 +1636,10 @@ mod tests {
         let creds = dir.path().join("credentials");
         std::fs::create_dir(&creds).unwrap();
         std::fs::write(creds.join(BOT_TOKEN_CREDENTIAL), "1:from-folder\n").unwrap();
-        std::fs::write(creds.join(OPENCODE_PASSWORD_CREDENTIAL), "pw-folder\n").unwrap();
         let cfg_path = dir.path().join("config.toml");
         std::fs::write(&cfg_path, MINIMAL).unwrap();
         let cfg = Config::load(&cfg_path, &env(&[])).unwrap();
         assert_eq!(cfg.telegram.token.expose(), "1:from-folder");
-        assert_eq!(cfg.opencode.password.as_ref().unwrap().expose(), "pw-folder");
         // An environment variable still wins.
         let cfg = Config::load(&cfg_path, &env(&[(BOT_TOKEN_ENV, "2:from-env")])).unwrap();
         assert_eq!(cfg.telegram.token.expose(), "2:from-env");

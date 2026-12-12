@@ -441,7 +441,7 @@ pub fn looks_like_it_holds_a_secret(text: &str) -> bool {
 }
 
 /// The repository's top folder for `dir` (the project folder may sit inside a larger repository).
-/// The top folder of the git work tree that contains `dir` (OpenCode reports changed files relative to it).
+/// The top folder of the git work tree that contains `dir` (Claude Code reports changed files relative to it).
 pub async fn top_of(dir: &Path) -> Result<std::path::PathBuf> {
     let out = run("git", dir, &["rev-parse", "--show-toplevel"], &[], false).await?;
     Ok(std::path::PathBuf::from(out.trim()))

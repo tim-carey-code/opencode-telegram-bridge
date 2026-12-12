@@ -1,7 +1,7 @@
 //! The Claude Code backend: the `claude` CLI behind a small loopback service that speaks the subset of the
 //! OpenCode V2 HTTP API the bridge uses.
 //!
-//! The bridge never learns the difference: `opencode::Client` talks to this service exactly as it would to OpenCode,
+//! The bridge never learns the difference: `opencode::Client` talks to this service exactly as it would to Claude Code,
 //! so queueing, idempotent message IDs, delivery, modes and the permission fence all keep their code. Each prompt is
 //! one `claude -p` run (`--session-id` the first time, `--resume` afterwards), one at a time per session, in the
 //! session's folder.
@@ -12,7 +12,7 @@
 //! say (`--disallowedTools`, including `Read(...)` and `Edit(...)` patterns for secret and dot files), extra folders
 //! (`--add-dir`, only the rules' `external_directory` allows) and `--permission-mode dontAsk`, so nothing is ever
 //! left to ask. A tool the rules do not allow is never offered. Project and user settings files are not loaded.
-//! Where the translation is looser than OpenCode's rules, it is stricter instead (see the tests).
+//! Where the translation is looser than Claude Code's rules, it is stricter instead (see the tests).
 //!
 //! The service listens on 127.0.0.1 on a random port and wants a random password that only this process knows.
 
@@ -34,7 +34,7 @@ use tokio::sync::Notify;
 use crate::config::Secret;
 use crate::opencode::PermissionRule;
 
-/// The provider ID the models are listed under: the one OpenCode's Claude Agent provider uses, so an existing
+/// The provider ID the models are listed under: the one Claude Code's Claude Agent provider uses, so an existing
 /// `[opencode.model]` or an admin's `providers = ["claude-agent"]` keeps working after switching backend.
 pub const PROVIDER: &str = "claude-agent";
 const MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
@@ -46,7 +46,7 @@ const MAX_BODY: usize = 64 << 20;
 // ---------------------------------------------------------------------------------------------------------------
 // The fence: permission rules -> Claude Code flags
 
-/// OpenCode's last-match-wins evaluation with `*` globs (`*` also matches `/`).
+/// Claude Code's last-match-wins evaluation with `*` globs (`*` also matches `/`).
 fn glob(pattern: &str, text: &str) -> bool {
     let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
     let (pb, tb) = (pattern.as_bytes(), text.as_bytes());
@@ -88,7 +88,7 @@ pub struct Fence {
     pub add_dirs: Vec<String>,
 }
 
-/// Claude Code path patterns for an OpenCode resource pattern (`*` matches `/` there, so `*.env` is any `.env`).
+/// Claude Code path patterns for a Claude Code resource pattern (`*` matches `/` there, so `*.env` is any `.env`).
 fn path_patterns(tool: &str, resource: &str) -> Vec<String> {
     let rem = resource.strip_prefix("*/").unwrap_or(resource);
     let mut bases = vec![rem.to_string()];
@@ -1455,10 +1455,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
 
     async fn client_for(script: &str, dir: &Path) -> crate::opencode::Client {
         let svc = start(script, "plan", &dir.join("state")).await.unwrap();
-        let cfg = format!(
-            "[telegram]\nallowed_user_id = 1\n[opencode]\nbackend = \"opencode\"\nurl = \"{}\"\nproject_dir = \"/tmp\"\n",
-            svc.url
-        );
+        let cfg = "[telegram]\nallowed_user_id = 1\n[opencode]\nproject_dir = \"/tmp\"\n";
         struct E;
         impl crate::config::CredentialSource for E {
             fn env(&self, key: &str) -> Option<String> {
@@ -1469,7 +1466,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
                 }
             }
         }
-        let mut c = crate::config::Config::parse(&cfg, &E).unwrap();
+        let mut c = crate::config::Config::parse(cfg, &E).unwrap();
+        c.opencode.url = svc.url;
         c.opencode.password = Some(svc.password);
         crate::opencode::Client::new(&c.opencode).unwrap()
     }
@@ -1507,7 +1505,6 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
         assert_eq!(assistants.len(), 2);
         assert_eq!(assistants[0].cost, Some(0.25));
         assert_eq!(assistants[0].tokens.unwrap().output, 6.0);
-        assert!(oc.active_sessions().await.unwrap().is_empty());
 
         let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
         let args: Vec<&str> = args.lines().collect();

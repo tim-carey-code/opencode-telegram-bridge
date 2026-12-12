@@ -1,7 +1,7 @@
 //! Which files sent in Telegram the bridge passes on, and how.
 //!
 //! A file's type is decided from its bytes, never from the name or MIME type Telegram reports, and only
-//! types OpenCode v2.4.6 hands to the model as content are accepted. The bytes go to OpenCode inline, as a
+//! types OpenCode v2.4.6 handed to the model as content are accepted. The bytes go to Claude Code inline, as a
 //! `data:` URL in the prompt's `files`, so nothing is written where a session could read or run it, and a
 //! read-only plan session needs no file permission to see them.
 
@@ -9,18 +9,18 @@ use base64::Engine;
 
 /// Files per prompt (a Telegram album holds at most 10).
 pub const MAX_FILES: usize = 10;
-/// One image or PDF. OpenCode refuses attachments over 20 MB; Telegram lets bots download up to 20 MB.
+/// One image or PDF. Claude Code refuses attachments over 20 MB; Telegram lets bots download up to 20 MB.
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// One text file. It goes into the model's context in full, so it is kept much smaller.
 pub const MAX_TEXT_BYTES: u64 = 256 * 1024;
 /// All files of one prompt together.
 pub const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
-/// Longest side of an image, in pixels. OpenCode decodes an image whole before resizing it, so a small file
+/// Longest side of an image, in pixels. Claude Code decodes an image whole before resizing it, so a small file
 /// claiming a huge size could take gigabytes of memory.
 pub const MAX_IMAGE_SIDE: u32 = 12_000;
 /// Pixels in one image (about 200 MB once decoded).
 pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
-/// Text sent to OpenCode when a file comes without a caption.
+/// Text sent to Claude Code when a file comes without a caption.
 pub const NO_CAPTION: &str = "See the attached file.";
 pub const NO_CAPTION_MANY: &str = "See the attached files.";
 
@@ -38,7 +38,7 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    /// The `files` entry of an OpenCode prompt: the whole file as a base64 `data:` URL.
+    /// The `files` entry of a Claude Code prompt: the whole file as a base64 `data:` URL.
     pub fn to_prompt_file(&self) -> serde_json::Value {
         let b64 = base64::engine::general_purpose::STANDARD.encode(&self.data);
         serde_json::json!({ "uri": format!("data:{};base64,{b64}", self.mime), "name": self.name })
@@ -87,7 +87,7 @@ pub fn classify(data: &[u8]) -> Result<&'static str, String> {
     Ok(mime)
 }
 
-/// Starts the way OpenCode v2.4.6 recognises audio, video or BMP (`Mime.detectMedia`), which it would send to
+/// Starts the way OpenCode v2.4.6 recognised audio, video or BMP (`Mime.detectMedia`), which it would send to
 /// the model as media rather than text. All of these begin with printable ASCII, so they pass the text test.
 fn looks_like_media(data: &[u8]) -> bool {
     let at = |i: usize, sig: &[u8]| data.get(i..i + sig.len()) == Some(sig);
@@ -145,7 +145,7 @@ pub fn image_size(d: &[u8], mime: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Strict UTF-8 with no NUL bytes and few control characters. Matches OpenCode's own test, which would
+/// Strict UTF-8 with no NUL bytes and few control characters. Matches Claude Code's own test, which would
 /// otherwise drop the file without telling anyone.
 fn is_text(data: &[u8]) -> bool {
     if data.contains(&0) || std::str::from_utf8(data).is_err() {

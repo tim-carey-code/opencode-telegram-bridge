@@ -11,7 +11,7 @@ allowed_user_id = 123456789
 # Send a message in the group and look for its chat_id in the bridge log.
 # allowed_chat_ids = [-1001234567890]
 # Which project (a name from [opencode.projects]) a group is about. With `[ollama] tools = true`, the chat assistant
-# may send read-only work you ask for in that group to OpenCode, in that project only. A group not listed here gets
+# may send read-only work you ask for in that group to Claude Code, in that project only. A group not listed here gets
 # no dispatch (use /ask there).
 # group_projects = { "-1001234567890" = "myproject" }
 # How the bot names you to admins ("ask Sam"); default "the owner".
@@ -42,39 +42,24 @@ poll_timeout_secs = 30
 # # build = "edits"
 
 [opencode]
-# What runs the coding sessions: "claude_code" (the default: the `claude` CLI, started by the bridge for each
-# prompt, using your Claude Code login) or "opencode" (an OpenCode V2 service, below). Plan and build modes,
-# the folder fence and the admin levels work the same with both. Not available with Claude Code: /undo.
-# backend = "claude_code"
-# Claude Code only: the command to run (a name on PATH or an absolute path).
-# claude_command = "claude"
-# OpenCode only (everything down to `project_dir` is ignored with Claude Code): the local OpenCode V2 service. Must be a loopback address.
-# 49374 (0xC0DE) is the default port of `opencode` service mode.
-url = "http://127.0.0.1:49374"
-# Basic auth username; OpenCode uses "opencode".
-username = "opencode"
-# The service always has a password; get it with `opencode service get password`.
-# Optional: read the password from this file instead of a systemd credential
-# or the OPENCODE_PASSWORD environment variable.
-# password_file = "~/.config/opencode-telegram/credentials/opencode-password"
+# (The section is still called [opencode]; it configures the coding sessions, which always run on Claude Code.)
+# The command to run: a name on PATH or an absolute path. A service started by systemd has a shorter PATH than your
+# shell (no ~/.local/bin), so use the full path there. `opencode-telegram setup` writes it for you.
+# To use another Claude-Code-compatible program, point this at it (it must accept the same command-line options,
+# including --restricted, which keeps the file tools inside the project folder).
+# claude_command = "/home/YOU/.local/bin/claude"
 
 # The project the session is pinned to (absolute path).
 project_dir = "/home/YOU/Projects/YOUR-PROJECT"
-# Agent for the bridge's session. "plan" is OpenCode's read-only agent.
+# Agent for the bridge's session. "plan" is the read-only agent.
 agent = "plan"
-# Optional model for the session. Without it, OpenCode's default model applies
-# (logged at startup). When set, startup checks it is available and pins it on
-# the session, including a session created earlier. List models with
-# `opencode models`. A free model can hit "Free usage limit reached"; pick one
-# from a provider you have connected.
+# Optional model for the session: provider_id "claude-agent" and an id such as "sonnet", "opus" or "haiku".
+# Without it, Claude Code's own default applies.
 # [opencode.model]
 # provider_id = "PROVIDER-ID"
 # id = "MODEL-ID"
 
-# Allow /btw while a turn is running. The installed OpenCode answers
-# /api/session/{id}/generate from committed history without touching the turn;
-# set to false if your version can't, and /btw will say it is unavailable
-# while a turn runs.
+# Allow /btw (a side question answered from the session's history) while a turn is running.
 btw_during_turn = true
 
 # How many sessions may run a turn at the same time. Each session still runs
@@ -84,7 +69,7 @@ max_parallel = 3
 # before the bot sends one warning that suggests /stop. 0 turns it off.
 silence_alert_secs = 300
 
-# Seconds OpenCode may sit idle without reporting a prompt's end before the prompt is failed
+# Seconds Claude Code may sit idle without reporting a prompt's end before the prompt is failed
 # (so a lost prompt can't hold a session for ever). 0 turns it off.
 # stuck_after_secs = 600
 
@@ -103,7 +88,7 @@ progress_after_secs = 10
 # Session permission rules: leave unset. The built-in list denies everything, then allows back only reading
 # (not .env files), grep, glob and todowrite. A custom `[[opencode.permissions]]` list replaces it entirely and
 # must start with a rule that denies everything (action "*", resource "*", effect "deny"), or the bot refuses to
-# start: OpenCode agents otherwise allow everything not listed (web tools, session search, subagents).
+# start.
 
 # For people you trust with your machine (yourself): start new sessions in build mode, and let build sessions use
 # extra folders outside the project, such as a folder of git worktrees. Both are off by default. Schedules always
@@ -137,21 +122,21 @@ progress_after_secs = 10
 # utc_offset_minutes = 0
 
 # A small local chat model (Ollama) for plain conversation. Off unless `enabled = true`. When it is on, a plain
-# message (no command) chats with it; coding, planning and building stay in OpenCode and are explicit: /ask <prompt>
-# (or /code), any other command, a reply to one of OpenCode's answers, or a photo or file. The chat model has no tools
-# and can't see files, projects or sessions. If Ollama is down you are told so; nothing falls back to OpenCode.
+# message (no command) chats with it; coding, planning and building stay in Claude Code and are explicit: /ask <prompt>
+# (or /code), any other command, a reply to one of Claude Code's answers, or a photo or file. The chat model has no tools
+# and can't see files, projects or sessions. If Ollama is down you are told so; nothing falls back to Claude Code.
 # Pull the model first: `ollama pull qwen3:4b-instruct-2507-q4_K_M`
 # [chat]                              # the older name [ollama] still works
 # enabled = true
-# backend = "ollama"                  # or "opencode": a model OpenCode serves (below); its provider then sees the chat text
-# model = "qwen3:4b-instruct-2507-q4_K_M"   # for backend = "opencode": provider/model, e.g. "zai-coding-plan/glm-5.3-flash"
+# backend = "ollama"                  # or "claude_code": a model Claude Code serves; its provider then sees the chat text
+# model = "qwen3:4b-instruct-2507-q4_K_M"   # for backend = "claude_code": provider/model, e.g. "claude-agent/haiku"
 # url = "http://127.0.0.1:11434"      # Ollama only; must be a loopback address
 # history_turns = 10                  # question-and-answer pairs remembered per person and chat (0 = none); kept in memory only
 # timeout_secs = 120
-# max_reply_tokens = 1024             # Ollama only: OpenCode's text generation has no output limit setting
+# max_reply_tokens = 1024             # Ollama only
 # context_tokens = 8192
 # system_prompt = "Extra instructions added after the built-in ones (which already name the model and today's date)."
 # for_admins = false                  # true: admins' plain messages chat too (they use /ask for their project)
 # tools = false                       # true: in your private chat the model can look at your projects and sessions, send read-only
 #                                     # work (reviews, questions) straight to a plan session, and propose
-#                                     # actions (send to OpenCode, start a session, stop, switch project); each waits for your tap
+#                                     # actions (send to Claude Code, start a session, stop, switch project); each waits for your tap

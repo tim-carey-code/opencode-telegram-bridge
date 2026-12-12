@@ -2,7 +2,7 @@
 //!
 //! The chat model can look at what the bridge already shows the owner (`overview`, `list_projects`,
 //! `recent_activity`) and can
-//! *propose* four actions that already exist as commands: send a prompt to OpenCode (`/ask`), start a session
+//! *propose* four actions that already exist as commands: send a prompt to Claude Code (`/ask`), start a session
 //! (`/spawn`), stop work (`/stop`) and switch project (`/project`). A proposal never does anything by itself: it
 //! sends the owner a card, written by the bridge, that shows the exact action; only the owner's tap runs it, with
 //! the same code as the command and the same checks. So a confused or tricked model can at worst put a card in
@@ -67,7 +67,7 @@ pub(super) enum Scope {
 
 /// The `dispatch` tool. It takes no text: the bridge sends the person's own message, word for word.
 fn dispatch_spec(scope: Scope) -> Value {
-    let description = "Send the person's own message, as written, to a read-only OpenCode session (reviews, questions, investigating). No confirmation.";
+    let description = "Send the person's own message word for word to a read-only Claude Code session (reviews, questions). No confirmation.";
     match scope {
         Scope::Private => spec(
             "dispatch",
@@ -204,7 +204,7 @@ pub(super) struct Exchange {
     /// The owner's own message: the Telegram update it came in, and its text exactly as written (what `dispatch` sends).
     pub update_id: i64,
     pub text: String,
-    /// The message was handed to a read-only OpenCode session (the bridge has told the owner; nothing more to say).
+    /// The message was handed to a read-only Claude Code session (the bridge has told the owner; nothing more to say).
     pub dispatched: bool,
     /// A card was already sent for this message (one at a time).
     pub proposed: bool,
@@ -248,7 +248,7 @@ impl Bridge {
             return "That tool is not available in a group chat.".into();
         }
         if ex.dispatched {
-            return "This message was already sent to OpenCode. Nothing more to do.".into();
+            return "This message was already sent to Claude Code. Nothing more to do.".into();
         }
         let args = &call.arguments;
         let out = match call.name.as_str() {
@@ -295,7 +295,7 @@ impl Bridge {
                         (Ok(_), Err(e)) => Err(e.to_string()),
                         (Ok(prompt), Ok(session)) => match self.is_build(&session).await {
                             Ok(build) => Ok(ToolAction::Ask { prompt, session, build }),
-                            Err(_) => Err("OpenCode is not reachable right now.".into()),
+                            Err(_) => Err("Claude Code is not reachable right now.".into()),
                         },
                     },
                     "start_session" => prompt_arg(args).and_then(|prompt| {
@@ -393,13 +393,13 @@ impl Bridge {
     async fn propose(&self, who: &Who, chat: i64, reply_to: Option<i64>, action: ToolAction, after_github: bool) {
         let mut text = match &action {
             ToolAction::Ask { prompt, session, build } => format!(
-                "The chat assistant wants to send this to OpenCode.\nProject: {}\nSession: {}\n{}\n\n{prompt}",
+                "The chat assistant wants to send this to Claude Code.\nProject: {}\nSession: {}\n{}\n\n{prompt}",
                 self.current_project_name(who).unwrap_or_else(|| "?".into()),
                 self.session_label(session).await,
                 self.mode_text(who, *build)
             ),
             ToolAction::Spawn { prompt, project } => format!(
-                "The chat assistant wants to start a new OpenCode session.\nProject: {project}\n{}\n\n{prompt}",
+                "The chat assistant wants to start a new Claude Code session.\nProject: {project}\n{}\n\n{prompt}",
                 self.mode_text(who, self.starts_in_build(who))
             ),
             ToolAction::Stop { all: false } => "The chat assistant wants to interrupt the current turn.".to_string(),
@@ -457,7 +457,7 @@ impl Bridge {
                     self.ack_queued(who, chat, Some(message), &q, &session, &current, "")
                         .await?;
                     self.wake.notify_one();
-                    format!("✅ Sent to OpenCode:\n\n{prompt}")
+                    format!("✅ Sent to Claude Code:\n\n{prompt}")
                 }
             }
             ToolAction::Spawn { prompt, project } => {

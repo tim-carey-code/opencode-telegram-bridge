@@ -1,5 +1,5 @@
 //! The chat conversation as one text prompt, and the model's answer read back, for chat models that are reached
-//! through OpenCode's stateless text generation (`ollama.backend = "opencode"`).
+//! through Claude Code's stateless text generation (`[chat] backend = "claude_code"`).
 //!
 //! That endpoint takes a single `prompt` and returns text: no tools, no messages and no function calling. So the
 //! bridge keeps its own tool loop. It writes the system prompt, the tools, the conversation and the tool results
