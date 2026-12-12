@@ -1,6 +1,6 @@
 //! Minimal client for the OpenCode V2 HTTP API (`/api/...`).
 //!
-//! Endpoints and shapes follow the OpenCode protocol OpenAPI document
+//! Endpoints and shapes follow the Claude Code protocol OpenAPI document
 //! (https://opencode.ai/docs/openapi.json). Only the operations the bridge needs
 //! are covered.
 
@@ -22,12 +22,12 @@ pub struct PermissionRule {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The service could not be reached or the connection broke. Worth retrying.
-    #[error("cannot reach OpenCode: {0}")]
+    #[error("cannot reach Claude Code: {0}")]
     Transport(String),
     /// The service answered with an error status.
-    #[error("OpenCode returned HTTP {status}: {tag}: {message}")]
+    #[error("Claude Code returned HTTP {status}: {tag}: {message}")]
     Api { status: u16, tag: String, message: String },
-    #[error("unexpected response from OpenCode: {0}")]
+    #[error("unexpected response from Claude Code: {0}")]
     Decode(String),
 }
 
@@ -81,9 +81,6 @@ pub struct Message {
     /// `succeeded`, `failed` or `interrupted` on `idle` messages.
     pub outcome: Option<String>,
     pub error: Option<Value>,
-    /// Assistant messages only: the files OpenCode's snapshots saw change during the step.
-    #[serde(default)]
-    pub snapshot: Option<MessageSnapshot>,
     /// Assistant messages only: when it was created (epoch ms), the model, the cost in USD and token counts.
     #[serde(default)]
     pub time: Option<MessageTime>,
@@ -125,12 +122,6 @@ pub struct CacheTokens {
     pub read: f64,
     #[serde(default)]
     pub write: f64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct MessageSnapshot {
-    #[serde(default)]
-    pub files: Vec<String>,
 }
 
 impl Message {
@@ -322,7 +313,7 @@ impl Client {
     const SHORT: Duration = Duration::from_secs(30);
 
     /// `GET /api/agent` in the project directory. Checks auth, the directory and the agent list in one call.
-    /// A folder OpenCode has not loaded yet can answer with an empty list while it starts up, so an empty answer is
+    /// A folder Claude Code has not loaded yet can answer with an empty list while it starts up, so an empty answer is
     /// retried for a few seconds before it is believed.
     pub async fn list_agents(&self, dir: &str) -> Result<Vec<AgentInfo>, Error> {
         #[derive(Deserialize)]
@@ -394,54 +385,11 @@ impl Client {
     }
 
     /// `PATCH /api/session/{id}` with `archived: true`: hides the session from lists, keeps its history
-    /// (it stays openable in OpenCode itself).
+    /// (it stays openable in Claude Code itself).
     pub async fn archive_session(&self, session: &str) -> Result<(), Error> {
         let req = self
             .request(reqwest::Method::PATCH, &format!("/api/session/{session}"))
             .json(&json!({ "archived": true }));
-        self.send(req, Self::SHORT).await.map(|_| ())
-    }
-
-    /// The ID of the newest message of `session`, if it has any.
-    pub async fn newest_message_id(&self, session: &str) -> Result<Option<String>, Error> {
-        let req = self
-            .request(reqwest::Method::GET, &format!("/api/session/{session}/message"))
-            .query(&[("order", "desc"), ("limit", "1")]);
-        let page: MessagePage = self.json(req, Self::SHORT).await?;
-        Ok(page.data.into_iter().next().map(|m| m.id))
-    }
-
-    /// Every session of `dir`, archived or not, from any client (not only the bridge's), newest first, at most 100
-    /// each. Used to find out whether anyone else worked in a folder.
-    pub async fn all_sessions(&self, dir: &str) -> Result<Vec<SessionSummary>, Error> {
-        #[derive(Deserialize)]
-        struct R {
-            data: Vec<SessionSummary>,
-        }
-        let mut out = Vec::new();
-        for archived in ["false", "true"] {
-            let req = self.request(reqwest::Method::GET, "/api/session").query(&[
-                ("directory", dir),
-                ("order", "desc"),
-                ("limit", "100"),
-                ("archived", archived),
-            ]);
-            out.extend(self.json::<R>(req, Self::SHORT).await?.data);
-        }
-        Ok(out)
-    }
-
-    /// Stage a revert to just before `message_id` and put the files back as they were.
-    pub async fn revert_stage(&self, session: &str, message_id: &str) -> Result<(), Error> {
-        let req = self
-            .request(reqwest::Method::POST, &format!("/api/session/{session}/revert/stage"))
-            .json(&json!({ "messageID": message_id, "files": true }));
-        self.send(req, Self::SHORT).await.map(|_| ())
-    }
-
-    /// Make a staged revert final: the reverted turns leave the session's history.
-    pub async fn revert_commit(&self, session: &str) -> Result<(), Error> {
-        let req = self.request(reqwest::Method::POST, &format!("/api/session/{session}/revert/commit"));
         self.send(req, Self::SHORT).await.map(|_| ())
     }
 
@@ -563,7 +511,7 @@ impl Client {
         let req = self
             .request(reqwest::Method::POST, &format!("/api/session/{session}/prompt"))
             .json(&body);
-        // OpenCode decodes and resizes images before it answers.
+        // Claude Code decodes and resizes images before it answers.
         let timeout = if files.is_empty() {
             Self::SHORT
         } else {
@@ -640,31 +588,6 @@ impl Client {
         }
         let req = self.request(reqwest::Method::GET, "/api/session/active");
         Ok(self.json::<R>(req, Self::SHORT).await?.data.contains_key(session))
-    }
-
-    /// `GET /api/session/active`: the IDs of every session whose agent is running right now.
-    pub async fn active_sessions(&self) -> Result<Vec<String>, Error> {
-        #[derive(Deserialize)]
-        struct R {
-            data: serde_json::Map<String, Value>,
-        }
-        let req = self.request(reqwest::Method::GET, "/api/session/active");
-        Ok(self.json::<R>(req, Self::SHORT).await?.data.keys().cloned().collect())
-    }
-
-    /// `GET /api/experimental/job?status=running`: how many background jobs (long shell commands moved to the
-    /// background, subagents, ...) are running anywhere. Such a job is not in `active_sessions`.
-    pub async fn running_jobs(&self) -> Result<usize, Error> {
-        let req = self
-            .request(reqwest::Method::GET, "/api/experimental/job")
-            .query(&[("status", "running")]);
-        let v = self.json::<Value>(req, Self::SHORT).await?;
-        Ok(match v.get("data") {
-            Some(Value::Array(a)) => a.len(),
-            Some(Value::Object(o)) => o.len(),
-            // An answer of an unknown shape can't be read as "nothing running".
-            _ => 1,
-        })
     }
 
     /// `POST /api/experimental/session/{id}/wait`: returns once the agent is idle,

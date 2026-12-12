@@ -355,7 +355,7 @@ impl Bridge {
         }
     }
 
-    /// The `files` of a prompt, for OpenCode.
+    /// The `files` of a prompt, for Claude Code.
     pub(super) fn prompt_files(&self, p: &Prompt) -> Result<Vec<Value>> {
         match self.store.attachments(p.id)? {
             Some(files) => Ok(files.iter().map(Attachment::to_prompt_file).collect()),

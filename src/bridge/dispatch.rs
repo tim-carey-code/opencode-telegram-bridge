@@ -1,4 +1,4 @@
-//! Auto-dispatch: the chat model hands the owner's read-only work to OpenCode, with no confirmation tap.
+//! Auto-dispatch: the chat model hands the owner's read-only work to Claude Code, with no confirmation tap.
 //!
 //! The chat model only *judges* that a message is work that needs nothing but reading (review a pull request,
 //! explain or investigate code). It does not write anything: the bridge sends the owner's own message, word for
@@ -388,7 +388,7 @@ impl Bridge {
                 )
             };
             let ack = format!(
-                "Sent to OpenCode (plan, read-only) in {}: {preview}{data}\n{place} Reply to its answer to follow up there.",
+                "Sent to Claude Code (plan, read-only) in {}: {preview}{data}\n{place} Reply to its answer to follow up there.",
                 self.project_name_of(&dir)
             );
             let sent = self.reply(chat, mid, &ack).await;

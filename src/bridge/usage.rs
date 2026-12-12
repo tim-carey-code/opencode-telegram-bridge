@@ -1,4 +1,4 @@
-//! `/usage`: tokens and cost per person and model, from OpenCode's own message data. The owner sees everyone's
+//! `/usage`: tokens and cost per person and model, from Claude Code's own message data. The owner sees everyone's
 //! sessions in every configured project; an admin only their own sessions in their project.
 
 use anyhow::Result;

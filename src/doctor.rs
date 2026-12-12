@@ -1,12 +1,12 @@
 //! `opencode-telegram doctor`: look at everything the bridge needs, report each thing as ok, a warning or a
 //! failure, and say how to fix it. It never prints a credential and never changes anything: it only reads
-//! the config and credential files, asks Telegram `getMe` and `getWebhookInfo`, and makes one `GET` to OpenCode.
+//! the config and credential files, asks Telegram `getMe` and `getWebhookInfo`, and runs `claude --version` and `claude --help`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, CredentialSource};
-use crate::{ollama, opencode, telegram};
+use crate::{ollama, telegram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -130,22 +130,20 @@ pub async fn diagnose(path: &Path, env: &dyn CredentialSource) -> Vec<Finding> {
     out.extend(tool_checks(env));
     out.extend(ollama_checks(&cfg).await);
     if have_token {
-        let cfg = Config::load(path, env).unwrap_or(cfg);
-        out.extend(telegram_checks(&cfg).await);
-        out.extend(opencode_checks(&cfg).await);
-    } else {
-        out.extend(opencode_checks(&cfg).await);
+        let with_token = Config::load(path, env).unwrap_or_else(|_| cfg.clone());
+        out.extend(telegram_checks(&with_token).await);
     }
+    out.extend(claude_checks(&cfg, env).await);
     out
 }
 
-/// The chat model, when `[ollama]` is enabled (Ollama, or a model OpenCode serves). Only warnings: the bridge works
+/// The chat model, when `[ollama]` is enabled (Ollama, or a model Claude Code serves). Only warnings: the bridge works
 /// without it (plain messages then say the model isn't answering), so a stopped Ollama never makes `doctor` fail.
 async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
     use crate::config::ChatBackend;
     let Some(o) = &cfg.ollama else { return Vec::new() };
-    if o.backend == ChatBackend::OpenCode {
-        return vec![opencode_chat_check(cfg, o).await];
+    if o.backend == ChatBackend::ClaudeCode {
+        return vec![claude_chat_check(o)];
     }
     let client = match ollama::Client::new(o) {
         Ok(c) => c,
@@ -181,49 +179,16 @@ async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
     }]
 }
 
-/// The chat model when OpenCode serves it (`chat.backend = "opencode"`): listed among OpenCode's models.
-async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> Finding {
-    const NAME: &str = "OpenCode chat model";
-    if cfg.opencode.backend == crate::config::Backend::ClaudeCode {
-        return warn(
-            NAME,
-            "the models behind chat.backend = \"opencode\" can't be listed while the Claude Code backend is on",
-            "use chat.backend = \"ollama\", or set opencode.backend = \"opencode\"",
-        );
-    }
-    let oc = match crate::opencode::Client::new(&cfg.opencode) {
-        Ok(c) => c,
-        Err(e) => return fail(NAME, e.to_string(), "this is a bug; please report it"),
-    };
-    let model = match crate::chat_model::ChatModel::new(o, &oc) {
-        Ok(m) => m,
-        Err(e) => return fail(NAME, e.to_string(), "this is a bug; please report it"),
-    };
-    let dir = cfg.opencode.project_dir.to_string_lossy().into_owned();
-    match model.missing(&dir).await {
-        Ok(None) => ok(
-            NAME,
-            format!(
-                "{} is available in OpenCode; plain messages chat with it (what you write to it, and project context for the owner, goes to its provider)",
-                o.model
-            ),
+/// The chat model when Claude Code serves it (`chat.backend = "claude_code"`). Claude Code has no model list to ask,
+/// so the name is only shown; a wrong one shows up as an error on the first chat message.
+fn claude_chat_check(o: &crate::config::OllamaConfig) -> Finding {
+    ok(
+        "Claude Code chat model",
+        format!(
+            "{} (served by Claude Code; what you write to it, and project context for the owner, goes to its provider)",
+            o.model
         ),
-        Ok(Some(have)) => warn(
-            NAME,
-            format!(
-                "OpenCode has no model {:?} (it has {} models, e.g. {})",
-                o.model,
-                have.len(),
-                have.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-            ),
-            "connect the model's provider in OpenCode (opencode providers login), or set chat.model to provider/model of one it lists; the chat call uses OpenCode's global configuration, so a provider that only a project's opencode.json defines won't work for chat",
-        ),
-        Err(e) => warn(
-            NAME,
-            e.to_string(),
-            "start OpenCode; until then plain messages say the chat model isn't answering",
-        ),
-    }
+    )
 }
 
 fn project_checks(cfg: &Config) -> Vec<Finding> {
@@ -258,7 +223,7 @@ fn file_checks(config_path: &Path, _cfg: &Config, env: &dyn CredentialSource) ->
         && let Ok(v) = toml::from_str::<toml::Value>(&text)
     {
         let home = env.env("HOME").map(PathBuf::from);
-        for (table, key) in [("telegram", "token_file"), ("opencode", "password_file")] {
+        for (table, key) in [("telegram", "token_file")] {
             if let Some(p) = v.get(table).and_then(|t| t.get(key)).and_then(|p| p.as_str()) {
                 let p = PathBuf::from(p);
                 files.push(match (p.strip_prefix("~"), &home) {
@@ -304,14 +269,6 @@ fn find_in_path(env: &dyn CredentialSource, name: &str) -> Option<PathBuf> {
 
 fn tool_checks(env: &dyn CredentialSource) -> Vec<Finding> {
     let mut out = Vec::new();
-    match find_in_path(env, "opencode") {
-        Some(_) => out.push(ok("opencode command", "found")),
-        None => out.push(warn(
-            "opencode command",
-            "not on PATH",
-            "install OpenCode (https://opencode.ai); it is also what `opencode service get password` needs",
-        )),
-    }
     match find_in_path(env, "gh") {
         Some(_) => out.push(ok("gh command", "found (used by /spawn #n and the push-and-PR card)")),
         None => out.push(warn(
@@ -372,7 +329,34 @@ async fn telegram_checks(cfg: &Config) -> Vec<Finding> {
 
 /// The Claude Code backend: the command exists and answers `--version` (it also has to be logged in; that can only
 /// be seen by running a prompt, which doctor never does).
-async fn claude_checks(cfg: &Config) -> Vec<Finding> {
+async fn claude_checks(cfg: &Config, env: &dyn CredentialSource) -> Vec<Finding> {
+    let mut out = claude_command_checks(cfg).await;
+    out.extend(claude_path_check(cfg, env));
+    out
+}
+
+/// A user service started by systemd has a short PATH (`/usr/local/bin:/usr/bin:/bin`), not the shell's: a `claude`
+/// that only the shell finds (typically `~/.local/bin/claude`) runs under `doctor` but not under the service.
+fn claude_path_check(cfg: &Config, env: &dyn CredentialSource) -> Option<Finding> {
+    let cmd = &cfg.opencode.claude_command;
+    if cmd.contains('/') {
+        return None;
+    }
+    let found = find_in_path(env, cmd)?;
+    let home = PathBuf::from(env.env("HOME")?);
+    found.starts_with(&home).then(|| {
+        warn(
+            "Claude Code PATH",
+            format!(
+                "`{cmd}` is found at {} through your shell's PATH, which a systemd service does not have",
+                found.display()
+            ),
+            format!("set opencode.claude_command = \"{}\" in the config", found.display()),
+        )
+    })
+}
+
+async fn claude_command_checks(cfg: &Config) -> Vec<Finding> {
     const NAME: &str = "Claude Code";
     let cmd = &cfg.opencode.claude_command;
     let run = tokio::process::Command::new(cmd)
@@ -413,63 +397,9 @@ async fn claude_checks(cfg: &Config) -> Vec<Finding> {
         _ => vec![fail(
             NAME,
             format!("cannot run `{cmd}`"),
-            "install Claude Code, put it on PATH or set opencode.claude_command to its full path; or set opencode.backend = \"opencode\"",
+            "install Claude Code, put it on PATH or set opencode.claude_command to its full path",
         )],
     }
-}
-
-async fn opencode_checks(cfg: &Config) -> Vec<Finding> {
-    if cfg.opencode.backend == crate::config::Backend::ClaudeCode {
-        return claude_checks(cfg).await;
-    }
-    let mut out = Vec::new();
-    let oc = match opencode::Client::new(&cfg.opencode) {
-        Ok(c) => c,
-        Err(e) => return vec![fail("OpenCode", e.to_string(), "this is a bug; please report it")],
-    };
-    if cfg.opencode.password.is_none() {
-        out.push(warn(
-            "OpenCode password",
-            "none configured; OpenCode V2 always has one",
-            "run `opencode service get password` and store it in ~/.config/opencode-telegram/credentials/opencode-password",
-        ));
-    }
-    let dir = cfg.opencode.project_dir.to_string_lossy().into_owned();
-    match oc.list_agents(&dir).await {
-        Ok(agents) if agents.iter().any(|a| a.id == cfg.opencode.agent) => {
-            out.push(ok(
-                "OpenCode",
-                format!(
-                    "reachable at {}, agent {:?} available",
-                    cfg.opencode.url, cfg.opencode.agent
-                ),
-            ));
-        }
-        Ok(agents) => {
-            let names: Vec<_> = agents.iter().map(|a| a.id.as_str()).collect();
-            out.push(fail(
-                "OpenCode agent",
-                format!("no agent {:?}; available: {}", cfg.opencode.agent, names.join(", ")),
-                "set opencode.agent to one of those (\"plan\" is the read-only default)",
-            ));
-        }
-        Err(e) if e.is_unauthorized() => out.push(fail(
-            "OpenCode",
-            "OpenCode rejected the credentials",
-            "run `opencode service get password` and store its output as the opencode-password credential",
-        )),
-        Err(e @ opencode::Error::Transport(_)) => out.push(fail(
-            "OpenCode",
-            e.to_string(),
-            "start the OpenCode service (for example `opencode service restart`) and check opencode.url",
-        )),
-        Err(e) => out.push(fail(
-            "OpenCode",
-            e.to_string(),
-            "check that opencode.url points at an OpenCode V2 service",
-        )),
-    }
-    out
 }
 
 #[cfg(test)]
@@ -546,13 +476,41 @@ mod tests {
         assert!(render(&f).contains("fix: create it from examples/config.example.toml"));
     }
 
+    /// A stand-in for the `claude` command: answers `--version` and lists `--restricted` in `--help`.
+    #[cfg(unix)]
+    fn fake_claude(dir: &Path, restricted: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("claude");
+        let help = if restricted {
+            "  --restricted  keep file tools in the project"
+        } else {
+            "  --print"
+        };
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\ncase \"$1\" in --version) echo '9.9.9 (Claude Code)';; --help) echo '{help}';; esac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn config_text(extra_telegram: &str, claude: &Path, proj: &Path, db: &Path) -> String {
+        format!(
+            "[telegram]\nallowed_user_id = 5\n{extra_telegram}\n[opencode]\nclaude_command = \"{}\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+            claude.display(),
+            proj.display(),
+            db.display()
+        )
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn everything_ok_against_mock_servers_and_nothing_secret_is_printed() {
+    async fn everything_ok_against_a_mock_telegram_and_nothing_secret_is_printed() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir(&proj).unwrap();
         let tg = MockServer::start().await;
-        let oc = MockServer::start().await;
         let ok_body = |v: serde_json::Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": v}));
         Mock::given(url_path("/bot123:secret-token/getMe"))
             .respond_with(ok_body(json!({"id": 1, "is_bot": true, "username": "my_bot"})))
@@ -562,40 +520,34 @@ mod tests {
             .respond_with(ok_body(json!({"url": ""})))
             .mount(&tg)
             .await;
-        Mock::given(url_path("/api/agent"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "plan"}]})))
-            .mount(&oc)
-            .await;
+        let bin = tempfile::tempdir().unwrap();
+        let claude = fake_claude(bin.path(), true);
         let cfg = dir.path().join("config.toml");
         std::fs::write(
             &cfg,
-            format!(
-                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"{}\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
-                tg.uri(),
-                oc.uri(),
-                proj.display(),
-                dir.path().join("state/q.sqlite3").display()
+            config_text(
+                &format!("api_base = \"{}\"", tg.uri()),
+                &claude,
+                &proj,
+                &dir.path().join("state/q.sqlite3"),
             ),
         )
         .unwrap();
         let env = Env(vec![
             ("PATH", String::new()),
             ("OPENCODE_TELEGRAM_BOT_TOKEN", "123:secret-token".into()),
-            ("OPENCODE_PASSWORD", "very-secret-pw".into()),
         ]);
         let f = diagnose(&cfg, &env).await;
         assert!(healthy(&f), "{}", render(&f));
         assert_eq!(by_name(&f, "Telegram bot").detail, "@my_bot");
-        assert_eq!(by_name(&f, "OpenCode").level, Level::Ok);
+        assert_eq!(by_name(&f, "Claude Code").level, Level::Ok);
         let text = render(&f);
-        assert!(
-            !text.contains("secret-token") && !text.contains("very-secret-pw"),
-            "{text}"
-        );
+        assert!(!text.contains("secret-token"), "{text}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn bad_token_missing_password_and_unreachable_opencode_are_each_reported() {
+    async fn a_bad_token_and_a_claude_that_cannot_run_are_each_reported() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir(&proj).unwrap();
@@ -610,11 +562,11 @@ mod tests {
         let cfg = dir.path().join("config.toml");
         std::fs::write(
             &cfg,
-            format!(
-                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
-                tg.uri(),
-                proj.display(),
-                dir.path().join("q.sqlite3").display()
+            config_text(
+                &format!("api_base = \"{}\"", tg.uri()),
+                &dir.path().join("no-such-claude"),
+                &proj,
+                &dir.path().join("q.sqlite3"),
             ),
         )
         .unwrap();
@@ -625,14 +577,65 @@ mod tests {
         let f = diagnose(&cfg, &env).await;
         assert!(!healthy(&f));
         assert_eq!(by_name(&f, "Telegram bot").level, Level::Fail);
-        assert_eq!(by_name(&f, "OpenCode password").level, Level::Warn);
-        assert_eq!(by_name(&f, "OpenCode").level, Level::Fail);
+        let c = by_name(&f, "Claude Code");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.fix.as_deref().unwrap().contains("opencode.claude_command"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claude_without_restricted_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let claude = fake_claude(bin.path(), false);
+        let cfg = Config::parse(
+            &config_text("", &claude, &proj, &dir.path().join("q.sqlite3")),
+            &Env(vec![("OPENCODE_TELEGRAM_BOT_TOKEN", "1:a".into())]),
+        )
+        .unwrap();
+        let f = claude_checks(&cfg, &Env(vec![])).await;
+        assert_eq!(by_name(&f, "Claude Code").level, Level::Fail);
+        assert!(by_name(&f, "Claude Code").detail.contains("--restricted"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claude_that_only_the_shells_path_has_is_flagged_for_systemd() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        fake_claude(&bin, true);
+        let env = Env(vec![
+            ("PATH", bin.display().to_string()),
+            ("HOME", home.path().display().to_string()),
+            ("OPENCODE_TELEGRAM_BOT_TOKEN", "1:a".into()),
+        ]);
+        // The default command name `claude`, found only under HOME.
+        let cfg = Config::parse(
+            "[telegram]\nallowed_user_id = 5\n[opencode]\nproject_dir = \"/srv/p\"\n",
+            &env,
+        )
+        .unwrap();
+        let f = claude_checks(&cfg, &env).await;
+        let w = by_name(&f, "Claude Code PATH");
+        assert_eq!(w.level, Level::Warn);
+        assert!(w.fix.as_deref().unwrap().contains(".local/bin/claude"), "{w:?}");
+        // An absolute command needs no such warning.
+        let abs = Config::parse(
+            &format!(
+                "[telegram]\nallowed_user_id = 5\n[opencode]\nclaude_command = \"{}/claude\"\nproject_dir = \"/srv/p\"\n",
+                bin.display()
+            ),
+            &env,
+        )
+        .unwrap();
         assert!(
-            by_name(&f, "OpenCode")
-                .fix
-                .as_deref()
-                .unwrap()
-                .contains("opencode service")
+            claude_checks(&abs, &env)
+                .await
+                .iter()
+                .all(|x| x.name != "Claude Code PATH")
         );
     }
 
@@ -643,7 +646,7 @@ mod tests {
         std::fs::create_dir(&proj).unwrap();
         let creds = dir.path().join("credentials");
         std::fs::create_dir(&creds).unwrap();
-        let loose = creds.join("opencode-password");
+        let loose = creds.join("telegram-bot-token");
         std::fs::write(&loose, "pw").unwrap();
         #[cfg(unix)]
         {
@@ -654,7 +657,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\n[opencode]\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 proj.display(),
                 dir.path().join("q.sqlite3").display()
             ),
@@ -681,7 +684,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\ntoken_file = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\ntoken_file = \"{}\"\n[opencode]\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 token.display(),
                 proj.display(),
                 dir.path().join("q.sqlite3").display()

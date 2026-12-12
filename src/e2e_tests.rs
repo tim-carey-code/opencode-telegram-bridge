@@ -1,4 +1,4 @@
-//! End-to-end tests against mocked Telegram and OpenCode HTTP servers.
+//! End-to-end tests against mocked Telegram and Claude Code HTTP servers.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use crate::telegram::Update;
 
 const USER: i64 = 4242;
 
-/// A tiny fake of the OpenCode session state: every prompt gets an assistant reply and an idle marker.
+/// A tiny fake of the Claude Code session state: every prompt gets an assistant reply and an idle marker.
 #[derive(Default)]
 struct FakeOpenCode {
     /// (session, message ID, text), in submission order.
@@ -24,15 +24,15 @@ struct FakeOpenCode {
     held: Mutex<Vec<String>>,
     /// Each session's agent and permission rules, as set by `/agent` and `PATCH` (absent: plan, no rules).
     sessions: Mutex<std::collections::HashMap<String, (String, Value)>>,
-    /// Files every assistant message reports as changed (OpenCode's per-step snapshot list).
+    /// Files every assistant message reports as changed (Claude Code's per-step snapshot list).
     snapshot_files: Mutex<Vec<String>>,
     /// The project folder every session reports as its location.
     project_dir: Mutex<String>,
-    /// Sessions deleted in OpenCode: reading them answers 404.
+    /// Sessions deleted in Claude Code: reading them answers 404.
     gone: Mutex<std::collections::HashSet<String>>,
     /// The title every session reports (none: untitled).
     title: Mutex<Option<String>>,
-    /// Milliseconds every session read waits before answering (a hung OpenCode).
+    /// Milliseconds every session read waits before answering (a hung Claude Code).
     read_delay_ms: Mutex<u64>,
     /// How many session reads were made.
     session_reads: Mutex<u32>,
@@ -261,12 +261,13 @@ async fn setup_in(
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nbackend = \"opencode\"\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
-        oc.uri(),
         db.display()
     );
-    let cfg = Config::parse(&text, &NoEnv).unwrap();
+    let mut cfg = Config::parse(&text, &NoEnv).unwrap();
+    // The bridge talks to a mock of the loopback service `main` would start.
+    cfg.opencode.url = oc.uri();
     let store = Store::open(&cfg.database).unwrap();
     let bridge = Bridge::new(cfg, store).unwrap();
     (bridge, tg, oc, fake)
@@ -360,7 +361,7 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
     assert_eq!(owner["scope"]["type"], "chat");
     assert_eq!(owner["scope"]["chat_id"], USER);
     let owner_names = names(owner);
-    assert_eq!(owner_names.len(), 18);
+    assert_eq!(owner_names.len(), 17);
     assert!(owner_names.contains(&"effort".to_string()) && owner_names.contains(&"spawn".to_string()));
     assert!(
         !owner_names.contains(&"queue".to_string()),
@@ -436,7 +437,7 @@ async fn queue_acks_replies_in_order_and_ignores_strangers() {
         "👤 You: owner",
         "📁 Project: p (/srv/p)",
         "💬 Session: (untitled) [ses_test]",
-        "OpenCode connected",
+        "Claude Code connected",
     ] {
         assert!(status.contains(part), "{part}: {status}");
     }
@@ -649,7 +650,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
         s.get(crate::store::KEY_MODEL).unwrap().as_deref(),
         Some("anthropic/claude-haiku-5-5")
     );
-    // The fake session reports no model, so /effort works from the /model choice via OpenCode's default...
+    // The fake session reports no model, so /effort works from the /model choice via Claude Code's default...
     Mock::given(method("GET"))
         .and(path("/api/session/ses_test"))
         .respond_with(
@@ -672,7 +673,7 @@ async fn queue_cancel_retry_model_effort_compact_and_project() {
     assert_eq!(model_posts().await.last().unwrap()["model"]["variant"], "low");
     assert_eq!(s.get(crate::store::KEY_EFFORT).unwrap().as_deref(), Some("low"));
 
-    // /compact goes to OpenCode with queue delivery.
+    // /compact goes to Claude Code with queue delivery.
     assert!(send(125, "/compact").await.starts_with("Compaction requested"));
     let compact = oc
         .received_requests()
@@ -1510,7 +1511,7 @@ async fn yes_no_cards_stored_by_older_versions_are_still_answered() {
     let (bridge, tg, _oc, fake) = setup(&dir.path().join("legacy.sqlite3")).await;
     bridge.startup_checks().await.unwrap();
     let store = crate::store::Store::open(&dir.path().join("legacy.sqlite3")).unwrap();
-    // The four older forms, as they were stored, with their own button numbers.
+    // The three older forms, as they were stored, with their own button numbers.
     for (id, card, data, expect) in [
         (
             1,
@@ -1529,12 +1530,6 @@ async fn yes_no_cards_stored_by_older_versions_are_still_answered() {
             r#""kind":"mode_confirm","session":"ses_test""#,
             "c:o:3",
             "Cancelled. The session stays as it was.",
-        ),
-        (
-            4,
-            r#""kind":"undo","session":"ses_test","message_id":"msg_x""#,
-            "c:u:1",
-            "Cancelled. Nothing was changed.",
         ),
     ] {
         store
@@ -1751,7 +1746,7 @@ async fn an_admin_whose_build_was_revoked_goes_back_to_plan_before_the_next_prom
     );
 }
 
-/// An admin can't use /new, so a session deleted in OpenCode must not trap them: their next message gets a new one.
+/// An admin can't use /new, so a session deleted in Claude Code must not trap them: their next message gets a new one.
 #[tokio::test]
 async fn an_admin_whose_session_was_deleted_in_opencode_gets_a_new_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -3147,240 +3142,6 @@ async fn a_prompt_sent_into_a_schedules_session_does_not_make_a_run_skip() {
     assert_eq!(s.schedules(USER).unwrap()[0].runs, 1);
 }
 
-/// An owner build turn that changed `a.txt` in a scratch project folder, ready for `/undo`.
-async fn undo_scene(
-    name: &str,
-) -> (
-    Arc<Bridge>,
-    MockServer,
-    MockServer,
-    Arc<FakeOpenCode>,
-    tempfile::TempDir,
-    std::path::PathBuf,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let proj = dir.path().join("proj");
-    std::fs::create_dir(&proj).unwrap();
-    // OpenCode's paths are relative to the git work tree, so the project is one.
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&proj)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let (bridge, tg, oc, fake) = setup_in(
-        &dir.path().join(format!("{name}.sqlite3")),
-        "",
-        "",
-        proj.to_str().unwrap(),
-    )
-    .await;
-    bridge.startup_checks().await.unwrap();
-    for archived in ["false", "true"] {
-        Mock::given(method("GET"))
-            .and(path("/api/session"))
-            .and(wiremock::matchers::query_param("archived", archived))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": [
-                {"id": "ses_test", "time": {"created": 1, "updated": 1}, "metadata": {"createdBy": "opencode-telegram"}}
-            ]})))
-            .mount(&oc)
-            .await;
-    }
-    Mock::given(method("GET"))
-        .and(path("/api/experimental/job"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"cursor": {}, "data": []})))
-        .mount(&oc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/api/session/[^/]+/revert/(stage|commit)$"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&oc)
-        .await;
-    // The session is a build session, and the agent has just edited a.txt.
-    let build = serde_json::to_value(crate::config::build_permissions(crate::config::BuildLevel::Full, &[])).unwrap();
-    fake.sessions
-        .lock()
-        .unwrap()
-        .insert("ses_test".into(), ("build".into(), build));
-    *fake.snapshot_files.lock().unwrap() = vec!["a.txt".into()];
-    std::fs::write(proj.join("a.txt"), "after the turn").unwrap();
-    bridge
-        .handle_update(update(1, USER, USER, "private", "edit a.txt"))
-        .await
-        .unwrap();
-    let w = bridge.clone();
-    let worker = tokio::spawn(async move { w.work().await });
-    let db = dir.path().join(format!("{name}.sqlite3"));
-    until(async || Store::open(&db).unwrap().get("turn:1").unwrap().is_some()).await;
-    until(async || Store::open(&db).unwrap().pending().unwrap().is_empty()).await;
-    worker.abort();
-    (bridge, tg, oc, fake, dir, proj)
-}
-
-fn revert_calls(reqs: &[wiremock::Request]) -> usize {
-    reqs.iter().filter(|r| r.url.path().contains("/revert/")).count()
-}
-
-#[tokio::test]
-async fn undo_lists_the_files_then_reverts_the_last_turn_after_a_tap_and_only_once() {
-    let (bridge, tg, oc, _fake, dir, _proj) = undo_scene("un1").await;
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let card = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(
-        card.contains("a.txt") && card.contains("nothing else touched"),
-        "{card}"
-    );
-    let card_id = 1000 + sent_texts(&tg).await.len() as i64 - 1;
-    // Cancel and a stranger's tap do nothing.
-    bridge.handle_update(tap(4, 99, USER, card_id, "c:k:0")).await.unwrap();
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-    bridge
-        .handle_update(tap(5, USER, USER, card_id, "c:k:0"))
-        .await
-        .unwrap();
-    until(async || revert_calls(&oc.received_requests().await.unwrap()) == 2).await;
-    // The file was copied aside, as it was, before the revert.
-    let backups: Vec<_> = std::fs::read_dir(dir.path().join("undo-backups"))
-        .unwrap()
-        .flatten()
-        .collect();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(
-        std::fs::read_to_string(backups[0].path().join("a.txt")).unwrap(),
-        "after the turn"
-    );
-    let stage = oc
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|r| r.url.path().ends_with("/revert/stage"))
-        .unwrap();
-    let body: Value = serde_json::from_slice(&stage.body).unwrap();
-    assert_eq!(body["files"], true);
-    // The turn is marked as undone, so a second /undo doesn't offer it again.
-    bridge
-        .handle_update(update(6, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    assert!(sent_texts(&tg).await.last().unwrap().contains("Nothing to undo"));
-}
-
-#[tokio::test]
-async fn undo_refuses_when_a_file_changed_after_the_turn() {
-    let (bridge, tg, oc, _fake, _dir, proj) = undo_scene("un2").await;
-    std::fs::write(proj.join("a.txt"), "someone else edited this afterwards").unwrap();
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let text = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(
-        text.contains("changed after the turn") && text.contains("a.txt"),
-        "{text}"
-    );
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-}
-
-#[tokio::test]
-async fn undo_refuses_when_another_session_used_the_folder_or_the_session_moved_on() {
-    let (bridge, tg, oc, _fake, dir, _proj) = undo_scene("un3").await;
-    // Another bridge session ran a prompt after the turn started.
-    let store = Store::open(&dir.path().join("un3.sqlite3")).unwrap();
-    store.enqueue(77, USER, 7, "other work", "ses_other", USER).unwrap();
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let text = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(
-        text.contains("queued or running") || text.contains("Another session or person"),
-        "{text}"
-    );
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-}
-
-#[tokio::test]
-async fn undo_refuses_while_another_session_is_still_running_in_opencode() {
-    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un6").await;
-    // A long step in another session that began before the turn: no new prompt row, not recently updated.
-    Mock::given(method("GET"))
-        .and(path("/api/session/active"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"ses_long": {}}})))
-        .with_priority(1)
-        .mount(&oc)
-        .await;
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let text = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(text.contains("Another prompt or session is running"), "{text}");
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-}
-
-#[tokio::test]
-async fn undo_refuses_while_a_background_job_is_running() {
-    let (bridge, tg, oc, _fake, _dir, _proj) = undo_scene("un8").await;
-    Mock::given(method("GET"))
-        .and(path("/api/experimental/job"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"cursor": {}, "data": [{"id": "job_1", "status": "running"}]})),
-        )
-        .with_priority(1)
-        .mount(&oc)
-        .await;
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let text = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(text.contains("background job"), "{text}");
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-}
-
-#[tokio::test]
-async fn undo_refuses_when_a_listed_path_is_a_folder_now() {
-    let (bridge, tg, oc, _fake, _dir, proj) = undo_scene("un7").await;
-    std::fs::remove_file(proj.join("a.txt")).unwrap();
-    std::fs::create_dir(proj.join("a.txt")).unwrap();
-    bridge
-        .handle_update(update(3, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    let text = sent_texts(&tg).await.last().unwrap().clone();
-    assert!(text.contains("is a folder now"), "{text}");
-    assert_eq!(revert_calls(&oc.received_requests().await.unwrap()), 0);
-}
-
-#[tokio::test]
-async fn undo_refuses_in_plan_sessions_and_for_admins() {
-    let dir = tempfile::tempdir().unwrap();
-    let (bridge, tg, _oc, _fake) = admin_setup(&dir.path().join("un4.sqlite3"), "").await;
-    bridge
-        .handle_update(update(1, USER, USER, "private", "/undo"))
-        .await
-        .unwrap();
-    assert!(
-        sent_texts(&tg)
-            .await
-            .last()
-            .unwrap()
-            .contains("only works in a build session")
-    );
-    bridge
-        .handle_update(update(2, 777, 777, "private", "/undo"))
-        .await
-        .unwrap();
-    assert!(sent_texts(&tg).await.last().unwrap().contains("Only the bot's owner"));
-}
-
 #[tokio::test]
 async fn only_the_owner_can_start_a_session_from_an_issue() {
     let dir = tempfile::tempdir().unwrap();
@@ -3826,11 +3587,11 @@ async fn a_plain_message_chats_with_the_local_model_and_never_touches_the_queue(
     assert_eq!(messages[0]["role"], "system");
     assert!(messages[0]["content"].as_str().unwrap().contains("/ask"));
     assert_eq!(messages[1], json!({"role": "user", "content": "hello"}));
-    // Nothing was queued or sent to OpenCode, and no "queued" acknowledgement was sent.
+    // Nothing was queued or sent to Claude Code, and no "queued" acknowledgement was sent.
     assert_eq!(bridge.pending_count_for_test(), 0);
     assert_eq!(opencode_prompts(&oc).await, 0);
     assert!(!sent_texts(&tg).await.iter().any(|t| t.contains("Queued")));
-    // The bridge labels the answer, so it can't be taken for one from OpenCode.
+    // The bridge labels the answer, so it can't be taken for one from Claude Code.
     let answer = sent_texts(&tg)
         .await
         .into_iter()
@@ -4081,7 +3842,7 @@ async fn help_explains_the_routing_when_the_chat_model_is_on() {
     assert!(text.starts_with("Where your messages go:"), "{text}");
     assert!(text.contains("• plain text → chat with a small local model"), "{text}");
     assert!(
-        text.contains("/ask <prompt>, a photo or a file → OpenCode") && !text.contains("Send any text to queue it"),
+        text.contains("/ask <prompt>, a photo or a file → Claude Code") && !text.contains("Send any text to queue it"),
         "{text}"
     );
     // The commands follow, grouped, from the command table.
@@ -4132,7 +3893,7 @@ async fn admins_keep_sending_plain_messages_to_opencode_unless_the_owner_lets_th
             assert!(
                 help.starts_with("Where your messages go:")
                     && help.contains("chat with a small local model")
-                    && help.contains("/ask <prompt>, a photo or a file → OpenCode"),
+                    && help.contains("/ask <prompt>, a photo or a file → Claude Code"),
                 "{help}"
             );
             assert!(!help.contains("Just mention me"), "{help}");
@@ -4209,7 +3970,7 @@ async fn tools_setup_with(
     (bridge, tg, oc, ol)
 }
 
-/// The cards (messages with buttons) the bot sent: (message id, text, button data). The "Send to OpenCode" button
+/// The cards (messages with buttons) the bot sent: (message id, text, button data). The "Send to Claude Code" button
 /// under a chat answer is not a card here: see `send_buttons_sent`.
 async fn cards_sent(tg: &MockServer) -> Vec<(i64, String, Vec<String>)> {
     all_buttons_sent(tg)
@@ -4219,7 +3980,7 @@ async fn cards_sent(tg: &MockServer) -> Vec<(i64, String, Vec<String>)> {
         .collect()
 }
 
-/// The chat answers that carry the "Send to OpenCode" button: (message id, text).
+/// The chat answers that carry the "Send to Claude Code" button: (message id, text).
 async fn send_buttons_sent(tg: &MockServer) -> Vec<(i64, String)> {
     all_buttons_sent(tg)
         .await
@@ -4337,7 +4098,7 @@ async fn a_proposal_is_a_card_that_does_nothing_until_the_owner_taps_confirm() {
     assert!(
         edited
             .iter()
-            .any(|b| b["text"].as_str().unwrap().starts_with("✅ Sent to OpenCode"))
+            .any(|b| b["text"].as_str().unwrap().starts_with("✅ Sent to Claude Code"))
     );
 }
 
@@ -4621,8 +4382,8 @@ async fn activity_setup(
     fail_gh: bool,
 ) -> (Arc<Bridge>, MockServer, MockServer, std::path::PathBuf) {
     let (bridge, tg, ol, log, oc) = activity_setup_with(dir, "", "", ollama_extra, calls, fail_gh).await;
-    // The caller has no use for the OpenCode mock, but the bridge talks to it for as long as the test runs. A dropped
-    // wiremock server goes back to a shared pool and is reset (or handed to another test), which made OpenCode calls
+    // The caller has no use for the Claude Code mock, but the bridge talks to it for as long as the test runs. A dropped
+    // wiremock server goes back to a shared pool and is reset (or handed to another test), which made Claude Code calls
     // here fail with 404 at random: this was the flake in `a_card_proposed_after_reading_github_activity_says_so`.
     keep_alive(oc);
     (bridge, tg, ol, log)
@@ -4710,7 +4471,7 @@ async fn a_message_naming_a_project_comes_with_its_recent_activity_as_fenced_dat
     assert!(!user.contains("curl"), "{user}");
     assert!(user.contains("Add crowd swells (build, updated 20"), "{user}");
     assert!(
-        user.contains("data from GitHub and OpenCode written by other people"),
+        user.contains("data from GitHub and Claude Code written by other people"),
         "{user}"
     );
     assert!(user.ends_with("what has happened in 4th n yeet lately?"), "{user}");
@@ -4856,13 +4617,13 @@ async fn a_card_proposed_after_reading_github_activity_says_so() {
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.contains("wants to send this to OpenCode"))
+            .any(|t| t.contains("wants to send this to Claude Code"))
     })
     .await;
     let card = sent_texts(&tg)
         .await
         .into_iter()
-        .find(|t| t.contains("wants to send this to OpenCode"))
+        .find(|t| t.contains("wants to send this to Claude Code"))
         .unwrap();
     assert!(
         card.contains("Proposed right after reading GitHub activity") && card.contains("Confirm only if you asked"),
@@ -4880,13 +4641,13 @@ async fn a_card_proposed_after_reading_github_activity_says_so() {
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.contains("wants to send this to OpenCode"))
+            .any(|t| t.contains("wants to send this to Claude Code"))
     })
     .await;
     let card = sent_texts(&tg)
         .await
         .into_iter()
-        .find(|t| t.contains("wants to send this to OpenCode"))
+        .find(|t| t.contains("wants to send this to Claude Code"))
         .unwrap();
     assert!(!card.contains("GitHub activity"), "{card}");
 }
@@ -4916,11 +4677,11 @@ async fn the_lookups_run_side_by_side_not_one_after_another() {
     assert!(calls.contains("/commits?") && calls.contains("/pulls?"), "{calls}");
 }
 
-// --- the chat model served through OpenCode (`[ollama] backend = "opencode"`) ---
+// --- the chat model served through Claude Code (`[ollama] backend = "opencode"`) ---
 
 const GLM: &str = "zai-coding-plan/glm-5.3-flash";
 
-/// Answers OpenCode's stateless text generation: the call script's reply until a tool result is in the prompt, then
+/// Answers Claude Code's stateless text generation: the call script's reply until a tool result is in the prompt, then
 /// `text`, as a model would.
 struct ScriptedText {
     first: &'static str,
@@ -4946,7 +4707,7 @@ async fn glm_setup(
     dir: &std::path::Path,
 ) -> (Arc<Bridge>, MockServer, MockServer) {
     let extra = format!(
-        "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nbackend = \"opencode\"\nmodel = \"{GLM}\"\n{ollama_extra}\n"
+        "[opencode.projects]\nother = \"/srv/other\"\n[ollama]\nenabled = true\nbackend = \"claude_code\"\nmodel = \"{GLM}\"\n{ollama_extra}\n"
     );
     let (bridge, tg, oc, _f) = setup_full(&dir.join("glm.sqlite3"), "", &extra).await;
     Mock::given(method("POST"))
@@ -4991,7 +4752,7 @@ async fn a_plain_message_chats_with_the_opencode_model_by_a_stateless_call_pinne
     );
     let prompt = reqs[0]["prompt"].as_str().unwrap();
     assert!(
-        prompt.contains(&format!("You are {GLM}")) && prompt.contains("served through OpenCode"),
+        prompt.contains(&format!("You are {GLM}")) && prompt.contains("served through Claude Code"),
         "{prompt}"
     );
     assert!(!prompt.contains("Ollama"), "{prompt}");
@@ -5002,7 +4763,7 @@ async fn a_plain_message_chats_with_the_opencode_model_by_a_stateless_call_pinne
     let sent = sent_texts(&tg).await;
     assert!(
         sent.iter()
-            .any(|t| t.starts_with("Hello there.") && t.contains("chat model via OpenCode")),
+            .any(|t| t.starts_with("Hello there.") && t.contains("chat model via Claude Code")),
         "{sent:?}"
     );
     // No session, no queue, no coding prompt: the one call is the whole thing.
@@ -5055,7 +4816,7 @@ async fn the_opencode_model_uses_the_tools_through_the_bridge_and_a_card_still_n
     // Only one confirmation card, and nothing runs before its tap.
     let cards = cards_sent(&tg).await;
     assert_eq!(cards.len(), 1, "{cards:?}");
-    assert!(cards[0].1.contains("wants to send this to OpenCode"), "{cards:?}");
+    assert!(cards[0].1.contains("wants to send this to Claude Code"), "{cards:?}");
     assert_eq!(opencode_prompts(&oc).await, 0);
     // The call line is never shown as an answer.
     assert!(sent_texts(&tg).await.iter().all(|t| !t.contains("TOOL_CALL")));
@@ -5081,7 +4842,7 @@ async fn when_opencode_cannot_serve_the_chat_model_it_says_so_and_nothing_goes_t
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.contains("OpenCode can't use the chat model"))
+            .any(|t| t.contains("Claude Code can't use the chat model"))
     })
     .await;
     let sent = sent_texts(&tg).await.join("\n");
@@ -5152,13 +4913,13 @@ async fn read_only_work_is_dispatched_to_a_plan_session_with_the_owners_words_an
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.starts_with("Sent to OpenCode (plan, read-only)"))
+            .any(|t| t.starts_with("Sent to Claude Code (plan, read-only)"))
     })
     .await;
     let ack = sent_texts(&tg)
         .await
         .into_iter()
-        .find(|t| t.starts_with("Sent to OpenCode"))
+        .find(|t| t.starts_with("Sent to Claude Code"))
         .unwrap();
     assert!(
         ack.contains("review prs 429 430 431 please")
@@ -5250,7 +5011,7 @@ async fn in_a_group_the_owner_can_dispatch_but_gets_no_project_data_tools() {
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.starts_with("Sent to OpenCode (plan, read-only)"))
+            .any(|t| t.starts_with("Sent to Claude Code (plan, read-only)"))
     })
     .await;
     let q = Store::open(&dir.path().join("act.sqlite3")).unwrap().pending().unwrap();
@@ -5425,7 +5186,13 @@ async fn a_group_dispatches_only_in_its_own_project_and_keeps_strangers_prs_out(
         .handle_update(update(7, USER, group, "supergroup", "@example_bot review pr 5"))
         .await
         .unwrap();
-    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Sent to OpenCode"))).await;
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("Sent to Claude Code"))
+    })
+    .await;
     let made = session_creates(&oc).await;
     let where_ = made.last().unwrap()["location"]["directory"]
         .as_str()
@@ -5455,7 +5222,7 @@ async fn a_group_dispatches_only_in_its_own_project_and_keeps_strangers_prs_out(
         .find(|t| t.starts_with("Sent to"))
         .unwrap();
     assert!(
-        ack.starts_with("Sent to OpenCode (plan, read-only) in 4th-n-yeet:"),
+        ack.starts_with("Sent to Claude Code (plan, read-only) in 4th-n-yeet:"),
         "{ack}"
     );
     assert!(!ack.contains("GitHub data included"), "{ack}");
@@ -5477,7 +5244,13 @@ async fn a_link_to_another_repositorys_pull_request_is_not_read_as_this_ones() {
         ))
         .await
         .unwrap();
-    until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Sent to OpenCode"))).await;
+    until(async || {
+        sent_texts(&tg)
+            .await
+            .iter()
+            .any(|t| t.starts_with("Sent to Claude Code"))
+    })
+    .await;
     let calls = std::fs::read_to_string(&gh_log).unwrap();
     assert!(
         calls.contains("pulls/58 --jq") && !calls.contains("pulls/57"),
@@ -5531,7 +5304,7 @@ async fn the_dispatch_cap_holds_when_two_chats_dispatch_at_once() {
     // One is dispatched; the other is refused and the owner still gets an answer.
     until(async || {
         let t = sent_texts(&tg).await;
-        t.iter().any(|t| t.starts_with("Sent to OpenCode")) && t.iter().any(|t| t.contains("chat model"))
+        t.iter().any(|t| t.starts_with("Sent to Claude Code")) && t.iter().any(|t| t.contains("chat model"))
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -5727,7 +5500,7 @@ async fn a_hung_opencode_costs_one_wait_then_the_line_is_skipped_for_a_while() {
     assert_eq!(texts.len(), 3);
     assert!(
         texts.iter().all(|t| !t.contains('📁')),
-        "no line while OpenCode is slow: {texts:?}"
+        "no line while Claude Code is slow: {texts:?}"
     );
 }
 
@@ -5792,7 +5565,7 @@ async fn a_message_right_after_confirming_a_chat_cards_prompt_queues_behind_it()
     );
 }
 
-// ---- command table, menus and the "Send to OpenCode" button ----
+// ---- command table, menus and the "Send to Claude Code" button ----
 
 fn group_tap(update_id: i64, from: i64, chat: i64, message_id: i64, data: &str) -> Update {
     serde_json::from_value(json!({
@@ -5813,7 +5586,7 @@ async fn a_chat_answer_has_a_button_that_sends_the_owners_exact_words_to_a_plan_
         "",
         "",
         vec![],
-        "That sounds like a question for OpenCode.",
+        "That sounds like a question for Claude Code.",
     )
     .await;
     let words = "how does the sfx loader   work?  Please <b>check</b> `src/sfx.rs`";
@@ -5825,15 +5598,15 @@ async fn a_chat_answer_has_a_button_that_sends_the_owners_exact_words_to_a_plan_
     let sent = send_buttons_sent(&tg).await;
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
-        sent[0].1.starts_with("That sounds like a question for OpenCode."),
+        sent[0].1.starts_with("That sounds like a question for Claude Code."),
         "{sent:?}"
     );
     let markup = bodies(&tg, "/sendMessage").await.pop().unwrap();
     assert_eq!(
         markup["reply_markup"]["inline_keyboard"][0][0]["text"],
-        "▶ Send to OpenCode (plan, read-only)"
+        "▶ Send to Claude Code (plan, read-only)"
     );
-    // Showing the button sends nothing: no session, nothing queued, nothing else asked of OpenCode.
+    // Showing the button sends nothing: no session, nothing queued, nothing else asked of Claude Code.
     assert_eq!(bridge.pending_count_for_test(), 0);
     assert_eq!(created_session_count(&oc).await, 1, "only the owner's ordinary session");
     let before = created_session_count(&oc).await;
@@ -5876,7 +5649,7 @@ async fn a_chat_answer_has_a_button_that_sends_the_owners_exact_words_to_a_plan_
         sent_texts(&tg)
             .await
             .iter()
-            .any(|t| t.starts_with("Sent to OpenCode (plan, read-only)"))
+            .any(|t| t.starts_with("Sent to Claude Code (plan, read-only)"))
     })
     .await;
     let clears = bodies(&tg, "/editMessageReplyMarkup").await;

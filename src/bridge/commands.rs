@@ -79,7 +79,7 @@ pub(super) fn find_model<'a>(models: &'a [ModelInfo], query: &str) -> Result<&'a
 }
 
 /// A provider name, with how it is billed where that is not obvious: Anthropic models are reachable both
-/// with an API key and through a Claude Code login (OpenCode's Claude Agent provider).
+/// with an API key and through a Claude Code login (Claude Code's Claude Agent provider).
 pub(super) fn provider_heading(provider: &str) -> String {
     match provider {
         "anthropic" => "anthropic (API key, billed per token)".into(),
@@ -91,7 +91,7 @@ pub(super) fn provider_heading(provider: &str) -> String {
 /// Most model lines `/models` lists in one reply; past this it shows providers instead.
 const MODELS_MAX_LINES: usize = 60;
 
-/// The `/models [filter]` reply: available models grouped by provider, in OpenCode's order, with
+/// The `/models [filter]` reply: available models grouped by provider, in Claude Code's order, with
 /// the session's current model marked. Too many to list shows a per-provider count instead.
 pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filter: &str) -> String {
     let q = filter.trim().to_lowercase();
@@ -105,7 +105,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
         .collect();
     if hits.is_empty() {
         return if q.is_empty() {
-            "OpenCode reports no available models. Connect a provider in OpenCode first.".into()
+            "Claude Code reports no available models. Connect a provider in Claude Code first.".into()
         } else {
             format!("No available model matches {filter:?}. Send /models to see them all.")
         };
@@ -159,7 +159,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
         && q.is_empty()
     {
         lines.push(String::new());
-        lines.push(format!("Current model {} is not in OpenCode's list.", label_of(c)));
+        lines.push(format!("Current model {} is not in Claude Code's list.", label_of(c)));
     }
     lines.push(String::new());
     lines.push(footer.into());
@@ -340,8 +340,8 @@ impl Bridge {
         }
     }
 
-    /// `/cancel stuck`: drop the running prompts that OpenCode is no longer working on (the worker sees the mark,
-    /// fails the prompt and moves on). A prompt OpenCode is really running is never touched; use /stop for that.
+    /// `/cancel stuck`: drop the running prompts that Claude Code is no longer working on (the worker sees the mark,
+    /// fails the prompt and moves on). A prompt Claude Code is really running is never touched; use /stop for that.
     pub(super) async fn cancel_stuck(&self, who: &Who) -> Result<String> {
         let mut dropped = 0;
         for p in self.visible_pending(who)? {
@@ -355,9 +355,11 @@ impl Bridge {
             dropped += 1;
         }
         Ok(match dropped {
-            0 => "Nothing is stuck: every running prompt is being worked on by OpenCode (use /stop to interrupt one)."
-                .into(),
-            n => format!("Dropping {n} running prompt(s) that OpenCode is no longer working on."),
+            0 => {
+                "Nothing is stuck: every running prompt is being worked on by Claude Code (use /stop to interrupt one)."
+                    .into()
+            }
+            n => format!("Dropping {n} running prompt(s) that Claude Code is no longer working on."),
         })
     }
 
@@ -477,7 +479,7 @@ impl Bridge {
         if arg.is_empty() {
             let current = self.session_model(&session, &dir).await?;
             let Some(m) = current else {
-                return Ok("No model is set and OpenCode reports no default.".into());
+                return Ok("No model is set and Claude Code reports no default.".into());
             };
             let effort = m.variant.as_deref().unwrap_or("default");
             return Ok(format!(
@@ -492,7 +494,8 @@ impl Bridge {
             let now = self.session_model(&session, &dir).await?;
             return Ok(format!(
                 "Back to the configured model: {}.",
-                now.map(|m| label_of(&m)).unwrap_or_else(|| "OpenCode's default".into())
+                now.map(|m| label_of(&m))
+                    .unwrap_or_else(|| "Claude Code's default".into())
             ));
         }
         let models = self.usable_models(who, &dir).await?;
@@ -600,7 +603,7 @@ impl Bridge {
             Err(e) => return format!("/compact failed: {e:#}"),
         };
         match self.oc.compact(&session, &format!("msg_telegram_compact_{update_id}")).await {
-            Ok(()) => "Compaction requested. OpenCode summarises the session's history once current work ends, before the next prompt.".into(),
+            Ok(()) => "Compaction requested. Claude Code summarises the session's history once current work ends, before the next prompt.".into(),
             Err(e) => format!("/compact failed: {e}"),
         }
     }

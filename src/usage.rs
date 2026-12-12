@@ -1,4 +1,4 @@
-//! Adding up what OpenCode reports for assistant messages (tokens and cost per person and model), and showing it.
+//! Adding up what Claude Code reports for assistant messages (tokens and cost per person and model), and showing it.
 //! Pure functions: `bridge/usage.rs` fetches the rows.
 
 use std::collections::BTreeMap;
@@ -92,7 +92,7 @@ pub fn render(rows: &[Row], now_ms: i64, show_people: bool, name: &dyn Fn(i64) -
             out.push(format!("  {m}: {}", line(t)));
         }
     }
-    out.push("\nCounts the replies in your sessions, at the cost OpenCode reports (plan-based models often show $0). /btw questions and automatic session titles are not included.".into());
+    out.push("\nCounts the replies in your sessions, at the cost Claude Code reports (plan-based models often show $0). /btw questions and automatic session titles are not included.".into());
     out.join("\n")
 }
 

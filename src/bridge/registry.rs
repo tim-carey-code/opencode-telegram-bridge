@@ -4,7 +4,7 @@
 //! poll loop and the "may be a photo caption" rule are all read from [`SPECS`] and [`ALIASES`], so a new command is
 //! one row, not an edit in seven places. The row says *what* a command is; what it does stays in `Bridge::dispatch`.
 //!
-//! Commands are grouped by purpose. About 18 are visible (in the owner's menu and `/help`); older names that were
+//! Commands are grouped by purpose. About 17 are visible (in the owner's menu and `/help`); older names that were
 //! folded into them (`/queue`, `/dashboard`, `/models`, `/projects`, `/schedules`, `/unschedule`, `/issue`, `/code`,
 //! `/session`, `/dash`, `/start`) keep working as aliases with exactly the behaviour they had.
 //!
@@ -21,7 +21,6 @@ pub(super) enum Id {
     Stop,
     New,
     Spawn,
-    Undo,
     Usage,
     Issue,
     Queue,
@@ -52,7 +51,6 @@ impl Id {
             Id::Stop => Command::Stop(args),
             Id::New => Command::New,
             Id::Spawn => Command::Spawn(args),
-            Id::Undo => Command::Undo,
             Id::Usage => Command::Usage,
             Id::Issue => Command::Issue(args),
             Id::Queue => Command::Queue,
@@ -155,8 +153,8 @@ pub(super) struct Alias {
 pub(super) const SPECS: &[Spec] = &[
     Spec { name: "ask", id: Id::Ask, group: Group::Work, access: Access::Anyone, menu: Menu::Everyone, off_loop: false, with_files: true,
         usage: "/ask <prompt>",
-        menu_text: "Send a prompt to OpenCode: /ask <prompt>",
-        help: "send a prompt to OpenCode in your current session (as a reply: in that answer's session)" },
+        menu_text: "Send a prompt to Claude Code: /ask <prompt>",
+        help: "send a prompt to Claude Code in your current session (as a reply: in that answer's session)" },
     Spec { name: "btw", id: Id::Btw, group: Group::Work, access: Access::Anyone, menu: Menu::Owner, off_loop: false, with_files: false,
         usage: "/btw <question>",
         menu_text: "Side question from the current context, kept out of history",
@@ -188,15 +186,11 @@ pub(super) const SPECS: &[Spec] = &[
     Spec { name: "cancel", id: Id::Cancel, group: Group::Control, access: Access::Anyone, menu: Menu::Owner, off_loop: false, with_files: false,
         usage: "/cancel <n>",
         menu_text: "Drop a waiting prompt: /cancel <n>, or /cancel stuck",
-        help: "drop waiting prompt n from the queue; /cancel stuck drops a running prompt OpenCode is no longer working on" },
+        help: "drop waiting prompt n from the queue; /cancel stuck drops a running prompt Claude Code is no longer working on" },
     Spec { name: "retry", id: Id::Retry, group: Group::Control, access: Access::Anyone, menu: Menu::Owner, off_loop: false, with_files: false,
         usage: "/retry",
         menu_text: "Run the last finished prompt again",
         help: "run the last finished prompt again" },
-    Spec { name: "undo", id: Id::Undo, group: Group::Control, access: Access::Anyone, menu: Menu::Owner, off_loop: false, with_files: false,
-        usage: "/undo",
-        menu_text: "Put back the files the last turn changed",
-        help: "put back the files the last turn changed and drop that turn (asks first)" },
     Spec { name: "compact", id: Id::Compact, group: Group::Control, access: Access::Anyone, menu: Menu::Owner, off_loop: false, with_files: false,
         usage: "/compact",
         menu_text: "Summarise the session's history to keep it small",
@@ -400,7 +394,7 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut add = |what: &str, goes: String| out.push((what.to_string(), goes));
     if c.owner {
-        let work = "OpenCode, in your current session (the project and mode shown in each reply)".to_string();
+        let work = "Claude Code, in your current session (the project and mode shown in each reply)".to_string();
         match &c.chat {
             Some(desc) => {
                 let mut goes = format!("chat with {desc}, which can't see your code");
@@ -415,7 +409,7 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
                     goes.push_str("; it can send a read-only question to a new plan session by itself (it tells you)");
                 }
                 if can_dispatch {
-                    goes.push_str(". The \"Send to OpenCode\" button under its answer sends your own message, word for word, to a new read-only plan session");
+                    goes.push_str(". The \"Send to Claude Code\" button under its answer sends your own message, word for word, to a new read-only plan session");
                 }
                 add("plain text", goes);
                 add("/ask <prompt>, a photo or a file", work);
@@ -424,9 +418,9 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
         }
         add(
             "a reply to a work answer",
-            "OpenCode, in the session that answer came from".to_string(),
+            "Claude Code, in the session that answer came from".to_string(),
         );
-        add("/spawn <prompt>", "OpenCode, in a new session".to_string());
+        add("/spawn <prompt>", "Claude Code, in a new session".to_string());
         add("any other /command", "that command (listed below)".to_string());
     } else {
         let project = c.project.as_deref().unwrap_or("your project");
@@ -435,7 +429,7 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
         } else {
             "it can read code but not change it"
         };
-        let work = format!("OpenCode, in the {project} project ({mode})");
+        let work = format!("Claude Code, in the {project} project ({mode})");
         match &c.chat {
             Some(desc) => {
                 add(
@@ -448,7 +442,7 @@ pub(super) fn routes(c: &RouteCtx) -> Vec<(String, String)> {
         }
         add(
             "a reply to one of my project answers",
-            "OpenCode, continuing that answer's conversation".to_string(),
+            "Claude Code, continuing that answer's conversation".to_string(),
         );
     }
     out
@@ -485,8 +479,8 @@ mod tests {
     }
 
     #[test]
-    fn about_eighteen_commands_are_visible_and_every_name_is_unique() {
-        assert_eq!(SPECS.len(), 18);
+    fn about_seventeen_commands_are_visible_and_every_name_is_unique() {
+        assert_eq!(SPECS.len(), 17);
         let mut names: Vec<&str> = SPECS
             .iter()
             .map(|s| s.name)
@@ -525,7 +519,6 @@ mod tests {
             ("/compact", Command::Compact),
             ("/projects", Command::Projects),
             ("/project x", Command::Project("x")),
-            ("/undo", Command::Undo),
             ("/usage", Command::Usage),
             ("/spawn #3", Command::Spawn("#3")),
             ("/issue 3", Command::Issue("3")),
@@ -581,7 +574,6 @@ mod tests {
             "usage",
             "cancel",
             "retry",
-            "undo",
             "compact",
             "effort",
         ] {
@@ -608,7 +600,7 @@ mod tests {
     #[test]
     fn the_owner_menu_is_every_visible_command_and_everyone_elses_is_short() {
         let full = menu(true);
-        assert_eq!(full.len(), 18);
+        assert_eq!(full.len(), 17);
         let short: Vec<&str> = menu(false).iter().map(|(n, _)| *n).collect();
         assert_eq!(short, ["ask", "new", "status", "stop", "help"]);
         // A non-owner never sees an owner-only command, and the owner's menu starts with the same short ones.
@@ -651,18 +643,18 @@ mod tests {
         let t = text(&ctx(true, true, true, true, false));
         assert!(t.starts_with("Where your messages go:\n"), "{t}");
         assert!(t.contains("• plain text → chat with a small local model (m), which can't see your code"));
-        assert!(t.contains("\"Send to OpenCode\" button") && t.contains("read-only plan session"));
-        assert!(t.contains("• /ask <prompt>, a photo or a file → OpenCode, in your current session"));
-        assert!(t.contains("• a reply to a work answer → OpenCode, in the session that answer came from"));
-        assert!(t.contains("• /spawn <prompt> → OpenCode, in a new session"));
+        assert!(t.contains("\"Send to Claude Code\" button") && t.contains("read-only plan session"));
+        assert!(t.contains("• /ask <prompt>, a photo or a file → Claude Code, in your current session"));
+        assert!(t.contains("• a reply to a work answer → Claude Code, in the session that answer came from"));
+        assert!(t.contains("• /spawn <prompt> → Claude Code, in a new session"));
         // A group that is not tied to a project: no button and no dispatch, and it says how to reach the bot.
         let t = text(&ctx(true, false, true, true, false));
         assert!(t.starts_with("Where your messages go (in a group, mention me"), "{t}");
-        assert!(!t.contains("Send to OpenCode") && !t.contains("plan session"), "{t}");
+        assert!(!t.contains("Send to Claude Code") && !t.contains("plan session"), "{t}");
         // A tied group has the button again, and the assistant there can only start a plan session by itself.
         let t = text(&ctx(true, false, true, true, true));
         assert!(
-            t.contains("\"Send to OpenCode\" button") && t.contains("send a read-only question"),
+            t.contains("\"Send to Claude Code\" button") && t.contains("send a read-only question"),
             "{t}"
         );
         assert!(
@@ -672,7 +664,7 @@ mod tests {
         // Without the chat model plain text is work.
         let t = text(&ctx(true, true, false, false, false));
         assert!(
-            t.contains("• plain text, a photo or a file → OpenCode, in your current session"),
+            t.contains("• plain text, a photo or a file → Claude Code, in your current session"),
             "{t}"
         );
         assert!(!t.contains("chat with") && !t.contains("button"));
@@ -683,7 +675,7 @@ mod tests {
         let t = text(&ctx(false, true, false, false, false));
         assert!(
             t.contains(
-                "• a message, photo or file → OpenCode, in the proj project (it can read code but not change it)"
+                "• a message, photo or file → Claude Code, in the proj project (it can read code but not change it)"
             ),
             "{t}"
         );

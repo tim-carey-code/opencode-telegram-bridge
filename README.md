@@ -1,40 +1,44 @@
 # opencode-telegram-bridge
 
-A small Rust program that lets you send prompts to [OpenCode](https://opencode.ai) from a private Telegram bot.
-Anyone can run it: you create your own bot with @BotFather, run it on your own Linux machine next to your own
-OpenCode, and it uses whatever model plans and API keys you have connected to OpenCode. Nothing is hosted or
-shared; the author never sees your bot, prompts or keys. Released under the [MIT license](LICENSE).
-It runs on the same Linux machine as the OpenCode V2 service and talks to it over loopback. Every new session
+A small Rust program that lets you send prompts to [Claude Code](https://claude.com/claude-code) from a private
+Telegram bot. Anyone can run it: you create your own bot with @BotFather, run it on your own Linux machine next to
+your own Claude Code install, and it uses your own Claude login. Nothing is hosted or shared; the author never sees
+your bot, prompts or keys. Released under the [MIT license](LICENSE).
+It runs on the same Linux machine as `claude` and starts it for each prompt. Every new session
 starts read-only (plan mode), and you can run several sessions side by side.
 
 - Long polling only, so there is no public listener.
 - Only people you configure are accepted: the owner (your numeric Telegram user ID) and any admins you add, in
   their own private chat with the bot, or in group chats you list in the config. Everyone else is ignored.
 - Every prompt is written to a local SQLite queue before it is acknowledged. Each session runs one turn at a time,
-  in arrival order, and up to `max_parallel` sessions run at once. Each prompt carries a stable OpenCode message ID,
+  in arrival order, and up to `max_parallel` sessions run at once. Each prompt carries a stable message ID,
   so retries and restarts never submit it twice.
 - Telegram's servers see every prompt and answer: bot chats are not end-to-end encrypted. Don't send what you
   would not put through a cloud service.
 
 
-## Coding backend: Claude Code or OpenCode
+## Coding backend: Claude Code
 
-`[opencode] backend` picks what runs the coding sessions. `"claude_code"` (the default) runs the `claude` CLI once per
-prompt (`claude -p --resume`, in the session's folder, one turn per session at a time) with your own Claude Code login;
-the bridge starts a small loopback-only service for it, so everything else in the bridge works unchanged. `"opencode"`
-uses an OpenCode V2 service at `opencode.url`, as before. Set `claude_command` to name the CLI if it isn't `claude` on PATH.
+Claude Code is the only coding backend (earlier versions could also drive a Claude Code service; that was removed, and a
+config that still sets `opencode.backend = "opencode"`, `opencode.url`, `opencode.username` or `opencode.password_file`
+is refused with a message saying what to delete). The bridge runs the `claude` CLI once per prompt (`claude -p --resume`,
+in the session's folder, one turn per session at a time) with your own Claude Code login. It starts a small
+loopback-only service for that inside its own process, so queueing, delivery and modes work as they always did; there
+is no password to configure. The section of the config is still called `[opencode]`. Set `claude_command` to the CLI's
+full path: a systemd user service has a shorter PATH than your shell (no `~/.local/bin`), and `setup` and `doctor`
+look for exactly that mistake. To use another Claude-Code-compatible program, point `claude_command` at it (it must accept the
+same options, including `--restricted`).
 
 The permission fence is the same list of rules, translated for Claude Code: only the tools the rules allow are offered
 (`--tools`), anything else is refused (`dontAsk`, so nothing waits for a tap), `.env`/key/credential files can't be read
 and dot files can't be edited at the edits-only admin level, extra folders come only from `external_dirs`, and
 project and user settings files, MCP servers, subagents and web tools are never loaded. Models are listed under the
-`claude-agent` provider (`opus`, `sonnet`, `haiku`, `fable`; effort levels low to max). Not available with Claude Code:
-`/undo`. The sessions' history is kept in `claude-code/` next to the database.
+`claude-agent` provider (`opus`, `sonnet`, `haiku`, `fable`; effort levels low to max). The sessions' history is kept in `claude-code/` next to the database.
 
 ## Telegram commands
 
-**18 commands**, in five groups (`/help` lists them that way): *Work* (`/ask`, `/btw`, `/spawn`, `/new`), *See*
-(`/status`, `/sessions`, `/usage`), *Control* (`/stop`, `/cancel`, `/retry`, `/undo`, `/compact`), *Settings*
+**17 commands**, in five groups (`/help` lists them that way): *Work* (`/ask`, `/btw`, `/spawn`, `/new`), *See*
+(`/status`, `/sessions`, `/usage`), *Control* (`/stop`, `/cancel`, `/retry`, `/compact`), *Settings*
 (`/project`, `/mode`, `/model`, `/effort`) and *Schedules* (`/schedule`), plus `/help`. Every older name still works,
 exactly as before, as an alias: `/code` (= `/ask`), `/issue` (= `/spawn #N`), `/queue` and `/dashboard` (= the queue and
 the dashboard, in the `/status` group), `/models`, `/projects`, `/schedules`, `/unschedule`, `/session` and `/start`.
@@ -46,31 +50,30 @@ off), so nothing depends on guessing. The same table, in code, is `src/bridge/re
 
 | Input | Behaviour |
 | --- | --- |
-| `/ask <prompt>` (or `/code`) | Same as plain text; the reliable way to prompt the bot in a group. With the [local chat model](#local-chat-model) on, it is the way to send a prompt to OpenCode. |
+| `/ask <prompt>` (or `/code`) | Same as plain text; the reliable way to prompt the bot in a group. With the [local chat model](#local-chat-model) on, it is the way to send a prompt to Claude Code. |
 | Plain text | Queued, then acknowledged with how many prompts are ahead. The final answer comes back as plain text, split into Telegram-sized messages. |
 | Photo or file | Sent to the session with its caption as the prompt (see [Photos and files](#photos-and-files)). An album becomes one prompt. |
 | `/btw <question>` | Side question answered from the session's current context with `POST /api/session/{id}/generate`. Nothing is added to the session history or the queue. It cannot see work from prompts still in the queue. |
 | `/spawn <prompt>` | Runs the prompt in a brand-new session, alongside the others (see *Parallel sessions*). |
 | Reply to a bot message | Continues the session that message came from, even if another session is current. |
-| `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work; then who you are, the project, branch, session, model and effort, and the bridge's version, uptime and OpenCode connection. The folder path and the branch's open PR are shown only to the owner in a private chat. |
-| `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn, and `/stop` as a reply to a session's message interrupts that session. A session's next prompt starts once OpenCode records the turn's end. |
+| `/status` | Whether the current session's turn is running and how many prompts wait, plus any other sessions with work; then who you are, the project, branch, session, model and effort, and the bridge's version, uptime and Claude Code connection. The folder path and the branch's open PR are shown only to the owner in a private chat. |
+| `/stop [all]` | Interrupts the current session's turn (or the only running one); `/stop all` interrupts every running turn, and `/stop` as a reply to a session's message interrupts that session. A session's next prompt starts once Claude Code records the turn's end. |
 | `/new` | Starts a fresh session for your next prompts. Prompts already queued stay in their sessions. |
 | `/queue` | Lists the running prompts and the waiting ones, numbered, with their session when several have work. |
 | `/cancel <n>` | Drops waiting prompt *n* from `/queue` before it runs. |
 | `/retry` | Queues the last finished prompt again. |
-| `/models [filter]` | Without a filter, a card with buttons: tap a provider, then a model (paged, current one ✅) to switch to it. With a filter, lists the models OpenCode has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
-| `/sessions [n]` | Lists this project's Telegram sessions, with a number button per session, (newest activity first, current one ✅) or switches to session `n`. OpenCode titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. **✖ Close a session…** (pick one, then confirm) stops its running turn, drops its waiting prompts and archives it through OpenCode: it disappears from `/sessions` but its history stays, and you can still open it in OpenCode. If it was your current session you move to your newest other one (or a fresh one). Everyone closes only their own sessions. |
+| `/models [filter]` | Without a filter, a card with buttons: tap a provider, then a model (paged, current one ✅) to switch to it. With a filter, lists the models Claude Code has available, grouped by provider, with the current one marked ✅. `anthropic` models bill your API key; `claude-agent` models run through your Claude Code login and use your Claude plan. A filter narrows it (`/models anthropic`, `/models haiku`); a very long list shows a count per provider instead. |
+| `/sessions [n]` | Lists this project's Telegram sessions, with a number button per session, (newest activity first, current one ✅) or switches to session `n`. Claude Code titles a session from its first prompt. Sessions created elsewhere, such as in the TUI, are not listed, since they may use a write-capable agent. **✖ Close a session…** (pick one, then confirm) stops its running turn, drops its waiting prompts and archives it through Claude Code: it disappears from `/sessions` but its history stays, and you can still open it in Claude Code. If it was your current session you move to your newest other one (or a fresh one). Everyone closes only their own sessions. |
 | `/model [name\|default]` | Shows the session's model, or switches it by `provider/model` or a unique part of the name (`/model haiku`). Persists across restarts; `default` returns to the configured model. |
 | `/effort [level\|default]` | Without a level, a card with a button per level. Otherwise sets reasoning effort (the model's variant, such as `low`, `medium`, `high`, `xhigh`, `max`). |
 | `/mode [plan\|build]` | Switches the current session between read-only **plan** (the default, and what every new session starts in) and **build**. Build asks for a confirmation tap first. `/mode` shows buttons, `/mode build` goes straight to the confirmation, and `/status` and `/sessions` show which sessions are in build. See [Build mode](#build-mode). |
 | `/schedule in 30m\|every 2h\|daily 09:00 <prompt>` | Owner only. Runs the prompt later or repeatedly (times are UTC; repeats are at least 5 minutes apart; at most 10 schedules). Each schedule has its own read-only plan session in the project it was created in, and answers come back as a reply to the `/schedule` message. If the bot was off, a due schedule runs once, not once per missed slot, and a run is skipped while the previous one is still waiting or running. |
 | `/schedules`, `/unschedule <n>` | List the schedules, or remove one (its session and history are kept). |
 | `/dashboard` | One message with your sessions (what each is doing, plan or build, model and effort), the queue and the last few errors. Under it, one button row switches between **Status**, **Queue** and **Dashboard** (the same card as `/status` and `/queue`), and **🔄 Refresh** updates the view in place. You see everyone's queue; an admin sees only their own sessions, queue and errors. File paths in errors are cut down to `.` or `<path>`. |
-| `/undo` | Owner only, build sessions only. Puts back the files the last **build** turn changed (files it created are removed, files it deleted come back) and removes that turn from the session, using OpenCode's snapshots. OpenCode's own revert overwrites without looking, so the bot refuses unless it is safe: the turn is the session's very last message, nobody else ran a prompt or used an OpenCode session in that folder since the turn started, and every file the turn changed still has exactly the content it had when the turn ended. The card lists exactly those files and needs a tap; the checks run again at the tap. It can't be undone, and it works one turn at a time, newest first. |
-| `/usage` | Tokens and cost for today and the last 7 days (UTC), per model; you also see it per person, but only in your private chat (never in a group). An admin sees only their own sessions. The numbers are what OpenCode records per reply: plan-based models (claude-agent) usually report $0, and `/btw` questions and automatic session titles are not included. |
+| `/usage` | Tokens and cost for today and the last 7 days (UTC), per model; you also see it per person, but only in your private chat (never in a group). An admin sees only their own sessions. The numbers are what Claude Code records per reply: plan-based models (claude-agent) usually report $0, and `/btw` questions and automatic session titles are not included. |
 | `/spawn #12` (or `/spawn 12`) | Owner only, like `/spawn <prompt>`. When the argument is just an issue number, the new session becomes your current one (`/sessions` takes you back) and is seeded with that GitHub issue (title and body) of the current project, read through the `gh` CLI that is already logged in on your PC; no GitHub token is stored by the bot. It starts read-only unless the issue's author is in `build_issues_from` (see [Build mode](#build-mode)). The issue text is passed as untrusted data. Needs `gh` installed and logged in. `/issue 12` still works as a hidden alias. Any other text after `/spawn` is a normal prompt. |
 | Open a pull request (button) | Owner only. After a build turn that left changes, the bot lists **every** changed file (untracked folders expanded, ignored files never) and any files **left out because they look secret**: by name (`.env`, keys, tokens, databases) or by content (private keys, well-known token formats, `NAME=value` lines that look like real secrets). The content check is a safety net that can miss things, so keep real secrets in `.gitignore`. Before pushing it also checks that the finished commit holds exactly the files the card listed. Only your tap does anything, and only if the folder still holds exactly what the card showed and no turn is queued or running. It then commits exactly the listed files on top of the current commit in a temporary index, pushes that as a new `telegram/<time>` branch and opens a pull request with the logged-in `gh`, against the repository's default branch (or the branch set for the project in `[opencode.pr_base]`), not the branch your folder has checked out. The card names that branch and warns when your folder's branch has commits that aren't on it (they would be in the PR too) or is behind it. Your working folder, index and checked-out branch are never touched, so a failed push loses nothing and the error names the branch. The title and description are written from the session's own work (following the repository's `.github/pull_request_template.md` if it has one), previewed on the card (title, `Closes` line and the first few lines; **Show full text** sends exactly what will be posted, plus every file when the card's list had to be cut short), and become the PR description; `Closes #N` is added only for a known issue, and the PR opens as a draft. New or edited files that were already like that before the session started (leftovers of earlier work) are shown as not included, and no card is offered when the branch already has an open PR. More than 60 files is refused. The bot reports CI in the chat for up to 30 minutes (and says so when the repository has no CI). If the folder is also an admin's project, the card says the list may include their edits. |
-| `/compact` | Asks OpenCode to summarise the session's history before the next prompt. |
+| `/compact` | Asks Claude Code to summarise the session's history before the next prompt. |
 | `/projects` | Lists the configured projects as buttons; tap one to switch. Owner only. |
 | `/project [name]` | Shows the current project, or switches to one by name. Each project keeps its own session. |
 
@@ -79,10 +82,10 @@ off), so nothing depends on guessing. The same table, in code, is `src/bridge/re
 Every prompt belongs to a session: plain text goes to the current one, a reply goes to the session of the message you
 replied to, and `/spawn <prompt>` starts a new one. Each session runs its prompts one at a time, in order, so a
 follow-up always sees the answer before it. Different sessions run at the same time, up to `opencode.max_parallel`
-(default 3); more wait for a free slot. Acknowledgements of queued prompts (plain text, `/ask`, files, a confirmed chat card) and every answer from OpenCode carry a short "where
+(default 3); more wait for a free slot. Acknowledgements of queued prompts (plain text, `/ask`, files, a confirmed chat card) and every answer from Claude Code carry a short "where
 am I" line, `📁 project · 🔨 build · 🧵 “session title”` (📝 plan for read-only), so you can see where a prompt runs.
 It uses names, never folders; an admin's line leaves out the project because they have only
-one, and in a group it shows no title and names only the project that group is tied to. 📝 plan or 🔨 build is what the prompt will run as. The title is the one OpenCode writes from the first prompt, shown as plain text. If OpenCode is slow to answer, the line is skipped for 30 seconds. Answers from the chat model end with `💬 chat model`
+one, and in a group it shows no title and names only the project that group is tied to. 📝 plan or 🔨 build is what the prompt will run as. The title is the one Claude Code writes from the first prompt, shown as plain text. If Claude Code is slow to answer, the line is skipped for 30 seconds. Answers from the chat model end with `💬 chat model`
 instead, so you can tell who answered. Sessions start read-only; if you put several in build mode, their parallel turns can edit the same files.
 Each running session uses your model quota at the same time.
 
@@ -103,7 +106,7 @@ mention on any one part is enough. A reply to one of the bot's answers continues
 | Per message (an album holds up to 10) | 10 files, 20 MB together |
 
 The type is decided from the file's bytes, never from its name or the type Telegram reports, so a program named
-`notes.txt` is refused, and so is a text file whose first bytes OpenCode would take for audio or video (such as
+`notes.txt` is refused, and so is a text file whose first bytes Claude Code would take for audio or video (such as
 `RIFF…WAVE`, `fLaC` or `…ftyp`). Everything else is refused too: voice messages, audio, video, stickers, GIF animations,
 archives, Office documents and executables. When anything in a message or album is refused, **nothing** from it is
 queued, and the bot answers with the reason. That includes a video or voice part in an album, and a caption that
@@ -117,19 +120,19 @@ How files reach the session:
 - The bridge downloads each file, checks it, and stores it in its own SQLite database (in your state folder,
   `chmod 600`), together with the prompt, before saying "Queued". The database may not be inside a project folder;
   the bridge refuses to start if it is. No file is written anywhere else, and the file's name is only a label.
-- The worker sends the files to OpenCode inline, as `data:` URLs in the prompt's `files`, so the session never
+- The worker sends the files to Claude Code inline, as `data:` URLs in the prompt's `files`, so the session never
   reads them from disk. That is why they work in read-only plan sessions and for admins fenced to their project:
   no file permission is involved, and nothing is ever run.
-- OpenCode hands images and PDFs to the model as attachments and text files as text. If the session's model
-  can't read images or PDFs, OpenCode tells the model so and it says so in its answer.
-- Files are sent to the model provider, and **OpenCode keeps its own copy of every file in the session's history,
+- Claude Code hands images and PDFs to the model as attachments and text files as text. If the session's model
+  can't read images or PDFs, Claude Code tells the model so and it says so in its answer.
+- Files are sent to the model provider, and **Claude Code keeps its own copy of every file in the session's history,
   with no expiry**, like any prompt. The bridge deletes only its own copy, 7 days after the prompt ends; until then
-  `/retry` sends the same files again. To remove a file from OpenCode, delete the session there (closing it from `/sessions` only archives it).
+  `/retry` sends the same files again. To remove a file from Claude Code, delete the session there (closing it from `/sessions` only archives it).
 
 ## Local chat model
 
 Optionally, plain conversation can go to a small model running on your own machine with [Ollama](https://ollama.com),
-so everyday questions don't use your OpenCode plans, while coding, planning and building keep going through OpenCode.
+so everyday questions don't use your Claude Code plans, while coding, planning and building keep going through Claude Code.
 It is off unless you set it up:
 
 ```sh
@@ -143,16 +146,16 @@ model = "qwen3:4b-instruct-2507-q4_K_M"
 ```
 
 **The routing rule is one line:** with the chat model on, a plain message (no `/command`) chats with it, and
-everything that works with OpenCode is explicit: `/ask <prompt>` (or `/code`), any other command (`/spawn`, `/mode`,
-`/schedule`, …), a reply to one of OpenCode's answers (which continues that session), or a photo or file. There is no
+everything that works with Claude Code is explicit: `/ask <prompt>` (or `/code`), any other command (`/spawn`, `/mode`,
+`/schedule`, …), a reply to one of Claude Code's answers (which continues that session), or a photo or file. There is no
 guessing from the wording of a message, so it is always clear where a message went. With the model off, nothing changes:
-plain text is a prompt for OpenCode.
+plain text is a prompt for Claude Code.
 
-**"Send to OpenCode" button.** Under each chat answer the owner gets a button, **▶ Send to OpenCode (plan,
+**"Send to Claude Code" button.** Under each chat answer the owner gets a button, **▶ Send to Claude Code (plan,
 read-only)**, so a question that turned out to be about the code doesn't have to be retyped. A tap sends *your own
 message*, word for word (never anything the model wrote), to a **new read-only plan session** in the current project
 (in a group: the project that group is tied to by `telegram.group_projects`; a group without one gets no button), the
-same way the chat assistant's `dispatch` does, and the bot says so ("Sent to OpenCode (plan, read-only) in …"). It is
+same way the chat assistant's `dispatch` does, and the bot says so ("Sent to Claude Code (plan, read-only) in …"). It is
 once per button, the owner's tap only, never offered to admins, and not offered for a message with invisible
 characters or over 4000 characters (use `/ask`), nor when the assistant already offered a confirm card for that message. If you switch project between asking and tapping, the tap sends nothing and says so. If the bot refuses (three such jobs are already waiting), the button stays.
 
@@ -160,9 +163,9 @@ characters or over 4000 characters (use `/ask`), nor when the assistant already 
   built-in system prompt, that person's last `history_turns` question-and-answer pairs in that chat, and the new
   message. History is kept in memory only (per person and chat), is cut to fit `context_tokens`, and is forgotten on a
   restart or `/new`.
-- If Ollama is down or doesn't have the model, you are told so, and the message is **not** sent to OpenCode instead.
+- If Ollama is down or doesn't have the model, you are told so, and the message is **not** sent to Claude Code instead.
   `doctor` checks that Ollama is reachable and has the model; the bridge also logs it at startup.
-- The owner chats by default. Admins keep sending plain messages to OpenCode in their project unless you set
+- The owner chats by default. Admins keep sending plain messages to Claude Code in their project unless you set
   `for_admins = true` (then they use `/ask` for their project). The URL must be a loopback address.
 - **Assistant tools (`tools = true`, owner only).** In your private chat (never for admins; groups below) the chat
   model is told it is your project manager and gets eight small tools. Three only read: `overview` (the same
@@ -180,7 +183,7 @@ characters or over 4000 characters (use `/ask`), nor when the assistant already 
   with that prompt; tap Confirm and it is queued as with `/ask`. Small models don't always pick the right tool; `/ask` always works.
 - **Auto-dispatch (`tools = true`).** When you ask for work that only needs *reading* ("review prs 429 430 431", "how
   does the sfx loader work?"), the chat model calls `dispatch` and the bridge sends **your message, word for word**, to a
-  **new read-only (plan) OpenCode session**, then tells you what it did and in which project: `Sent to OpenCode (plan,
+  **new read-only (plan) Claude Code session**, then tells you what it did and in which project: `Sent to Claude Code (plan,
   read-only) in myproject: review prs 429 430 431`. There is no confirmation tap, because a plan session can't edit files, run commands or push, whatever
   your build settings are; a wrong guess by the model only costs a useless answer. The model never writes the prompt.
   Reply to the answer to follow up in that session. Anything that could change something (edit, fix, build, push, stop,
@@ -200,25 +203,23 @@ characters or over 4000 characters (use `/ask`), nor when the assistant already 
     wait), messages over 4000 characters or with invisible characters are not dispatched (use `/ask`), and it uses the
     normal queue. If the chat model is down you are told so and nothing is dispatched.
 - Replies are produced by a language model and can be wrong; it is told to say so rather than pretend to act.
-- **A bigger model through OpenCode (`backend = "opencode"`).** A 4B local model is weak at project context and tools.
-  Set `backend = "opencode"` and `model = "provider/model"` (for example `zai-coding-plan/glm-5.3-flash`, a model
-  your OpenCode already has) and the same chat, tools, confirmation cards and recent activity use that model instead,
-  on your OpenCode subscription, so chatter and dispatching work never spend your coding model. The section is `[chat]`; the
-  older name `[ollama]` still works (give only one of them). Ollama stays the default, and neither is a fallback for the other.
-  - It uses OpenCode's stateless text generation: one call with the configured model, **no session**, so it can't
-    inherit the model you picked with `/model` for coding, has no tools, files or project instructions of its own, and
-    shows up in no session list. The bridge keeps its own tool loop: the model asks for a tool with a `TOOL_CALL` line,
-    and the bridge runs it exactly as for Ollama (read-only tools, or a card that waits for your tap).
+- **A bigger model through Claude Code (`backend = "claude_code"`).** A 4B local model is weak at project context and
+  tools. Set `backend = "claude_code"` and `model = "claude-agent/haiku"` (or another `claude-agent` model) and the
+  same chat, tools, confirmation cards and recent activity use that model instead, on your Claude plan, so chatter and
+  dispatching work never spend your coding model. The section is `[chat]`; the older name `[ollama]` still works
+  (give only one of them), and so does the older backend name `opencode`. Ollama stays the default, and neither is a
+  fallback for the other.
+  - It uses a stateless `claude -p` call with the configured model: **no session**, no tools, so it can't inherit the
+    model you picked with `/model` for coding, has no tools, files or project instructions of its own, and shows up in
+    no session list. The bridge keeps its own tool loop: the model asks for a tool with a `TOOL_CALL` line, and the
+    bridge runs it exactly as for Ollama (read-only tools, or a card that waits for your tap).
   - **Privacy:** unlike Ollama, what you write to the chat model, and for the owner the project context the bridge adds
-    (commit and PR titles, session titles, overview), goes to that model's provider. Don't enable it if that isn't
-    acceptable.
-  - `max_reply_tokens` has no effect with this backend (OpenCode's text generation has no output limit setting, so
-    the provider's default applies; the bridge still cuts an answer to 8000 characters). The provider must be defined
-    in OpenCode's global configuration, not only in one project's `opencode.json`.
-  - With `for_admins = true` an admin's chat goes to the provider too, on your plan.
-  - If OpenCode is down or can't use the model you are told so; the message is not sent to a coding session or to
-    Ollama. `doctor` checks that OpenCode lists the model.
-- Settings: `backend` (`ollama`, or `opencode`), `url` (Ollama only, default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
+    (commit and PR titles, session titles, overview), goes to Anthropic. Don't enable it if that isn't acceptable.
+  - `max_reply_tokens` has no effect with this backend; the bridge still cuts an answer to 8000 characters.
+  - With `for_admins = true` an admin's chat goes to Anthropic too, on your plan.
+  - If Claude Code can't run or doesn't know the model you are told so; the message is not sent to a coding session or
+    to Ollama.
+- Settings: `backend` (`ollama`, or `claude_code`), `url` (Ollama only, default `http://127.0.0.1:11434`), `history_turns` (10), `timeout_secs` (120), `max_reply_tokens`
   (1024), `context_tokens` (8192), `system_prompt` (extra instructions), `for_admins` (false), `tools` (false).
 
 ## Silence alert
@@ -334,87 +335,53 @@ The quick way: run `opencode-telegram setup` (see [Setup](#setup)). The manual w
 mkdir -p ~/.config/opencode-telegram/credentials
 chmod 700 ~/.config/opencode-telegram/credentials
 cp examples/config.example.toml ~/.config/opencode-telegram/config.toml
-$EDITOR ~/.config/opencode-telegram/config.toml   # allowed_user_id, project_dir, url
+$EDITOR ~/.config/opencode-telegram/config.toml   # allowed_user_id, project_dir, claude_command
 ```
 
 ### Credentials
 
-The bot token and the OpenCode password never go in the config file or the repository. The bridge looks for each,
-in this order:
+The bot token never goes in the config file or the repository. The bridge looks for it in this order:
 
-1. A systemd credential (`telegram-bot-token`, `opencode-password`) in `$CREDENTIALS_DIRECTORY`.
-2. An environment variable: `OPENCODE_TELEGRAM_BOT_TOKEN`, `OPENCODE_PASSWORD`.
-3. A file named by `telegram.token_file` / `opencode.password_file` in the config.
+1. A systemd credential (`telegram-bot-token`) in `$CREDENTIALS_DIRECTORY`.
+2. The environment variable `OPENCODE_TELEGRAM_BOT_TOKEN`.
+3. A file named by `telegram.token_file` in the config (or `credentials/telegram-bot-token` next to the config).
 
-OpenCode V2 (checked against v2.4.6) never runs without a password. The background service generates one the first
-time it starts and saves it in its own config, so you can't have chosen one. Read it with:
-
-```sh
-opencode service get password
-```
-
-To pick your own instead, run `opencode service set password 'YOUR-PASSWORD'` and `opencode service restart`.
-(If you run `opencode serve` in a terminal rather than as the service, it uses `$OPENCODE_PASSWORD` or prints a
-random `server password …` line at startup.) The username is always `opencode`.
-
-Create the credential files with:
+Claude Code keeps its own login (run `claude` once and sign in); the bridge never sees it. Create the token file with:
 
 ```sh
 umask 077
 printf '%s' 'BOT-TOKEN-HERE' > ~/.config/opencode-telegram/credentials/telegram-bot-token
-printf '%s' 'OPENCODE-PASSWORD-HERE' > ~/.config/opencode-telegram/credentials/opencode-password
 ```
 
-Error messages and logs never print either value.
+Error messages and logs never print it.
 
 ## Run
 
 ```sh
 opencode-telegram doctor  # check everything the bridge needs and say how to fix what is wrong
-opencode-telegram check   # verify config, bot token, OpenCode connection and agent, then exit
+opencode-telegram check   # verify config, bot token and Claude Code, then exit
 opencode-telegram run     # run in the foreground
-opencode-telegram watch   # live read-only dashboard (see below)
 ```
 
 At startup the bridge checks the bot token (`getMe`), refuses to start if the bot already delivers updates to a
-webhook (long polling cannot run beside it), checks OpenCode auth and the configured agent (`GET /api/agent` in the
-project directory), and creates or reloads its session. On the very first start it skips Telegram messages that were
+webhook (long polling cannot run beside it), starts Claude Code (`claude --version` must work), and creates or reloads its session. On the very first start it skips Telegram messages that were
 sent before the bridge existed.
 
 ### Setup
 
 `opencode-telegram setup` is the guided first run. It asks for your bot token (create the bot with @BotFather's
 `/newbot`; the token is checked with Telegram), your Telegram user ID (send the bot a message after setup asks; messages already waiting are ignored, and you must confirm the name it shows, or
-type it), the project folder, and the OpenCode address. It reads the OpenCode password itself
-(`opencode service get password`), writes `config.toml` and the two credential files next to it (folder `0700`, files
+type it), the project folder, and finds `claude` on PATH (written to the config as a full path). It writes `config.toml` and the token file next to it (folder `0700`, files
 `0600`), offers to install and start the systemd user service, and ends by running `doctor`. It won't replace existing
-files unless you add `--force`, and it never prints the token or the password. Use `--config PATH` for another location.
+files unless you add `--force`, and it never prints the token. Use `--config PATH` for another location.
 
 ### Doctor
 
 `opencode-telegram doctor` is the first thing to run when something doesn't work. It reports each item as `ok`, `warn`
 or `FAIL`, with a one-line fix: the config file, the bot token (`getMe`, and whether a webhook blocks long polling),
-credential files other users can read, the OpenCode service, password and agent, project folders, and the optional
-tools (`opencode`, `gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
+credential files other users can read, Claude Code (it runs, and has `--restricted`; a `claude` that only your shell's PATH finds is flagged, because a systemd service would not find it), project folders, and the optional
+tools (`gh`, `systemctl`). It changes nothing, never prints a credential, and exits with an error if
 anything failed. Unlike `check` it keeps going after the first problem, so you see all of them at once.
-
-### Watch dashboard
-
-```sh
-opencode-telegram watch   # needs no bot token; finds the OpenCode password itself (credential, env, or `opencode service get password`), never printing it
-opencode-telegram watch --once   # print one plain-text snapshot and exit
-```
-
-`watch` is a live terminal view (refreshes every 3 seconds; `r` refreshes now, `q` or Esc quits) of: each person's
-project, `/model`, `/effort` and queued and active prompts; the turns running now; the bridge's sessions with mode
-(`plan` or `build`), model and whether they are running; and recent failed prompts with their errors.
-
-It is strictly read-only. It opens the SQLite queue with `SQLITE_OPEN_READ_ONLY`, calls only `GET` endpoints on
-OpenCode, and never sends a prompt or changes a mode, model or session. It needs the OpenCode password (from the
-environment, as above, or `password_file` in the config) but not the bot token, and never shows either: message
-text is cut to a 40-character one-line preview, and the token and password are scrubbed from everything it prints.
-Run it as the same user as the bridge so it finds the same database. The data lives in `src/snapshot.rs`, apart
-from the screen code in `src/watch.rs`.
 
 ### Run as a user service
 
@@ -428,61 +395,49 @@ journalctl --user -u opencode-telegram -f
 A user service stops when you log out and doesn't start at boot unless you run `loginctl enable-linger $USER` once.
 
 The unit passes the credential files with `LoadCredential=`. If your systemd is too old to support credentials in
-user services, remove those two lines and set `token_file` / `password_file` in the config instead.
+user services, remove that line and set `token_file` in the config instead.
 
-## How it uses OpenCode
+## How the bridge talks to Claude Code
 
-Endpoints from the OpenCode V2 API ([docs](https://opencode.ai/docs/build/api),
-[schema](https://opencode.ai/docs/openapi.json)), all with Basic auth (user `opencode`):
+Inside the bridge process, a loopback-only HTTP service (random port, random password per start, never written down)
+answers the subset of the OpenCode V2 HTTP API the bridge uses (the bridge's internal protocol kept from earlier
+versions) and runs `claude -p` for each prompt (`src/claude_code.rs`). The same calls drive everything: a session is
+created with a client-chosen `ses_…` ID, a prompt is posted with a stable `msg_…` ID and `delivery: "queue"` (resending
+the same ID is a no-op), the turn's end is read from the session's messages, `/stop` interrupts (SIGTERM first), `/btw`
+runs a stateless generation, and photos and files go in the prompt as `data:` URLs.
 
-| Purpose | Call |
-| --- | --- |
-| Startup check | `GET /api/agent?location[directory]=…` |
-| Session | `POST /api/session` with a client-chosen `ses_…` ID, `location.directory`, `agent` and `permissions`; `GET /api/session/{id}` on restart |
-| Prompt | `POST /api/session/{id}/prompt` with a stable `msg_…` ID and `delivery: "queue"` (resending the same ID is a no-op) |
-| Turn end | `POST /api/experimental/session/{id}/wait`, `GET /api/session/active`, then the `idle` message after the prompt in `GET /api/session/{id}/message` |
-| Reconcile after restart | `GET /api/session/{id}/message/{msgID}` before resubmitting |
-| `/stop` | `POST /api/session/{id}/interrupt` |
-| `/btw` | `POST /api/session/{id}/generate` |
-| Photos and files | Telegram `getFile` and the file download, then `files: [{uri: "data:…;base64,…", name}]` in the prompt |
-
-The session starts with the `plan` agent (OpenCode's read-only agent) plus session rules that deny everything
-(`* * deny`) and then allow only `read` (not `.env` files), `grep`, `glob` and `todowrite`. That also blocks session
-search, automations, subagents, worktrees and web tools, which OpenCode would otherwise allow. `/mode` replaces these
-rules (see [Build mode](#build-mode)) and uses `POST /api/session/{id}/agent` and `PATCH /api/session/{id}`. The
-bridge checks a session's rules before each prompt, so sessions made by an older version are fixed on their next
-prompt, and any mismatch between a session's agent and its rules is resolved to plan. They are hard denies because
-nobody can answer a permission prompt from
-Telegram.
+A session starts with the `plan` agent plus session rules that deny everything (`* * deny`) and then allow only `read`
+(not `.env` files), `grep`, `glob` and `todowrite`. The service turns the rules into Claude Code flags (`--tools`,
+`dontAsk`, deny patterns, `--restricted`) and never makes them looser. `/mode` replaces these rules (see
+[Build mode](#build-mode)). The bridge checks a session's rules before each prompt, so sessions made by an older
+version are fixed on their next prompt, and any mismatch between a session's agent and its rules is resolved to plan.
+They are hard denies because nobody can answer a permission prompt from Telegram.
 
 ## Build mode
 
-`/mode build` switches a session to OpenCode's `build` agent, after a confirmation tap, and `/mode plan` switches it
+`/mode build` switches a session to Claude Code's `build` agent, after a confirmation tap, and `/mode plan` switches it
 back. New sessions (`/new`, `/spawn`, first start) start in plan unless you configured otherwise (below). A switch is
 refused while the session is running a turn. Sent as a reply to one of the bot's answers, `/mode` switches that
 answer's session instead of the current one. When a plan-mode answer says to "switch to a build agent", the bot adds
 a hint to reply `/mode` to it (only for people who may use it).
 
-The bridge's plan sessions carry session rules that deny `edit` and `shell`, and OpenCode applies a session's rules
+The bridge's plan sessions carry session rules that deny `edit` and `shell`, and Claude Code applies a session's rules
 after its agent's, so switching only the agent would leave build unable to build. `/mode` therefore also replaces
 the session's rules, in the order that never leaves the session more permissive than either end, and the bridge
 re-checks them before every prompt. What the rules allow depends on the person:
 
 | Who | Setting | Build mode allows |
 | --- | --- | --- |
-| Owner | always | File edits and shell commands. `external_directory` and `question` stay denied. Shell commands run as the OpenCode service's user, so OpenCode's path check cannot confine them to the project folder. |
-| Admin | `build = "edits"` | File edits inside their project folder, except dot files and folders (`.git`, `.opencode`, `.claude`, `.agents`, …) and `opencode.json[c]`, which OpenCode loads as config or which run on your next git command. No shell. `external_directory` denied. |
+| Owner | always | File edits and shell commands. `external_directory` and `question` stay denied. Shell commands run as the Claude Code service's user, so Claude Code's path check cannot confine them to the project folder. |
+| Admin | `build = "edits"` | File edits inside their project folder, except dot files and folders (`.git`, `.opencode`, `.claude`, `.agents`, …) and `opencode.json[c]`, which Claude Code loads as config or which run on your next git command. No shell. `external_directory` denied. |
 | Admin | `build = "full"` | Same as the owner. Only for someone you'd give a shell on your machine. |
 | Admin | not set (default) | No build mode. |
 
 Build rules, like plan rules, deny everything and allow back only what is needed, so subagents, session search,
 automations and web tools stay off in build too.
 
-Things to know before enabling edits for an admin: **turn OpenCode's formatter off in their project** by putting
-`{"formatter": false}` in that project's `opencode.json` (the bridge's edit-only rules keep them from changing that
-file). Otherwise an admin who can write a `package.json` and a `prettier.config.mjs` can make OpenCode install and run
-prettier, which executes that config as your user. Beyond that, they can still change project files that you or your agents later
-trust, such as `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
+Things to know before enabling edits for an admin: they can change project files that you or your agents later
+trust, such as `CLAUDE.md`, `AGENTS.md`, build scripts or `package.json`; review their changes before you run anything from that
 folder. Keep admin projects separate from anything that holds secrets. In a shared group, build-mode answers are
 visible to everyone there.
 
@@ -521,6 +476,6 @@ the service template and the example config are committed.
 ## Development
 
 ```sh
-cargo test     # unit tests plus end-to-end tests against mocked Telegram and OpenCode servers
+cargo test     # unit tests plus end-to-end tests against a mocked Telegram server and a mock of the internal service
 cargo clippy --all-targets
 ```

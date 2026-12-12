@@ -1,5 +1,5 @@
 //! The data behind `/dashboard` (and any other read-only view, such as a terminal one): what each session
-//! is doing, the queue, and recent errors, for one viewer. It reads only the bridge's own store and OpenCode's
+//! is doing, the queue, and recent errors, for one viewer. It reads only the bridge's own store and Claude Code's
 //! session API, takes the viewer as an argument and filters everything by it, so the same rules apply to
 //! every front end: the owner sees everyone, an admin sees only their own sessions, queue and errors.
 //!

@@ -1,7 +1,7 @@
 //! The persistent prompt queue (SQLite).
 //!
 //! Every prompt is written here before the user gets an acknowledgement, so a
-//! crash or restart never loses one. Each row carries the OpenCode message ID it
+//! crash or restart never loses one. Each row carries the Claude Code message ID it
 //! will be (or was) submitted with, which makes resubmission idempotent.
 
 use std::path::Path;
@@ -99,12 +99,12 @@ pub struct Prompt {
     pub chat_id: i64,
     pub tg_message_id: i64,
     pub text: String,
-    /// The OpenCode message ID used for submission (`msg_...`).
+    /// The Claude Code message ID used for submission (`msg_...`).
     pub oc_message_id: String,
     /// The session the prompt belongs to. Set when it is queued; only rows from older versions lack it.
     pub session_id: Option<String>,
     pub state: State,
-    /// True once OpenCode accepted the prompt.
+    /// True once Claude Code accepted the prompt.
     pub submitted: bool,
     /// Who sent it. Rows from versions before multiple users have none, meaning the owner.
     pub user_id: Option<i64>,
@@ -765,29 +765,6 @@ impl Store {
                 row_to_prompt,
             )
             .optional()
-        })
-    }
-
-    /// The newest prompts of `session` that ran to an end (done or failed), newest first.
-    pub fn finished_in(&self, session: &str, limit: usize) -> Result<Vec<Prompt>> {
-        self.with(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM prompts WHERE state IN ('done','failed') AND session_id = ?1
-                 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            stmt.query_map(params![session, limit as i64], row_to_prompt)?.collect()
-        })
-    }
-
-    /// How many prompts of other sessions were queued, started or finished at or after `since_ms`.
-    pub fn other_prompts_since(&self, session: &str, since_ms: i64) -> Result<usize> {
-        self.with(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM prompts WHERE session_id IS NOT NULL AND session_id != ?1 AND updated_at >= ?2",
-                params![session, since_ms],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|n| n as usize)
         })
     }
 

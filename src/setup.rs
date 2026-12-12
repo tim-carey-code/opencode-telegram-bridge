@@ -1,7 +1,7 @@
 //! `opencode-telegram setup`: the guided first run. It asks for the bot token (checked with Telegram),
 //! the owner's Telegram ID (which it can detect from a message to the bot), the project folder and the
-//! OpenCode address, finds the OpenCode password itself, and writes `config.toml` and the two credential
-//! files with owner-only permissions. It can then install the user service, and it ends by running `doctor`.
+//! Claude Code command (found on PATH and written as a full path, because a systemd service has a shorter PATH),
+//! and writes `config.toml` and the bot-token file with owner-only permissions. It can then install the user service, and it ends by running `doctor`.
 //! It never prints a credential and never overwrites existing files unless `--force` is given.
 
 use std::io::{BufRead, Write};
@@ -14,7 +14,6 @@ use crate::config::{CredentialSource, Secret};
 use crate::{doctor, telegram};
 
 const UNIT: &str = include_str!("../contrib/systemd/opencode-telegram.service");
-const DEFAULT_OPENCODE_URL: &str = "http://127.0.0.1:49374";
 
 pub struct Options {
     pub config_path: PathBuf,
@@ -27,8 +26,6 @@ pub struct Options {
     pub detect_secs: u64,
     /// The path of this program, for the service's `ExecStart`.
     pub exe: PathBuf,
-    /// Finds the OpenCode password when it is not in the environment (`opencode service get password`).
-    pub password_finder: fn() -> Option<Secret>,
 }
 
 struct Io<'a> {
@@ -79,6 +76,15 @@ impl Io<'_> {
     }
 }
 
+/// `claude` on this process's PATH, as a full path (a systemd service does not have the shell's PATH).
+fn find_claude(env: &dyn CredentialSource) -> Option<PathBuf> {
+    let path = env.env("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join("claude"))
+        .find(|p| p.is_file())
+        .filter(|p| !p.to_string_lossy().contains(['"', '\\', '\n']))
+}
+
 /// Hide or show typing on the terminal (best effort; a failure only means the token is echoed).
 fn stty(arg: &str) {
     let _ = std::process::Command::new("stty").arg(arg).status();
@@ -90,10 +96,10 @@ fn toml_str(s: &str) -> String {
 
 pub struct Answers {
     pub user_id: i64,
-    pub url: String,
+    /// The Claude Code command: a full path when it was found on PATH.
+    pub claude_command: String,
     pub project_dir: PathBuf,
     pub token_file: PathBuf,
-    pub password_file: PathBuf,
     /// Only when it isn't Telegram's own address (tests).
     pub api_base: Option<String>,
 }
@@ -105,10 +111,7 @@ pub fn render_config(a: &Answers) -> String {
          allowed_user_id = {}\n\
          token_file = {}\n{}\n\
          [opencode]\n\
-         # Setup is for an OpenCode service; delete this line to use Claude Code instead (the default).\n\
-         backend = \"opencode\"\n\
-         url = {}\n\
-         password_file = {}\n\
+         claude_command = {}\n\
          project_dir = {}\n",
         a.user_id,
         toml_str(&a.token_file.to_string_lossy()),
@@ -116,8 +119,7 @@ pub fn render_config(a: &Answers) -> String {
             .as_ref()
             .map(|b| format!("api_base = {}\n", toml_str(b)))
             .unwrap_or_default(),
-        toml_str(&a.url),
-        toml_str(&a.password_file.to_string_lossy()),
+        toml_str(&a.claude_command),
         toml_str(&a.project_dir.to_string_lossy()),
     )
 }
@@ -243,12 +245,7 @@ pub async fn run(
         .unwrap_or_else(|| PathBuf::from("."));
     let cred_dir = config_dir.join("credentials");
     let token_file = cred_dir.join("telegram-bot-token");
-    let password_file = cred_dir.join("opencode-password");
-    if !opts.force
-        && [&opts.config_path, &token_file, &password_file]
-            .iter()
-            .any(|p| p.exists())
-    {
+    if !opts.force && [&opts.config_path, &token_file].iter().any(|p| p.exists()) {
         bail!(
             "{} or its credential files already exist. Run `opencode-telegram doctor` to check them, edit them by hand, \
              or run setup again with --force to replace them",
@@ -317,7 +314,7 @@ pub async fn run(
         }
     };
 
-    io.say("\nStep 3: the project folder OpenCode will work in (the bot starts read-only, so it can only read it).");
+    io.say("\nStep 3: the project folder Claude Code will work in (the bot starts read-only, so it can only read it).");
     let cwd = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
     let project_dir = loop {
         let typed = io.ask("Project folder", cwd.as_deref(), false)?;
@@ -331,37 +328,31 @@ pub async fn run(
         }
     };
 
-    io.say("\nStep 4: OpenCode. Start its service first (opencode.ai); setup reads its password for you.");
-    let url = io.ask("OpenCode address", Some(DEFAULT_OPENCODE_URL), false)?;
-    let password = match env.env("OPENCODE_PASSWORD").filter(|p| !p.trim().is_empty()) {
-        Some(p) => Some(p.trim().to_string()),
-        None => (opts.password_finder)().map(|s| s.expose().to_string()),
-    };
-    let password = match password {
+    io.say("\nStep 4: Claude Code. Install it and log in once by running `claude` yourself (code.claude.com).");
+    let found = find_claude(env);
+    let claude_command = match &found {
         Some(p) => {
-            io.say("Found the OpenCode password (not shown).");
-            p
+            io.say(&format!(
+                "Found it at {} (written to the config as a full path).",
+                p.display()
+            ));
+            p.to_string_lossy().into_owned()
         }
         None => {
-            io.say("Couldn't read it automatically. Run `opencode service get password` and paste the result.");
-            io.ask("OpenCode password", None, true)?
+            io.say("Couldn't find `claude` on PATH. Give its full path (or leave it and fix the config later).");
+            io.ask("Claude Code command", Some("claude"), false)?
         }
     };
-    if password.is_empty() {
-        bail!("an OpenCode password is needed (`opencode service get password`)");
-    }
 
     make_private_dir(&cred_dir)?;
     write_private(&token_file, &token, opts.force)?;
-    write_private(&password_file, &password, opts.force)?;
     let api_base = (opts.api_base != crate::config::default_api_base()).then(|| opts.api_base.clone());
     let answers = Answers {
         api_base,
         user_id,
-        url,
+        claude_command,
         project_dir,
         token_file,
-        password_file,
     };
     write_private(&opts.config_path, &render_config(&answers), opts.force)?;
     io.say(&format!(
@@ -441,8 +432,22 @@ mod tests {
         }
     }
 
-    fn no_password() -> Option<Secret> {
-        None
+    /// A stand-in `claude` in its own folder; returns the folder (put on PATH) and the program's full path.
+    fn fake_claude(dir: &Path) -> (PathBuf, PathBuf) {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            "#!/bin/sh\ncase \"$1\" in --version) echo '9.9.9';; --help) echo '  --restricted';; esac\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (bin, claude)
     }
 
     fn body(v: serde_json::Value) -> ResponseTemplate {
@@ -457,7 +462,6 @@ mod tests {
             api_base,
             detect_secs: 2,
             exe: PathBuf::from("/usr/local/bin/opencode-telegram"),
-            password_finder: no_password,
         }
     }
 
@@ -479,9 +483,8 @@ mod tests {
         }
     }
 
-    async fn servers(backlog: serde_json::Value, later: serde_json::Value) -> (MockServer, MockServer) {
+    async fn servers(backlog: serde_json::Value, later: serde_json::Value) -> MockServer {
         let tg = MockServer::start().await;
-        let oc = MockServer::start().await;
         Mock::given(url_path("/bot123:tok/getMe"))
             .respond_with(body(json!({"id": 1, "is_bot": true, "username": "my_bot"})))
             .mount(&tg)
@@ -498,11 +501,7 @@ mod tests {
             })
             .mount(&tg)
             .await;
-        Mock::given(url_path("/api/agent"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "plan"}]})))
-            .mount(&oc)
-            .await;
-        (tg, oc)
+        tg
     }
 
     #[tokio::test]
@@ -516,27 +515,29 @@ mod tests {
         let update = json!([{"update_id": 9, "message": {"message_id": 1,
             "from": {"id": 4242, "is_bot": false, "first_name": "Ada", "username": "ada"},
             "chat": {"id": 4242, "type": "private"}, "text": "hi"}}]);
-        let (tg, oc) = servers(stranger, update).await;
+        let tg = servers(stranger, update).await;
+        let (bin, claude) = fake_claude(dir.path());
         let o = opts(dir.path(), tg.uri());
         let env = Env(vec![
-            ("PATH", String::new()),
-            ("OPENCODE_PASSWORD", "very-secret-pw".into()),
+            ("PATH", bin.to_string_lossy().into()),
             ("HOME", dir.path().to_string_lossy().into()),
         ]);
-        // token, Enter to detect the ID, confirmation, the project folder, the OpenCode address
-        let script = format!("123:tok\n\ny\n{}\n{}\n", proj.display(), oc.uri());
+        // token, Enter to detect the ID, confirmation, the project folder (Claude Code is found on PATH)
+        let script = format!("123:tok\n\ny\n{}\n", proj.display());
         let mut out = Vec::new();
         run(o, &env, &mut script.as_bytes(), &mut out).await.unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Ada (@ada), Telegram user ID 4242"), "{text}");
         assert!(!text.contains("666"), "{text}");
         assert!(text.contains("All set."), "{text}");
-        assert!(!text.contains("123:tok") && !text.contains("very-secret-pw"), "{text}");
+        assert!(!text.contains("123:tok"), "{text}");
 
         let cfg = dir.path().join("cfg/config.toml");
         let parsed = crate::config::Config::load(&cfg, &env).unwrap();
         assert_eq!(parsed.telegram.allowed_user_id, 4242);
         assert_eq!(parsed.opencode.project_dir, std::fs::canonicalize(&proj).unwrap());
+        // Written as a full path, so a service with a shorter PATH still finds it.
+        assert_eq!(parsed.opencode.claude_command, claude.to_string_lossy());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("cfg/credentials/telegram-bot-token")).unwrap(),
             "123:tok"
@@ -547,7 +548,6 @@ mod tests {
             let mode = |p: &str| std::fs::metadata(dir.path().join(p)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode("cfg/credentials"), 0o700);
             assert_eq!(mode("cfg/credentials/telegram-bot-token"), 0o600);
-            assert_eq!(mode("cfg/credentials/opencode-password"), 0o600);
             assert_eq!(mode("cfg/config.toml"), 0o600);
         }
     }
@@ -560,14 +560,14 @@ mod tests {
         let update = json!([{"update_id": 9, "message": {"message_id": 1,
             "from": {"id": 666, "is_bot": false, "first_name": "Mallory"},
             "chat": {"id": 666, "type": "private"}, "text": "hi"}}]);
-        let (tg, oc) = servers(json!([]), update).await;
+        let tg = servers(json!([]), update).await;
+        let (bin, _claude) = fake_claude(dir.path());
         let env = Env(vec![
-            ("PATH", String::new()),
-            ("OPENCODE_PASSWORD", "pw".into()),
+            ("PATH", bin.to_string_lossy().into()),
             ("HOME", dir.path().to_string_lossy().into()),
         ]);
         // Detect, answer "n", then type the real ID.
-        let script = format!("123:tok\n\nn\n4242\n{}\n{}\n", proj.display(), oc.uri());
+        let script = format!("123:tok\n\nn\n4242\n{}\n", proj.display());
         let mut out = Vec::new();
         run(opts(dir.path(), tg.uri()), &env, &mut script.as_bytes(), &mut out)
             .await
@@ -621,7 +621,7 @@ mod tests {
         .unwrap();
         assert!(unit.contains("ExecStart=/opt/bin/opencode-telegram run --config /h/c/config.toml\n"));
         assert!(unit.contains("LoadCredential=telegram-bot-token:/h/c/credentials/telegram-bot-token\n"));
-        assert!(unit.contains("LoadCredential=opencode-password:/h/c/credentials/opencode-password\n"));
+        assert!(!unit.contains("opencode-password"));
         assert!(unit.contains("StateDirectory=opencode-telegram"));
         assert!(render_unit(Path::new("/a b/x"), Path::new("/c"), Path::new("/d")).is_none());
     }
@@ -630,10 +630,9 @@ mod tests {
     fn a_path_with_quotes_is_escaped_in_the_config() {
         let a = Answers {
             user_id: 5,
-            url: "http://127.0.0.1:1".into(),
+            claude_command: "/x/claude".into(),
             project_dir: PathBuf::from("/p/\"q\""),
             token_file: PathBuf::from("/t"),
-            password_file: PathBuf::from("/w"),
             api_base: None,
         };
         let text = render_config(&a);

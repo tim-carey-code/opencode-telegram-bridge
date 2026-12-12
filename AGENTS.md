@@ -5,20 +5,20 @@ Guidance for AI coding agents (and humans) working on this repository.
 ## What this is
 
 A single Rust binary, `opencode-telegram`, that lets one Telegram user (the owner, plus any admins they list) send
-prompts to a local OpenCode V2 service. It is public, MIT-licensed software that anyone runs on their own machine with
-their own bot token, OpenCode and model plans: keep the code and examples free of any one person's paths, IDs, bot
+prompts to Claude Code (the `claude` CLI). It is public, MIT-licensed software that anyone runs on their own machine with
+their own bot token and Claude login: keep the code and examples free of any one person's paths, IDs, bot
 names or providers. See README.md for the user-facing behaviour and setup.
 
 ## Commands
 
 ```sh
 cargo build                     # debug build
-cargo test                      # unit + end-to-end tests (mock Telegram and OpenCode servers; no network)
+cargo test                      # unit + end-to-end tests (mock Telegram server and a mock of the internal service; no network)
 cargo clippy --all-targets      # must report no warnings
 cargo fmt                       # rustfmt.toml sets max_width = 120
 ```
 
-Run all four before committing. Tests need no credentials and no running OpenCode.
+Run all four before committing. Tests need no credentials and no `claude` login.
 
 ## Layout
 
@@ -30,10 +30,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
 | `src/store.rs` | SQLite queue (prompts bound to sessions), reply routing, key-value state (session, offset, /model, /effort, project) |
 | `src/ollama.rs` | Local Ollama client (`/api/chat`, `/api/tags`), the chat system prompts (`Host`), history trimming |
-| `src/chat_model.rs` | The chat model behind plain messages: Ollama, or a model OpenCode serves by stateless text generation (`[chat] backend`) |
-| `src/chat_prompt.rs` | For the OpenCode backend: the conversation and tools as one prompt (nonce-marked sections) and the `TOOL_CALL` lines read back |
-| `src/claude_code.rs` | Default coding backend (`[opencode] backend = "claude_code"`): a loopback service speaking the OpenCode V2 subset the bridge uses, running `claude -p` per prompt; `fence` translates the session's permission rules into `claude` flags (never looser) |
-| `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
+| `src/chat_model.rs` | The chat model behind plain messages: Ollama, or a model Claude Code serves by stateless text generation (`[chat] backend`) |
+| `src/chat_prompt.rs` | For the Claude Code chat backend: the conversation and tools as one prompt (nonce-marked sections) and the `TOOL_CALL` lines read back |
+| `src/claude_code.rs` | The only coding backend: a loopback service (started by `main`) speaking the OpenCode V2 HTTP subset the bridge uses as its internal protocol, running `claude -p` per prompt; `fence` translates the session's permission rules into `claude` flags (never looser) |
+| `src/opencode.rs` | HTTP client for that internal service (OpenCode V2 shape, kept so the bridge code did not change) and turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
 | `src/bridge.rs` | Startup checks, update handler, parallel queue worker, /btw /status /stop /new /spawn |
@@ -45,7 +45,6 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/close.rs` | Closing a session from the /sessions card (interrupt, drop queued prompts, archive) |
 | `src/bridge/mode.rs` | /mode plan and build, `reconcile_mode`, the plan-to-build hint |
 | `src/schedule.rs` | Parsing `/schedule` arguments and next-run maths (UTC) |
-| `src/bridge/undo.rs` | `/undo`: lists the last turn's changed files, then (after a tap) reverts them through OpenCode's revert endpoints |
 | `src/bridge/digest.rs` | Morning digest to the owner (`[digest] time`), sent from the worker loop, once per day |
 | `src/usage.rs` | Adds up tokens and cost per person and model from message rows, and renders `/usage` |
 | `src/bridge/usage.rs` | `/usage`: fetches assistant messages of the viewer's sessions (owner: all; admin: own only) |
@@ -61,8 +60,6 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/bridge/registry.rs` | The command table (`SPECS`, `ALIASES`): names, aliases, group, owner-only, menu, off-loop, caption rule, help text, from which the "/" menus, `/help`, `parse_command`, the owner gate and the off-loop list are all derived; also the routing table `/help` shows (`routes`) |
 | `src/bridge/commands.rs` | /queue /cancel /retry /sessions /model /models /effort /compact /project |
 | `src/e2e_tests.rs` | End-to-end tests with `wiremock` (`src/e2e_tests/media.rs`: photos and files) |
-| `src/snapshot.rs` | Read-only data for `watch` (queue DB opened read-only, OpenCode GETs only, trimmed previews, secrets scrubbed) |
-| `src/watch.rs` | `watch` ratatui dashboard; never writes or sends anything |
 | `contrib/systemd/` | User service template |
 | `contrib/release/package.sh` | Packs a release build into a tarball with its checksum (used by `.github/workflows/release.yml`) |
 | `.github/workflows/` | `ci.yml` (fmt, clippy `-D warnings`, test: the required check is named "Build and test") and `release.yml` (a `v*` tag builds x86_64 and aarch64 Linux and publishes a release; read-only token except the publish job) |
@@ -74,7 +71,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   queued. Never acknowledge first. Every prompt enters the queue through `Bridge::queue_prompt` (plain text, `/ask`,
   files, `/spawn`, issues, chat cards, dispatch, schedules, `/retry`); a test fails if any other bridge code calls the
   store's enqueue. A spawned session's ID comes from `spawn_session_id(update_id)`.
-- **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and OpenCode treats
+- **Idempotent submission.** Each prompt has a stable `msg_…` ID stored with it, and the service treats
   a repeated ID as the same message. After a restart, check `GET /api/session/{id}/message/{msgID}`
   before resubmitting. Don't generate a new ID for an existing prompt.
 - **Save the answer before sending it.** When a turn ends, its final text is stored under the prompt
@@ -88,16 +85,16 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   must stay deterministic.
 - **One turn per session at a time.** Each prompt is bound to a session when it is queued. The worker
   runs at most one prompt per session, in arrival order, and at most `opencode.max_parallel` sessions at
-  once. It submits with `delivery: "queue"` (OpenCode's default `steer` would inject into a running turn)
+  once. It submits with `delivery: "queue"` (Claude Code's default `steer` would inject into a running turn)
   and finishes a prompt only when an `idle` message follows it.
 - **The chat model is tool-less and never a fallback.** (The section is `[chat]`; the older name `[ollama]` is still accepted, never both.) With `[chat]` enabled, a plain message (no command, not a
   reply to a session's answer) goes to the local model instead of the queue (`dispatch`, `src/bridge/chat.rs`); everything
-  for OpenCode is explicit (`/ask`, `/code`, other commands, replies to session answers, media). A request holds only the
-  system prompt, that person's own history for that chat and the new message: no tools, no files, nothing from OpenCode,
+  for Claude Code is explicit (`/ask`, `/code`, other commands, replies to session answers, media). A request holds only the
+  system prompt, that person's own history for that chat and the new message: no tools, no files, nothing from Claude Code,
   sessions or projects, and history is in memory only (keyed by person and chat, cleared by `/new`). If Ollama fails, say so
-  and stop: never send the message to OpenCode instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
-  plain-to-OpenCode unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
-  **Backends.** `[chat] backend` is `ollama` (default) or `opencode`; the config picks one and the other is never a fallback. The OpenCode
+  and stop: never send the message to Claude Code instead. `ollama.url` must be loopback (no proxy, no redirects). Every chat answer ends with a bridge-added label and is capped (body 1 MB, 8000 characters). Admins keep
+  plain-to-Claude Code unless the owner sets `for_admins`; then `/ask` is the one command they use (`admin_chat_help`). Don't route by guessing intent from the text.
+  **Backends.** `[chat] backend` is `ollama` (default) or `claude_code` (`opencode` is the older name); the config picks one and the other is never a fallback. The Claude Code
   backend calls `POST /api/experimental/generate/text` (`opencode::Client::generate_text`): stateless, no session, so it can't use a
   session's agent, rules or the stored `/model`, has no tools, files or instructions, and passes the configured model on every call. The
   bridge runs the tool loop itself from `TOOL_CALL` lines (`chat_prompt`); every call goes through the same `run_tool` as with Ollama,
@@ -154,7 +151,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **`/help` shows the routing.** `registry::routes` is the one place that says where a plain message, `/ask`, a photo, a
   reply and `/spawn` go, for this role and place (private chat or group, tied to a project or not, chat model on or off);
   change it with the routing rules, not separately. Admin versions name no owner-only command.
-- **"Send to OpenCode" is the owner's tap, never a fallback.** Under a chat answer in the owner's private chat, or in a group
+- **"Send to Claude Code" is the owner's tap, never a fallback.** Under a chat answer in the owner's private chat, or in a group
   tied to a project (`send_button_applies`), the bridge adds a button (`Card::SendToOpenCode`, `c:w:0`) holding the owner's
   own message text. The tap (owner only, once per button through `store.claim`, released if nothing was sent) calls
   `dispatch_plan`: a NEW plan session (plan agent and rules whatever `owner_starts_in_build` says), the message queued word
@@ -162,9 +159,9 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   admins, never for text over `MAX_TEXT` or with invisible characters, never anything the model wrote, and not when the model already proposed a confirm card for that message. The card stores the project (private chat) and the tap refuses, taking the button off, if the owner switched project since. It does not change
   the current session or project, so it may run off the poll loop. Do not widen it to build, to admins or to a model-chosen
   text or project.
-- **Replies say where they came from.** Queued acknowledgements (`ack_queued`: plain prompts, `/ask`, files, confirmed chat cards) and OpenCode answers carry `place_line`:
-  `📁 project · 🔨 build · 🧵 “title”`, read from OpenCode in one call with a 2 second cap; after a timeout no read is made for 30 seconds
-  (`place_slow_until`), so a hung OpenCode can't hold the poll loop per message, and the line is simply left out. Mode is what
+- **Replies say where they came from.** Queued acknowledgements (`ack_queued`: plain prompts, `/ask`, files, confirmed chat cards) and Claude Code answers carry `place_line`:
+  `📁 project · 🔨 build · 🧵 “title”`, read from Claude Code in one call with a 2 second cap; after a timeout no read is made for 30 seconds
+  (`place_slow_until`), so a hung Claude Code can't hold the poll loop per message, and the line is simply left out. Mode is what
   `reconcile_mode` would give (`would_build`: agent AND rules). Names only, never folders; titles and project names go through
   `commands::safe_text` (Markdown punctuation and control characters become spaces, invisible ones are written out) because a
   title comes from the first prompt, which can be an issue anyone filed. In a group the line has no title, and names the project only
@@ -174,7 +171,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   Telegram reply to one continues that session.
 - **Plan by default, build only by explicit choice.** Unless the person is configured as trusted (`start_in_build`), every new session uses the `plan` agent plus session rules
   that start with `* * deny` and allow back only `read` (not `.env` files), `grep`, `glob` and `todowrite`.
-  OpenCode v2.4.6 agents start from "allow everything", so a list of denies would leave session search (reads every
+  Agents start from "allow everything" (the protocol the bridge keeps from OpenCode v2.4.6), so a list of denies would leave session search (reads every
   project's sessions), automations, session moves, worktree creation, subagents and web tools open. Nobody can
   answer an `ask`, so nothing is left as `ask`. `read` is denied for `.env` files and other credential-looking names
   (`.npmrc`, `.netrc`, keys, `credentials*`, `hosts.yml`...); `grep` is still allowed on everything, and `Config::load`
@@ -210,17 +207,6 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   `reconcile_mode` always resets to plan and `/mode` refuses, whatever the owner's build level. A run is queued
   through the normal queue (so `max_parallel` and per-session order apply) with a stable negative `update_id`, so a
   crash between queuing and recording can't queue it twice. Don't give admins schedules without the owner's decision.
-- **`/undo` only when it is provably safe.** OpenCode's revert restores every file a turn's steps touched without looking at
-  the disk, so `src/bridge/undo.rs` records, when an owner's build turn ends (`record_turn`), the union of the steps'
-  `snapshot.files`, each file's SHA-256 and the session's newest message. `/undo` (owner, build session, not busy) only
-  proceeds if that message is still the newest, no other bridge prompt or any other OpenCode session in the folder was
-  active since the turn started, and every recorded file still hashes the same. The tap re-runs every check under the
-  session lock; an undone turn is marked so it is never offered twice. OpenCode's file paths are relative to the git work
-  tree's top (`github::top_of`), which can sit above the project folder, so files are hashed from that root; a path that
-  doesn't resolve inside the project folder means no undo. Edits by an editor or by a session in a parent or child folder
-  can't be seen, and the card says so. A turn whose files include a folder is never recorded (OpenCode removes a created
-  folder whole), and undo is refused while any other prompt is queued, any other OpenCode session is running or any OpenCode background job runs (`running_jobs`). The turn's
-  start time is stored (`turn_start:<id>`) so a restart doesn't move it; no git root means no record. A turn that edited a `.gitignore`, listed a file older than the turn, or was resumed after a restart is never recorded (files that merely stopped being ignored would look "created" and be deleted). Before reverting, the listed files are copied to `undo-backups/` next to the database (0700, 100 MB cap, kept a week). Don't loosen these checks.
 - **GitHub goes through `gh`, owner only.** The bridge never holds a GitHub token: `src/github.rs` runs the `gh` CLI that is
   logged in on the machine, with an argument list (no shell), inside the project folder. Anything read from GitHub
   (issue titles, bodies) is untrusted text written by others: it goes into a plan session, labelled as data.
@@ -248,7 +234,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   in `src/bridge.rs`.
 - **Admins are fenced in.** Per-user state goes through `Who::key` (the owner keeps the plain keys), prompts and
   replies carry `user_id`, and sessions carry `metadata.telegramUser`. An admin's sessions live only in their
-  project (a stored session that OpenCode no longer has is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
+  project (a stored session that Claude Code no longer has is replaced on their next message), they see only their own prompts, sessions and cards, their models come only from their `providers`
   (never an API-key provider unless the owner lists it), and `/project`, `/projects` and `/spawn` are owner-only (a `/projects` tap re-checks it). An admin's `/new` makes a
   session in their own project with their configured rules, exactly like their first one.
   Admins are expected to just chat: every admin prompt ends with `admin_note` (no commands to suggest, say plainly
@@ -282,36 +268,32 @@ Run all four before committing. Tests need no credentials and no running OpenCod
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
   downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name
   or Telegram's MIME type; only images (dimensions read from the header and capped), PDFs and UTF-8 text that
-  OpenCode won't sniff as media pass, within the size limits. One refused part (including a video or a command
+  Claude Code won't sniff as media pass, within the size limits. One refused part (including a video or a command
   caption in an album) refuses the whole message with a reason; refused album parts are stored as refusals for that.
   Only the parts a prompt was built from are marked done, so a late album part is never dropped. Files are stored as BLOBs in the SQLite database (never as files on disk, never
   under a sender-chosen name), and the database must stay outside every project folder (checked in
-  `Config::load`). They reach OpenCode only inline as `data:` URLs, never as `file:` URIs: OpenCode reads a `file:`
+  `Config::load`). They reach Claude Code only inline as `data:` URLs, never as `file:` URIs: Claude Code reads a `file:`
   attachment on the server with no permission check, so a `file:` URI would bypass the plan rules and the admin fence.
   A stored part is the persistence point for the Telegram update; the prompt, its files and the parts' end are
   written in one transaction before the acknowledgement.
-- **No secrets anywhere.** Never log, print, format into errors or commit the bot token or the
-  OpenCode password. The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
+- **No secrets anywhere.** Never log, print, format into errors or commit the bot token.
+  The token is part of Telegram URLs, so use `reqwest::Error::without_url()`.
   Keep `Secret`'s `Debug`/`Display` redacted.
 - **Never commit** `config.toml`, credential files, `*.sqlite3` or logs (see `.gitignore`).
 - **Workflows stay least-privilege.** Workflows default to `contents: read`, use no secrets, never use `pull_request_target`, and only the release job that publishes gets `contents: write`. Don't add self-hosted runners or secrets to workflows that run on pull requests.
-- **Loopback only.** `opencode.url` must be a loopback address, and the client bypasses proxies.
+- **Loopback only.** The internal service binds a loopback address with a random per-start password, and the client bypasses proxies. There is no configured URL or password.
 
-## Coding backends
+## Coding backend
 
-`[opencode] backend` is `claude_code` (default) or `opencode`; `main` starts `claude_code::start` and points the OpenCode client at it, so bridge code never branches on the backend. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered, and every run passes `--restricted` (the tool-wide allows say nothing about *where*: without it plan mode reads `~/.ssh` and an edits-level admin writes the bridge's config; `doctor` checks the installed `claude` has it). A stop sends SIGTERM first (Bash children outlive a SIGKILL). No `/undo` with Claude Code (revert endpoints answer 501, and no snapshots are recorded).
+Claude Code is the only coding backend (Claude Code support was removed; `opencode.backend = "opencode"`, `url`, `username` and `password_file` are refused with a message). `main` starts `claude_code::start` and points the bridge's HTTP client at it, so bridge code never knows which program runs. The `[opencode]` section name and `opencode::Client` keep their names for now. `claude_command` stays configurable so another Claude-Code-compatible harness can be used by pointing it at that program. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered, and every run passes `--restricted` (the tool-wide allows say nothing about *where*: without it plan mode reads `~/.ssh` and an edits-level admin writes the bridge's config; `doctor` checks the installed `claude` has it, and that a systemd service would find it). A stop sends SIGTERM first (Bash children outlive a SIGKILL). There is no `/undo` and no `watch`.
 
-## OpenCode API
+## Internal service API
 
-The target is OpenCode V2 (checked against v2.4.6). Verify endpoints against
-`packages/protocol/openapi.json` at the matching tag of the OpenCode repository, not against the
-npm `opencode-ai` 1.x SDK, which is the older V1 API. Auth is HTTP Basic with username `opencode`.
-The service always has a password (`opencode service get password`).
+The service in `claude_code.rs` implements the subset of the OpenCode V2 HTTP API (Basic auth, user `opencode`, random password per start) that `src/opencode.rs` calls. Add an endpoint there when the client needs one; nothing outside the process talks to it.
 
 ## Testing changes live
 
-Live checks need the owner's machine: the running OpenCode service plus the bot token and
-password, stored as systemd credentials (see README). They can't run in CI or a cloud sandbox.
+Live checks need the owner's machine: a logged-in `claude` plus the bot token, stored as a systemd credential (see README). They can't run in CI or a cloud sandbox.
 Mocked end-to-end tests in `src/e2e_tests.rs` are the substitute; add one for new behaviour.
 
 ## Issues to pull requests

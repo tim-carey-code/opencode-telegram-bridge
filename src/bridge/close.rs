@@ -1,5 +1,5 @@
 //! Closing a session from the `/sessions` card: stop its turn, drop its waiting prompts and archive it.
-//! Archiving hides it from lists but keeps its history, so it can still be opened in OpenCode itself.
+//! Archiving hides it from lists but keeps its history, so it can still be opened in Claude Code itself.
 
 use anyhow::{Context, Result};
 use tracing::{info, warn};
@@ -62,7 +62,7 @@ impl Bridge {
             n => format!(" Its {n} waiting prompts were dropped."),
         };
         Ok(format!(
-            "Closed {label}. It is archived, so its history is still in OpenCode.{waiting}"
+            "Closed {label}. It is archived, so its history is still in Claude Code.{waiting}"
         ))
     }
 }
