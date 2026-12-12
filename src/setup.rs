@@ -105,6 +105,8 @@ pub fn render_config(a: &Answers) -> String {
          allowed_user_id = {}\n\
          token_file = {}\n{}\n\
          [opencode]\n\
+         # Setup is for an OpenCode service; delete this line to use Claude Code instead (the default).\n\
+         backend = \"opencode\"\n\
          url = {}\n\
          password_file = {}\n\
          project_dir = {}\n",

@@ -32,6 +32,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 | `src/ollama.rs` | Local Ollama client (`/api/chat`, `/api/tags`), the chat system prompts (`Host`), history trimming |
 | `src/chat_model.rs` | The chat model behind plain messages: Ollama, or a model OpenCode serves by stateless text generation (`[chat] backend`) |
 | `src/chat_prompt.rs` | For the OpenCode backend: the conversation and tools as one prompt (nonce-marked sections) and the `TOOL_CALL` lines read back |
+| `src/claude_code.rs` | Default coding backend (`[opencode] backend = "claude_code"`): a loopback service speaking the OpenCode V2 subset the bridge uses, running `claude -p` per prompt; `fence` translates the session's permission rules into `claude` flags (never looser) |
 | `src/opencode.rs` | OpenCode V2 HTTP client and turn-end detection (`turn_result`) |
 | `src/telegram.rs` | Bot API client: long polling, sending, message splitting, command menu |
 | `src/markdown.rs` | Model Markdown to Telegram HTML, chunking, `:shortcode:` emoji |
@@ -295,6 +296,10 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 - **Never commit** `config.toml`, credential files, `*.sqlite3` or logs (see `.gitignore`).
 - **Workflows stay least-privilege.** Workflows default to `contents: read`, use no secrets, never use `pull_request_target`, and only the release job that publishes gets `contents: write`. Don't add self-hosted runners or secrets to workflows that run on pull requests.
 - **Loopback only.** `opencode.url` must be a loopback address, and the client bypasses proxies.
+
+## Coding backends
+
+`[opencode] backend` is `claude_code` (default) or `opencode`; `main` starts `claude_code::start` and points the OpenCode client at it, so bridge code never branches on the backend. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered. No `/undo` with Claude Code (revert endpoints answer 501, and no snapshots are recorded).
 
 ## OpenCode API
 

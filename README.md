@@ -16,6 +16,21 @@ starts read-only (plan mode), and you can run several sessions side by side.
 - Telegram's servers see every prompt and answer: bot chats are not end-to-end encrypted. Don't send what you
   would not put through a cloud service.
 
+
+## Coding backend: Claude Code or OpenCode
+
+`[opencode] backend` picks what runs the coding sessions. `"claude_code"` (the default) runs the `claude` CLI once per
+prompt (`claude -p --resume`, in the session's folder, one turn per session at a time) with your own Claude Code login;
+the bridge starts a small loopback-only service for it, so everything else in the bridge works unchanged. `"opencode"`
+uses an OpenCode V2 service at `opencode.url`, as before. Set `claude_command` to name the CLI if it isn't `claude` on PATH.
+
+The permission fence is the same list of rules, translated for Claude Code: only the tools the rules allow are offered
+(`--tools`), anything else is refused (`dontAsk`, so nothing waits for a tap), `.env`/key/credential files can't be read
+and dot files can't be edited at the edits-only admin level, extra folders come only from `external_dirs`, and
+project and user settings files, MCP servers, subagents and web tools are never loaded. Models are listed under the
+`claude-agent` provider (`opus`, `sonnet`, `haiku`, `fable`; effort levels low to max). Not available with Claude Code:
+`/undo`. The sessions' history is kept in `claude-code/` next to the database.
+
 ## Telegram commands
 
 **18 commands**, in five groups (`/help` lists them that way): *Work* (`/ask`, `/btw`, `/spawn`, `/new`), *See*
