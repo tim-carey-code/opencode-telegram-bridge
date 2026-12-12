@@ -24,7 +24,7 @@ Run all four before committing. Tests need no credentials and no `claude` login.
 
 | File | Role |
 | --- | --- |
-| `src/main.rs` | CLI (`run`, `check`, `doctor`, `watch`), logging, signal handling |
+| `src/main.rs` | CLI (`setup`, `run`, `check`, `doctor`), logging, signal handling |
 | `src/setup.rs` | `setup`: the guided first run; writes config and credentials owner-only, never overwrites without `--force`, ends with `doctor` |
 | `src/doctor.rs` | `doctor`: read-only diagnosis with a fix per problem; add a check here when a new setup requirement appears |
 | `src/config.rs` | TOML config, credential lookup, `Secret` (redacts itself) |
@@ -138,7 +138,7 @@ Run all four before committing. Tests need no credentials and no `claude` login.
   that it can't change anything alone; keep it honest if tools change.
   Tool output is untrusted text that goes back to the model only; only the final answer is kept in history. Never add a tool
   that acts without a tap, reads files, runs shell or git, or widens a role; keep the tool list tiny for small models.
-- **One command table.** Every command is a row in `src/bridge/registry.rs` (`SPECS`: about 18 visible commands in groups;
+- **One command table.** Every command is a row in `src/bridge/registry.rs` (`SPECS`: about 17 visible commands in groups;
   `ALIASES`: the older names, each keeping its own behaviour and inheriting the owner-only, off-loop and caption flags of
   the command it was folded into). The Telegram menus, `/help`, `parse_command`, the owner gate in `dispatch`, the
   off-loop list in `handle_update` and the photo-caption rule in `media.rs` read the table; never list command names
@@ -259,10 +259,10 @@ Run all four before committing. Tests need no credentials and no `claude` login.
   stored card (`Card::switches_context`: `/projects` and `/sessions` buttons, a chat-tool project switch or prompt confirm, "Yes, build",
   closing the current session, only when the tapper owns the card), never from the button's text; a new card that changes where messages go must be listed there and get an ordering test. Button data is `c:<action>:<index>` into
   the card's stored choices, never a raw model or session ID (Telegram caps it at 64 bytes).
-  Plain yes/no questions (close one or several sessions, switch to build, undo) are one card, `Card::Confirm { action:
+  Plain yes/no questions (close one or several sessions, switch to build) are one card, `Card::Confirm { action:
   ConfirmAction }` (`c:k:0` yes, `c:k:1` cancel), built by `confirm_rows` and answered by one `confirm_tap`; each action keeps its own
   re-checks in the code it calls, and `ConfirmAction::switches_context` is the one place that says which yes must run on the
-  poll loop. The older stored forms (`CloseConfirm`, `CloseMultiConfirm`, `ModeConfirm`, `Undo`) still parse and are read through
+  poll loop. The older stored forms (`CloseConfirm`, `CloseMultiConfirm`, `ModeConfirm`) still parse and are read through
   `Card::confirm_parts`. A card that turns into a Confirm card in place (the close picker, `/mode`'s chooser) must use another action letter than `k`, or a second tap on its old button would answer the confirm (the close picker is `c:e:<i>`). The chat tools' card (`Card::Tool`, claimed once per message) and the PR card (three buttons) are separate on purpose.
 - **Files stay inside the bridge.** Photos and files are accepted only through `intake`'s rules (an album part
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
@@ -285,7 +285,7 @@ Run all four before committing. Tests need no credentials and no `claude` login.
 
 ## Coding backend
 
-Claude Code is the only coding backend (Claude Code support was removed; `opencode.backend = "opencode"`, `url`, `username` and `password_file` are refused with a message). `main` starts `claude_code::start` and points the bridge's HTTP client at it, so bridge code never knows which program runs. The `[opencode]` section name and `opencode::Client` keep their names for now. `claude_command` stays configurable so another Claude-Code-compatible harness can be used by pointing it at that program. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered, and every run passes `--restricted` (the tool-wide allows say nothing about *where*: without it plan mode reads `~/.ssh` and an edits-level admin writes the bridge's config; `doctor` checks the installed `claude` has it, and that a systemd service would find it). A stop sends SIGTERM first (Bash children outlive a SIGKILL). There is no `/undo` and no `watch`.
+Claude Code is the only coding backend (OpenCode support was removed; `opencode.backend = "opencode"`, `url`, `username` and `password_file` are refused with a message). `main` starts `claude_code::start` and points the bridge's HTTP client at it, so bridge code never knows which program runs. The `[opencode]` section name and `opencode::Client` keep their names for now. `claude_command` stays configurable so another Claude-Code-compatible harness can be used by pointing it at that program. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered, and every run passes `--restricted` (the tool-wide allows say nothing about *where*: without it plan mode reads `~/.ssh` and an edits-level admin writes the bridge's config; `doctor` checks the installed `claude` has it, and that a systemd service would find it). A stop sends SIGTERM first (Bash children outlive a SIGKILL). There is no `/undo` and no `watch`.
 
 ## Internal service API
 
