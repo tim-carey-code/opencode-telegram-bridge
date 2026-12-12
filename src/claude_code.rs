@@ -325,6 +325,24 @@ pub async fn start(command: &str, agent: &str, state_dir: &Path) -> Result<Servi
             }));
         }
     }
+    // A service started by systemd often has a shorter PATH than a login shell (no ~/.local/bin): say so now, not
+    // on the first prompt.
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(command)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(o)) if o.status.success() => {}
+        _ => anyhow::bail!(
+            "cannot run `{command}`: install Claude Code, or set opencode.claude_command to its full path \
+             (a service started by systemd may not have ~/.local/bin on its PATH)"
+        ),
+    }
     // The password and session IDs come from here: refuse to start without it.
     {
         use std::io::Read;
@@ -1422,7 +1440,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{d}/args'\ncat > '{d}/stdin'\n{body}\n",
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'fake 1.0'; exit 0; }}\nprintf '%s\\n' \"$@\" >> '{d}/args'\ncat > '{d}/stdin'\n{body}\n",
             d = dir.display()
         );
         std::fs::write(&path, script).unwrap();
@@ -1778,7 +1796,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
         let e = crate::opencode::turn_result(&after).unwrap().error.unwrap();
         assert!(!e.contains("/home/someone"), "{e}");
 
-        let oc = client_for("/nonexistent/dir/claude", tmp.path()).await;
+        // A command that starts fine and then disappears.
+        let tmp3 = tempfile::tempdir().unwrap();
+        let gone = fake_claude(tmp3.path(), ANSWER);
+        let oc = client_for(&gone, tmp3.path()).await;
+        std::fs::remove_file(&gone).unwrap();
         oc.create_session(&work, "ses_11", "plan", None, &default_permissions(), 7)
             .await
             .unwrap();
@@ -1787,7 +1809,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
         let after = oc.messages_after("ses_11", "msg_m").await.unwrap().unwrap();
         let e = crate::opencode::turn_result(&after).unwrap().error.unwrap();
         assert!(
-            e.starts_with("cannot run the claude command") && !e.contains("/nonexistent"),
+            e.starts_with("cannot run the claude command") && !e.contains(tmp3.path().to_str().unwrap()),
             "{e}"
         );
     }
@@ -1809,6 +1831,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
             .expect("must answer without the body")
             .unwrap();
         assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn starting_without_a_working_claude_command_fails_with_a_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = start("/nonexistent/claude", "plan", &tmp.path().join("state"))
+            .await
+            .err()
+            .expect("must refuse to start")
+            .to_string();
+        assert!(e.contains("opencode.claude_command") && e.contains("PATH"), "{e}");
     }
 
     #[test]
