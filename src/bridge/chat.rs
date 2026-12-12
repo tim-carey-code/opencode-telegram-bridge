@@ -111,7 +111,7 @@ fn failure_text(e: &ollama::Error, model: &str, host: Host) -> String {
             format!("Ollama doesn't have the chat model {model:?}. Ask whoever runs the bot to `ollama pull` it. {how}")
         }
         (ollama::Error::ModelMissing(_), Host::ClaudeCode) => format!(
-            "Claude Code can't use the chat model {model:?}. Ask whoever runs the bot to check `ollama.model` and that the model's provider is connected in Claude Code. {how}"
+            "Claude Code can't use the chat model {model:?}. Ask whoever runs the bot to check `chat.model` (it must be `claude-agent/<model>`, like `claude-agent/haiku`) and that Claude Code is logged in. {how}"
         ),
         (_, Host::Ollama) => format!("The local chat model failed to answer. {how}"),
         (_, Host::ClaudeCode) => format!("The chat model failed to answer. {how}"),
@@ -322,7 +322,7 @@ impl Bridge {
             }
             Ok(Some(_)) => warn!(
                 model = %c.cfg.model,
-                "the chat model isn't available (Ollama: run `ollama pull` for it; Claude Code: connect its provider); plain messages will say so until then"
+                "the chat model isn't available (Ollama: run `ollama pull` for it; Claude Code: it must be `claude-agent/<model>` and logged in); plain messages will say so until then"
             ),
             Err(e) => warn!("the chat model isn't reachable yet ({e}); plain messages will say so until it is"),
         }

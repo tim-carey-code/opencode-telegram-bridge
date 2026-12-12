@@ -549,7 +549,7 @@ impl Bridge {
             self.reply(
                 chat,
                 reply_to,
-                "Claude Code reports no available models. Connect a provider in Claude Code first.",
+                "Claude Code reports no available models. Check that Claude Code is installed and logged in (run `claude` once).",
             )
             .await;
             return Ok(());

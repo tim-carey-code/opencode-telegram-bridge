@@ -105,7 +105,7 @@ pub(super) fn models_text(models: &[ModelInfo], current: Option<&ModelRef>, filt
         .collect();
     if hits.is_empty() {
         return if q.is_empty() {
-            "Claude Code reports no available models. Connect a provider in Claude Code first.".into()
+            "Claude Code reports no available models. Check that Claude Code is installed and logged in (run `claude` once).".into()
         } else {
             format!("No available model matches {filter:?}. Send /models to see them all.")
         };

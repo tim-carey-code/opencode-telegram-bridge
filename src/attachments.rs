@@ -1,7 +1,7 @@
 //! Which files sent in Telegram the bridge passes on, and how.
 //!
 //! A file's type is decided from its bytes, never from the name or MIME type Telegram reports, and only
-//! types Claude Code v2.4.6 hands to the model as content are accepted. The bytes go to Claude Code inline, as a
+//! types OpenCode v2.4.6 handed to the model as content are accepted. The bytes go to Claude Code inline, as a
 //! `data:` URL in the prompt's `files`, so nothing is written where a session could read or run it, and a
 //! read-only plan session needs no file permission to see them.
 
@@ -87,7 +87,7 @@ pub fn classify(data: &[u8]) -> Result<&'static str, String> {
     Ok(mime)
 }
 
-/// Starts the way Claude Code v2.4.6 recognises audio, video or BMP (`Mime.detectMedia`), which it would send to
+/// Starts the way OpenCode v2.4.6 recognised audio, video or BMP (`Mime.detectMedia`), which it would send to
 /// the model as media rather than text. All of these begin with printable ASCII, so they pass the text test.
 fn looks_like_media(data: &[u8]) -> bool {
     let at = |i: usize, sig: &[u8]| data.get(i..i + sig.len()) == Some(sig);

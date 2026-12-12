@@ -331,10 +331,10 @@ fn default_btw() -> bool {
 }
 
 /// The rules applied on top of the agent's own permissions when the bridge
-/// creates its session. Claude Code v2.4.6 agents start from "allow everything", so a list of denies
+/// creates its session. The rule model (kept from OpenCode v2.4.6) starts from "allow everything", so a list of denies
 /// would leave session search (reads every project's sessions), automations, session moves,
 /// worktree creation, subagents and web tools open. Instead everything is denied, then only the
-/// read-only tools are allowed back (Claude Code evaluates the last matching rule). Nobody is at a
+/// read-only tools are allowed back (the last matching rule wins; `claude_code::fence` turns the rules into `claude` flags). Nobody is at a
 /// terminal to answer an `ask`, so nothing is left as `ask`: `.env` files are denied outright.
 pub fn default_permissions() -> Vec<PermissionRule> {
     let mut rules = vec![rule("*", "*", "deny")];
@@ -389,9 +389,9 @@ fn rule(action: &str, resource: &str, effect: &str) -> PermissionRule {
 }
 
 /// Paths (relative to the project folder) that edits-only build mode may never write. Claude Code loads
-/// `.opencode/`, `.claude/`, `.agents/` and `opencode.json[c]` from the project as config, which can run
-/// commands (formatters, MCP servers, plugins); `.git/hooks` runs on the owner's next git command.
-/// Claude Code's `*` also matches `/`, so `*/.*` covers dot files and folders at any depth.
+/// `.claude/`, `.agents/` and similar dot folders from the project as config, which can run
+/// commands (hooks, MCP servers, plugins); `.git/hooks` runs on the owner's next git command.
+/// In the rule globs `*` also matches `/`, so `*/.*` covers dot files and folders at any depth.
 const PROTECTED: &[&str] = &[
     ".*",
     "*/.*",
@@ -401,7 +401,7 @@ const PROTECTED: &[&str] = &[
     "*/opencode.jsonc",
 ];
 
-/// The session rules for build mode. Claude Code evaluates the agent's rules and then these, last match
+/// The session rules for build mode. The session's rules are evaluated after the agent's, last match
 /// wins, so they decide every action they name. Nothing outside the project folder (`external_directory`)
 /// and no `question` either way: nobody can answer an `ask` from Telegram.
 pub fn build_permissions(level: BuildLevel, external_dirs: &[PathBuf]) -> Vec<PermissionRule> {
@@ -909,7 +909,7 @@ impl Config {
             Secret::new("0:unused-by-watch".to_string())
         };
 
-        // Claude Code agents start from "allow everything", so a custom list that does not begin by denying everything
+        // The rule model starts from "allow everything", so a custom list that does not begin by denying everything
         // would leave web tools, session search, subagents and more open in every session.
         if let Some(rules) = &file.opencode.permissions {
             let first = rules.first();
@@ -1059,6 +1059,13 @@ fn ollama_config(f: OllamaFile) -> Result<Option<OllamaConfig>> {
                     "chat.model must be provider/model when chat.backend is \"claude_code\" (e.g. \"claude-agent/haiku\")"
                 );
             };
+            if provider != crate::claude_code::PROVIDER {
+                bail!(
+                    "chat.model must be {}/<model> (for example \"{}/haiku\") when chat.backend is \"claude_code\"; got provider {provider:?}. An older OpenCode model such as a GLM one no longer works",
+                    crate::claude_code::PROVIDER,
+                    crate::claude_code::PROVIDER
+                );
+            }
             opencode_model = Some(ModelRef {
                 provider_id: provider.to_string(),
                 id: id.to_string(),
@@ -1149,7 +1156,7 @@ mod tests {
             let t = MINIMAL.replace("[opencode]", &format!("[opencode]\n{bad}"));
             assert!(Config::parse(&t, &e).is_err(), "{bad}");
         }
-        // Old Claude Code settings fail with a message that says what to delete.
+        // Old OpenCode settings fail with a message that says what to delete.
         for old in [
             "backend = \"opencode\"",
             "url = \"http://127.0.0.1:49374\"",
@@ -1224,7 +1231,7 @@ mod tests {
         assert_eq!(cfg.opencode.permissions, default_permissions());
     }
 
-    /// Claude Code's last-match-wins evaluation with `*` globs (no match is an `ask`, which nobody can answer).
+    /// The last-match-wins evaluation with `*` globs (no match is an `ask`, which nobody can answer).
     fn effect(rules: &[PermissionRule], action: &str, resource: &str) -> String {
         let glob = |pattern: &str, text: &str| {
             let (mut p, mut t, mut star, mut mark) = (0, 0, None, 0);
@@ -1375,7 +1382,7 @@ mod tests {
         // The URL belongs to Ollama only: a non-loopback one is no problem here and isn't used.
         let other_url = section(
             "ollama",
-            "backend = \"claude_code\"\nmodel = \"p/m\"\nurl = \"http://example.com\"",
+            "backend = \"claude_code\"\nmodel = \"claude-agent/m\"\nurl = \"http://example.com\"",
         );
         assert!(Config::parse(&other_url, &e).is_ok());
         // The default stays Ollama, and a model without a provider, an unknown backend and spaces are refused.
@@ -1399,6 +1406,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("chat.backend"), "{err}");
+        // A model from another provider (such as the earlier GLM one) is refused up front, not at the first chat message.
+        let glm = section(
+            "chat",
+            "backend = \"opencode\"\nmodel = \"zai-coding-plan/glm-5.3-flash\"",
+        );
+        let err = Config::parse(&glm, &e).unwrap_err().to_string();
+        assert!(err.contains("claude-agent/"), "{err}");
     }
 
     #[test]

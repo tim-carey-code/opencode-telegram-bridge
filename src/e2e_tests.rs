@@ -4679,7 +4679,7 @@ async fn the_lookups_run_side_by_side_not_one_after_another() {
 
 // --- the chat model served through Claude Code (`[ollama] backend = "opencode"`) ---
 
-const GLM: &str = "zai-coding-plan/glm-5.3-flash";
+const GLM: &str = "claude-agent/haiku";
 
 /// Answers Claude Code's stateless text generation: the call script's reply until a tool result is in the prompt, then
 /// `text`, as a model would.
@@ -4746,10 +4746,7 @@ async fn a_plain_message_chats_with_the_opencode_model_by_a_stateless_call_pinne
     until(async || sent_texts(&tg).await.iter().any(|t| t.starts_with("Hello there."))).await;
     let reqs = text_requests(&oc).await;
     assert_eq!(reqs.len(), 1);
-    assert_eq!(
-        reqs[0]["model"],
-        json!({"id": "glm-5.3-flash", "providerID": "zai-coding-plan"})
-    );
+    assert_eq!(reqs[0]["model"], json!({"id": "haiku", "providerID": "claude-agent"}));
     let prompt = reqs[0]["prompt"].as_str().unwrap();
     assert!(
         prompt.contains(&format!("You are {GLM}")) && prompt.contains("served through Claude Code"),

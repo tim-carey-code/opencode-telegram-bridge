@@ -243,7 +243,7 @@ Run all four before committing. Tests need no credentials and no `claude` login.
   "stop", "status" or "start over" (`plain_command`, exact phrases only) runs `/stop`, `/status` or `/new` for
   them, with the same checks as the command (an admin's stop also drops their own waiting prompts); never add a plain phrase for anything the admin can't already do.
 - **Bridge sessions only.** `/sessions` lists and switches only to sessions whose metadata has
-  `createdBy: opencode-telegram`, so a TUI session with a write-capable agent can't be reached from Telegram.
+  `createdBy: opencode-telegram`, so a session made any other way (with a write-capable agent) can't be reached from Telegram.
 - **Views filter by viewer.** Anything that shows sessions, queues or errors (`src/dashboard.rs`) takes a `Viewer` and
   filters every row by it: the owner sees everyone's queue, an admin only their own sessions, prompts and errors.
   Error text goes through `dashboard::scrub`, so absolute paths never reach a chat. New views must reuse
@@ -268,12 +268,12 @@ Run all four before committing. Tests need no credentials and no `claude` login.
   without the mention only if another part of the same person's album in that chat was meant for the bot), and
   downloaded only once their group is built. Type comes from the bytes (`attachments::classify`), never from the name
   or Telegram's MIME type; only images (dimensions read from the header and capped), PDFs and UTF-8 text that
-  Claude Code won't sniff as media pass, within the size limits. One refused part (including a video or a command
+  the service would take for audio or video (`opencode.rs` rules) don't pass, within the size limits. One refused part (including a video or a command
   caption in an album) refuses the whole message with a reason; refused album parts are stored as refusals for that.
   Only the parts a prompt was built from are marked done, so a late album part is never dropped. Files are stored as BLOBs in the SQLite database (never as files on disk, never
   under a sender-chosen name), and the database must stay outside every project folder (checked in
-  `Config::load`). They reach Claude Code only inline as `data:` URLs, never as `file:` URIs: Claude Code reads a `file:`
-  attachment on the server with no permission check, so a `file:` URI would bypass the plan rules and the admin fence.
+  `Config::load`). They reach Claude Code only inline as `data:` URLs, never as `file:` URIs: a `file:`
+  attachment would be read by the service with no permission check, so a `file:` URI would bypass the plan rules and the admin fence.
   A stored part is the persistence point for the Telegram update; the prompt, its files and the parts' end are
   written in one transaction before the acknowledgement.
 - **No secrets anywhere.** Never log, print, format into errors or commit the bot token.

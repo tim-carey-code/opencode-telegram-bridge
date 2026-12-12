@@ -80,6 +80,7 @@ impl Io<'_> {
 fn find_claude(env: &dyn CredentialSource) -> Option<PathBuf> {
     let path = env.env("PATH")?;
     std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
         .map(|d| d.join("claude"))
         .find(|p| p.is_file())
         .filter(|p| !p.to_string_lossy().contains(['"', '\\', '\n']))
@@ -550,6 +551,18 @@ mod tests {
             assert_eq!(mode("cfg/credentials/telegram-bot-token"), 0o600);
             assert_eq!(mode("cfg/config.toml"), 0o600);
         }
+    }
+
+    #[test]
+    fn only_an_absolute_path_entry_can_provide_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, claude) = fake_claude(dir.path());
+        let env = |p: String| Env(vec![("PATH", p)]);
+        // A relative entry (`.`, or a bare folder name) never counts, so a `claude` in the project folder isn't saved.
+        std::env::set_current_dir(&bin).unwrap();
+        assert_eq!(find_claude(&env(".".into())), None);
+        assert_eq!(find_claude(&env("bin:".into())), None);
+        assert_eq!(find_claude(&env(bin.to_string_lossy().into())), Some(claude));
     }
 
     #[tokio::test]
