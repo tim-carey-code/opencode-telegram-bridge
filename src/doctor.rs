@@ -223,14 +223,16 @@ fn file_checks(config_path: &Path, _cfg: &Config, env: &dyn CredentialSource) ->
         && let Ok(v) = toml::from_str::<toml::Value>(&text)
     {
         let home = env.env("HOME").map(PathBuf::from);
-        for (table, key) in [("telegram", "token_file")] {
-            if let Some(p) = v.get(table).and_then(|t| t.get(key)).and_then(|p| p.as_str()) {
-                let p = PathBuf::from(p);
-                files.push(match (p.strip_prefix("~"), &home) {
-                    (Ok(rest), Some(h)) => h.join(rest),
-                    _ => p,
-                });
-            }
+        if let Some(p) = v
+            .get("telegram")
+            .and_then(|t| t.get("token_file"))
+            .and_then(|p| p.as_str())
+        {
+            let p = PathBuf::from(p);
+            files.push(match (p.strip_prefix("~"), &home) {
+                (Ok(rest), Some(h)) => h.join(rest),
+                _ => p,
+            });
         }
     }
     if let Some(dir) = config_path.parent().map(|p| p.join("credentials"))
