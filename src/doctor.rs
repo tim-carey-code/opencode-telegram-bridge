@@ -381,13 +381,30 @@ async fn claude_checks(cfg: &Config) -> Vec<Finding> {
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(std::time::Duration::from_secs(20), run).await {
-        Ok(Ok(o)) if o.status.success() => vec![ok(
-            NAME,
-            format!(
-                "`{cmd}` is {} (the coding backend; run `{cmd}` once yourself to be sure it is logged in)",
-                String::from_utf8_lossy(&o.stdout).trim()
-            ),
-        )],
+        Ok(Ok(o)) if o.status.success() => {
+            let version = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            // The bridge relies on `--restricted` to keep the file tools inside the project folder.
+            let help = tokio::process::Command::new(cmd)
+                .arg("--help")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            match tokio::time::timeout(std::time::Duration::from_secs(20), help).await {
+                Ok(Ok(h)) if String::from_utf8_lossy(&h.stdout).contains("--restricted") => vec![ok(
+                    NAME,
+                    format!(
+                        "`{cmd}` is {version} (the coding backend; run `{cmd}` once yourself to be sure it is logged in)"
+                    ),
+                )],
+                _ => vec![fail(
+                    NAME,
+                    format!(
+                        "`{cmd}` ({version}) has no --restricted option, which keeps its file tools inside the project folder"
+                    ),
+                    "update Claude Code",
+                )],
+            }
+        }
         Ok(Ok(o)) => vec![fail(
             NAME,
             format!("`{cmd} --version` failed with {}", o.status),
