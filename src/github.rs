@@ -883,6 +883,15 @@ pub async fn issue_thread_with(
     .await?;
     let view: serde_json::Value =
         serde_json::from_str(&facts).map_err(|_| anyhow::anyhow!("gh gave no readable issue"))?;
+    // A moved issue answers with a redirect that gh follows, possibly into another (private) repository: only the
+    // issue that was asked for, in this repository, counts.
+    let full = repo_full_name_with(bin, top).await?;
+    let url = view.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let same = view.get("number").and_then(|n| n.as_u64()) == Some(u64::from(number))
+        && url.ends_with(&format!("/{full}/issues/{number}"));
+    if !same {
+        anyhow::bail!("issue #{number} is not in this repository (it may have been moved)");
+    }
     let comments_path = format!("repos/{{owner}}/{{repo}}/issues/{number}/comments?per_page=30");
     let comments = gh(
         bin,
