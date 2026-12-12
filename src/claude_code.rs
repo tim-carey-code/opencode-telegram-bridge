@@ -91,7 +91,18 @@ pub struct Fence {
 /// Claude Code path patterns for an OpenCode resource pattern (`*` matches `/` there, so `*.env` is any `.env`).
 fn path_patterns(tool: &str, resource: &str) -> Vec<String> {
     let rem = resource.strip_prefix("*/").unwrap_or(resource);
-    vec![format!("{tool}(**/{rem})"), format!("{tool}(**/{rem}/**)")]
+    let mut bases = vec![rem.to_string()];
+    // A `*` inside the pattern also matches `/` there (`*service-account*.json` is `service-account-keys/prod.json`
+    // too), but a gitignore `*` stops at `/`: add the version where that star spans folders.
+    for (i, c) in rem.char_indices() {
+        if c == '*' && i > 0 && i + 1 < rem.len() {
+            bases.push(format!("{}*/**/*{}", &rem[..i], &rem[i + 1..]));
+        }
+    }
+    bases
+        .into_iter()
+        .flat_map(|b| [format!("{tool}(**/{b})"), format!("{tool}(**/{b}/**)")])
+        .collect()
 }
 
 /// Translate session rules into flags. Never looser than the rules: a blanket allow turns a tool on, and every
@@ -162,6 +173,21 @@ pub fn fence(rules: &[PermissionRule]) -> Fence {
     f
 }
 
+/// The fence for a session: only a `build` agent may use write tools, whatever the rules say (defence in depth: the
+/// bridge keeps agent and rules together).
+pub fn fence_for(agent: &str, rules: &[PermissionRule]) -> Fence {
+    let mut f = fence(rules);
+    if agent != "build" {
+        for t in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"] {
+            if let Some(i) = f.tools.iter().position(|x| x == t) {
+                f.tools.remove(i);
+                f.disallowed.push(t.to_string());
+            }
+        }
+    }
+    f
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // State
 
@@ -192,6 +218,7 @@ struct Pending {
     id: String,
     text: String,
     files: Vec<Value>,
+    compact: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -298,6 +325,14 @@ pub async fn start(command: &str, agent: &str, state_dir: &Path) -> Result<Servi
             }));
         }
     }
+    // The password and session IDs come from here: refuse to start without it.
+    {
+        use std::io::Read;
+        let mut probe = [0u8; 1];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut probe))
+            .context("cannot read /dev/urandom")?;
+    }
     let password = hex(&random_bytes::<24>());
     let shared = Arc::new(Shared {
         state: Mutex::new(state),
@@ -311,13 +346,23 @@ pub async fn start(command: &str, agent: &str, state_dir: &Path) -> Result<Servi
         .await
         .context("cannot listen on loopback")?;
     let port = listener.local_addr()?.port();
+    let slots = Arc::new(tokio::sync::Semaphore::new(64));
     tokio::spawn(async move {
         loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                continue;
+            let Ok(permit) = slots.clone().acquire_owned().await else {
+                return;
+            };
+            let sock = match listener.accept().await {
+                Ok((sock, _)) => sock,
+                Err(_) => {
+                    // Out of file descriptors, say: don't spin.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let shared = shared.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = tokio::time::timeout(Duration::from_secs(900), serve(sock, shared)).await;
             });
         }
@@ -341,17 +386,15 @@ struct Request {
 
 fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
+    let hexv = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
+            b'%' if i + 2 < b.len() && hexv(b[i + 1]).is_some() && hexv(b[i + 2]).is_some() => {
+                out.push(hexv(b[i + 1]).unwrap() * 16 + hexv(b[i + 2]).unwrap());
+                i += 3;
+                continue;
             }
             b'+' => out.push(b' '),
             c => out.push(c),
@@ -410,6 +453,16 @@ async fn read_request(sock: &mut TcpStream, password: &str) -> Option<Request> {
     if len > MAX_BODY {
         return None;
     }
+    if !auth_ok {
+        // Nothing is read for someone without the password.
+        return Some(Request {
+            method,
+            path: String::new(),
+            query: vec![],
+            auth_ok,
+            body: Value::Null,
+        });
+    }
     let mut body = buf[head_end + 4..].to_vec();
     while body.len() < len {
         let n = sock.read(&mut tmp).await.ok()?;
@@ -453,7 +506,9 @@ async fn write_response(sock: &mut TcpStream, status: u16, body: &Value) {
 }
 
 async fn serve(mut sock: TcpStream, shared: Arc<Shared>) {
-    let Some(req) = read_request(&mut sock, &shared.password).await else {
+    // The whole request (head and body) must arrive within a minute.
+    let req = tokio::time::timeout(Duration::from_secs(60), read_request(&mut sock, &shared.password)).await;
+    let Ok(Some(req)) = req else {
         return;
     };
     let (status, body) = if req.auth_ok {
@@ -564,10 +619,11 @@ async fn route(shared: &Arc<Shared>, req: &Request) -> (u16, Value) {
             let Some(s) = st.sessions.get_mut(*id) else {
                 return err(404, "NotFound", "no such session");
             };
-            if let Some(p) = req.body.get("permissions")
-                && let Ok(rules) = serde_json::from_value(p.clone())
-            {
-                s.permissions = rules;
+            if let Some(p) = req.body.get("permissions") {
+                match serde_json::from_value(p.clone()) {
+                    Ok(rules) => s.permissions = rules,
+                    Err(_) => return err(400, "BadRequest", "the permission rules are not valid"),
+                }
             }
             if let Some(a) = req.body.get("archived").and_then(Value::as_bool) {
                 s.archived = a;
@@ -613,13 +669,13 @@ async fn route(shared: &Arc<Shared>, req: &Request) -> (u16, Value) {
             };
             let files = req.body["files"].as_array().cloned().unwrap_or_default();
             let text = req.body["text"].as_str().unwrap_or("").to_string();
-            enqueue(shared, id, mid, text, files)
+            enqueue(shared, id, mid, text, files, false)
         }
         ("POST", ["api", "session", id, "compact"]) => {
             let Some(mid) = req.body["id"].as_str() else {
                 return err(400, "BadRequest", "missing message id");
             };
-            enqueue(shared, id, mid, "/compact".into(), vec![])
+            enqueue(shared, id, mid, "/compact".into(), vec![], true)
         }
         ("POST", ["api", "session", id, "interrupt"]) => {
             let st = shared.state.lock().unwrap();
@@ -733,7 +789,14 @@ fn list_messages(shared: &Arc<Shared>, id: &str, req: &Request) -> (u16, Value) 
     (200, json!({"data": data, "cursor": {"next": next}}))
 }
 
-fn enqueue(shared: &Arc<Shared>, session: &str, mid: &str, text: String, files: Vec<Value>) -> (u16, Value) {
+fn enqueue(
+    shared: &Arc<Shared>,
+    session: &str,
+    mid: &str,
+    text: String,
+    files: Vec<Value>,
+    compact: bool,
+) -> (u16, Value) {
     let mut st = shared.state.lock().unwrap();
     let Some(s) = st.sessions.get_mut(session) else {
         return err(404, "NotFound", "no such session");
@@ -746,6 +809,7 @@ fn enqueue(shared: &Arc<Shared>, session: &str, mid: &str, text: String, files: 
         id: mid.to_string(),
         text,
         files,
+        compact,
     });
     if s.running.is_none() {
         let stop = Arc::new(Notify::new());
@@ -808,6 +872,10 @@ fn model_args(model: Option<&Value>, cmd: &mut Command) {
 
 fn fence_args(f: &Fence, cmd: &mut Command) {
     cmd.arg("--permission-mode").arg("dontAsk");
+    // Confines the file tools (Read, Grep, Glob, Edit, Write) to the session's folder and its `--add-dir` folders.
+    // The tool-wide allows below say nothing about where: without this, plan mode could read `~/.ssh` and an
+    // edits-level admin could write the bridge's config.
+    cmd.arg("--restricted");
     // `--tools ""` offers no built-in tool at all.
     cmd.arg("--tools").arg(f.tools.join(","));
     if !f.tools.is_empty() {
@@ -817,10 +885,9 @@ fn fence_args(f: &Fence, cmd: &mut Command) {
     for d in &f.add_dirs {
         cmd.arg("--add-dir").arg(d);
     }
-    // No settings files (hooks and allow rules in them could widen the fence), no MCP servers, no slash commands.
+    // No settings files (hooks and allow rules in them could widen the fence) and no MCP servers.
     cmd.arg("--setting-sources").arg("");
     cmd.arg("--strict-mcp-config");
-    cmd.arg("--disable-slash-commands");
 }
 
 /// The stdin of a prompt: plain text, or one stream-json user message when files come along.
@@ -860,7 +927,8 @@ struct Outcome {
 
 fn clean_err(s: &str) -> String {
     let t: String = s.chars().filter(|c| !c.is_control() || *c == '\n').collect();
-    t.trim().chars().take(300).collect()
+    // Absolute paths never reach a chat.
+    crate::dashboard::scrub(t.trim(), "").chars().take(300).collect()
 }
 
 async fn worker(shared: Arc<Shared>, id: String, stop: Arc<Notify>) {
@@ -892,7 +960,7 @@ fn push_message(shared: &Shared, id: &str, msg: Value) {
 
 async fn run_turn(shared: &Arc<Shared>, sid: &str, p: Pending, stop: &Arc<Notify>) {
     // Snapshot what the run needs, and put the user's message into history (that is when the turn starts).
-    let (dir, claude_id, started, rules, model) = {
+    let (dir, claude_id, started, rules, model, agent) = {
         let mut st = shared.state.lock().unwrap();
         let Some(s) = st.sessions.get_mut(sid) else { return };
         if s.title.is_none() {
@@ -908,99 +976,161 @@ async fn run_turn(shared: &Arc<Shared>, sid: &str, p: Pending, stop: &Arc<Notify
             s.started,
             s.permissions.clone(),
             s.model.clone(),
+            s.agent.clone(),
         );
         shared.save(&st);
         out
     };
-    let f = fence(&rules);
-    let mut cmd = Command::new(&shared.command);
-    cmd.arg("-p").arg("--output-format").arg("stream-json").arg("--verbose");
+    let f = fence_for(&agent, &rules);
     let (stdin_text, stream_in) = stdin_for(&p.text, &p.files);
-    if stream_in {
-        cmd.arg("--input-format").arg("stream-json");
-    }
-    if started {
-        cmd.arg("--resume").arg(&claude_id);
-    } else {
-        cmd.arg("--session-id").arg(&claude_id);
-    }
-    model_args(model.as_ref(), &mut cmd);
-    fence_args(&f, &mut cmd);
-    child_env(&mut cmd);
-    cmd.current_dir(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let outcome = match cmd.spawn() {
-        Err(e) => Outcome {
-            outcome: "failed",
-            error: Some(format!("cannot run `{}`: {e}", shared.command)),
-        },
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(stdin_text.as_bytes()).await;
-                // Dropping closes it: the run ends after this one prompt.
-            }
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let err_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(e) = stderr {
-                    let _ = e.take(8192).read_to_end(&mut buf).await;
-                }
-                String::from_utf8_lossy(&buf).into_owned()
-            });
-            let read = read_stream(shared, sid, stdout);
-            let r = tokio::select! {
-                r = read => Some(r),
-                _ = stop.notified() => None,
-                _ = tokio::time::sleep(MAX_TURN) => {
-                    let _ = child.kill().await;
-                    push_idle(shared, sid, Outcome { outcome: "failed", error: Some("the turn ran too long and was stopped".into()) });
-                    mark_started(shared, sid);
-                    return;
-                }
-            };
-            match r {
-                None => {
-                    let _ = child.kill().await;
-                    Outcome {
-                        outcome: "interrupted",
-                        error: None,
-                    }
-                }
-                Some(result) => {
-                    let status = child.wait().await.ok();
-                    let stderr = err_task.await.unwrap_or_default();
-                    match result {
-                        Some(o) => o,
-                        None if status.is_some_and(|s| s.success()) => Outcome {
-                            outcome: "succeeded",
-                            error: None,
-                        },
-                        None => Outcome {
-                            outcome: "failed",
-                            error: Some(if stderr.trim().is_empty() {
-                                "claude exited without a result".into()
-                            } else {
-                                clean_err(&stderr)
-                            }),
-                        },
-                    }
-                }
-            }
+    let mut resume = started;
+    let mut attempt = 0;
+    let outcome = loop {
+        attempt += 1;
+        let mut cmd = Command::new(&shared.command);
+        cmd.arg("-p").arg("--output-format").arg("stream-json").arg("--verbose");
+        if stream_in {
+            cmd.arg("--input-format").arg("stream-json");
         }
+        if resume {
+            cmd.arg("--resume").arg(&claude_id);
+        } else {
+            cmd.arg("--session-id").arg(&claude_id);
+        }
+        model_args(model.as_ref(), &mut cmd);
+        fence_args(&f, &mut cmd);
+        if !p.compact {
+            // Only the fixed `/compact` prompt may use a slash command.
+            cmd.arg("--disable-slash-commands");
+        }
+        child_env(&mut cmd);
+        cmd.current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let o = match run_once(shared, sid, cmd, &stdin_text, stop).await {
+            Some(o) => o,
+            // Stopped for running too long: already reported.
+            None => return,
+        };
+        // The saved state and claude's own disagree (a restart during a first turn, or a first turn that never got
+        // saved): try the other way once.
+        let err = o.error.as_deref().unwrap_or("").to_lowercase();
+        if attempt == 1 && o.outcome == "failed" && !resume && err.contains("already in use") {
+            resume = true;
+            continue;
+        }
+        if attempt == 1 && o.outcome == "failed" && resume && err.contains("no conversation found") {
+            resume = false;
+            continue;
+        }
+        break o;
     };
-    mark_started(shared, sid);
+    if outcome.outcome != "failed" || !outcome.error.as_deref().is_some_and(|e| e.starts_with("cannot run")) {
+        mark_started(shared, sid, resume || outcome.outcome == "succeeded");
+    }
     push_idle(shared, sid, outcome);
 }
 
-fn mark_started(shared: &Shared, sid: &str) {
+/// Ask a run to end: SIGTERM first (Claude Code then stops the commands it started, which live in their own
+/// sessions and would survive a SIGKILL), SIGKILL after a few seconds.
+async fn stop_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// One `claude` run. `None` when it was stopped for running too long (the idle message is already written).
+async fn run_once(
+    shared: &Arc<Shared>,
+    sid: &str,
+    mut cmd: Command,
+    stdin_text: &str,
+    stop: &Arc<Notify>,
+) -> Option<Outcome> {
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            // Not the command's path: this text can reach a chat.
+            return Some(Outcome {
+                outcome: "failed",
+                error: Some(format!("cannot run the claude command ({:?})", e.kind())),
+            });
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // Off to the side, so a `claude` that never reads its input can't hold the turn past stop or the time cap.
+        let text = stdin_text.to_string();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(text.as_bytes()).await;
+            // Dropping closes it: the run ends after this one prompt.
+        });
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(e) = stderr {
+            let _ = e.take(8192).read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let read = read_stream(shared, sid, stdout);
+    let r = tokio::select! {
+        r = read => Some(r),
+        _ = stop.notified() => None,
+        _ = tokio::time::sleep(MAX_TURN) => {
+            stop_child(&mut child).await;
+            mark_started(shared, sid, true);
+            push_idle(shared, sid, Outcome { outcome: "failed", error: Some("the turn ran too long and was stopped".into()) });
+            return None;
+        }
+    };
+    Some(match r {
+        None => {
+            stop_child(&mut child).await;
+            Outcome {
+                outcome: "interrupted",
+                error: None,
+            }
+        }
+        Some(result) => {
+            let status = child.wait().await.ok();
+            let stderr = err_task.await.unwrap_or_default();
+            match result {
+                Some(o) => o,
+                None if status.is_some_and(|s| s.success()) => Outcome {
+                    outcome: "succeeded",
+                    error: None,
+                },
+                None => Outcome {
+                    outcome: "failed",
+                    error: Some(if stderr.trim().is_empty() {
+                        "claude exited without a result".into()
+                    } else {
+                        clean_err(&stderr)
+                    }),
+                },
+            }
+        }
+    })
+}
+
+fn mark_started(shared: &Shared, sid: &str, started: bool) {
     let mut st = shared.state.lock().unwrap();
     if let Some(s) = st.sessions.get_mut(sid) {
-        s.started = true;
+        s.started = started;
         shared.save(&st);
     }
 }
@@ -1172,6 +1302,7 @@ async fn generate(
     model_args(model_v.as_ref(), &mut cmd);
     // No tools, no settings: one model call. A fork is not saved.
     fence_args(&Fence::default(), &mut cmd);
+    cmd.arg("--disable-slash-commands");
     cmd.arg("--no-session-persistence");
     child_env(&mut cmd);
     cmd.current_dir(cwd)
@@ -1528,6 +1659,156 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"All good."
         assert_eq!(args[args.iter().position(|a| *a == "--tools").unwrap() + 1], "");
         assert!(args.contains(&"haiku"));
         assert_eq!(std::fs::read_to_string(tmp.path().join("stdin")).unwrap(), "ping");
+    }
+
+    #[test]
+    fn middle_stars_also_match_across_folders_like_opencodes() {
+        let f = fence(&default_permissions());
+        assert!(
+            f.disallowed
+                .contains(&"Read(**/*service-account*/**/*.json)".to_string())
+        );
+        // Every default read deny keeps its plain form too.
+        assert!(f.disallowed.contains(&"Read(**/*service-account*.json)".to_string()));
+        assert!(f.disallowed.contains(&"Read(**/*.pem)".to_string()));
+    }
+
+    #[test]
+    fn only_a_build_agent_keeps_write_tools() {
+        let rules = build_permissions(BuildLevel::Full, &[]);
+        let plan = fence_for("plan", &rules);
+        assert_eq!(plan.tools, ["Read", "Grep", "Glob", "TodoWrite"]);
+        assert!(plan.disallowed.contains(&"Bash".to_string()));
+        assert!(fence_for("build", &rules).tools.contains(&"Bash".to_string()));
+    }
+
+    #[test]
+    fn percent_decoding_never_panics_on_odd_input() {
+        assert_eq!(pct_decode("/a%20b%C3%A9"), "/a bé");
+        assert_eq!(pct_decode("/%aé"), "/%aé");
+        assert_eq!(pct_decode("/%"), "/%");
+        assert_eq!(pct_decode("/%4"), "/%4");
+    }
+
+    #[tokio::test]
+    async fn every_run_is_confined_to_the_project_and_slash_commands_are_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = fake_claude(tmp.path(), ANSWER);
+        let oc = client_for(&script, tmp.path()).await;
+        let work = tmp.path().to_string_lossy().into_owned();
+        oc.create_session(&work, "ses_7", "plan", None, &default_permissions(), 7)
+            .await
+            .unwrap();
+        oc.prompt("ses_7", "msg_h", "hi", &[]).await.unwrap();
+        oc.wait_idle("ses_7", Duration::from_secs(20)).await.unwrap();
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        assert!(args.lines().any(|l| l == "--restricted"));
+        assert!(args.lines().any(|l| l == "--disable-slash-commands"));
+        // Compacting is the one run that may use a slash command, and its text is fixed.
+        std::fs::remove_file(tmp.path().join("args")).unwrap();
+        oc.compact("ses_7", "msg_i").await.unwrap();
+        oc.wait_idle("ses_7", Duration::from_secs(20)).await.unwrap();
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        assert!(args.lines().any(|l| l == "--restricted"));
+        assert!(!args.lines().any(|l| l == "--disable-slash-commands"));
+        assert_eq!(std::fs::read_to_string(tmp.path().join("stdin")).unwrap(), "/compact");
+    }
+
+    #[tokio::test]
+    async fn a_stop_asks_the_run_to_end_first_so_it_can_clean_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("terminated");
+        let script = fake_claude(
+            tmp.path(),
+            &format!("trap 'touch {}; exit 0' TERM\nsleep 60 &\nwait", marker.display()),
+        );
+        let oc = client_for(&script, tmp.path()).await;
+        let work = tmp.path().to_string_lossy().into_owned();
+        oc.create_session(&work, "ses_8", "plan", None, &default_permissions(), 7)
+            .await
+            .unwrap();
+        oc.prompt("ses_8", "msg_j", "hi", &[]).await.unwrap();
+        for _ in 0..100 {
+            if oc.is_running("ses_8").await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(oc.interrupt("ses_8").await.unwrap());
+        oc.wait_idle("ses_8", Duration::from_secs(20)).await.unwrap();
+        assert!(marker.exists(), "the run was killed without being asked to end");
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_state_and_claudes_disagree_recovers_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        // First call with --session-id says it is in use; the retry with --resume works.
+        let body = format!(
+            "if grep -q -- '--session-id' {d}/args_now 2>/dev/null; then :; fi\nfor a in \"$@\"; do [ \"$a\" = --session-id ] && {{ echo 'Error: Session ID x is already in use' >&2; exit 1; }}; done\n{ANSWER}",
+            d = tmp.path().display()
+        );
+        let script = fake_claude(tmp.path(), &body);
+        let oc = client_for(&script, tmp.path()).await;
+        let work = tmp.path().to_string_lossy().into_owned();
+        oc.create_session(&work, "ses_9", "plan", None, &default_permissions(), 7)
+            .await
+            .unwrap();
+        oc.prompt("ses_9", "msg_k", "hi", &[]).await.unwrap();
+        oc.wait_idle("ses_9", Duration::from_secs(20)).await.unwrap();
+        let after = oc.messages_after("ses_9", "msg_k").await.unwrap().unwrap();
+        assert_eq!(crate::opencode::turn_result(&after).unwrap().outcome, "succeeded");
+    }
+
+    #[tokio::test]
+    async fn errors_shown_in_chats_carry_no_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = fake_claude(
+            tmp.path(),
+            "echo 'cannot open /home/someone/.claude/x.json' >&2; exit 1",
+        );
+        let oc = client_for(&script, tmp.path()).await;
+        let work = tmp.path().to_string_lossy().into_owned();
+        oc.create_session(&work, "ses_10", "plan", None, &default_permissions(), 7)
+            .await
+            .unwrap();
+        oc.prompt("ses_10", "msg_l", "hi", &[]).await.unwrap();
+        oc.wait_idle("ses_10", Duration::from_secs(20)).await.unwrap();
+        let after = oc.messages_after("ses_10", "msg_l").await.unwrap().unwrap();
+        let e = crate::opencode::turn_result(&after).unwrap().error.unwrap();
+        assert!(!e.contains("/home/someone"), "{e}");
+
+        let oc = client_for("/nonexistent/dir/claude", tmp.path()).await;
+        oc.create_session(&work, "ses_11", "plan", None, &default_permissions(), 7)
+            .await
+            .unwrap();
+        oc.prompt("ses_11", "msg_m", "hi", &[]).await.unwrap();
+        oc.wait_idle("ses_11", Duration::from_secs(20)).await.unwrap();
+        let after = oc.messages_after("ses_11", "msg_m").await.unwrap().unwrap();
+        let e = crate::opencode::turn_result(&after).unwrap().error.unwrap();
+        assert!(
+            e.starts_with("cannot run the claude command") && !e.contains("/nonexistent"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_without_the_password_never_gets_its_body_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = fake_claude(tmp.path(), ANSWER);
+        let svc = start(&script, "plan", &tmp.path().join("state")).await.unwrap();
+        // A huge announced body with none sent: answered at once, not waited for.
+        let addr = svc.url.trim_start_matches("http://").to_string();
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        sock.write_all(b"POST /api/session HTTP/1.1\r\nContent-Length: 50000000\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        tokio::time::timeout(Duration::from_secs(5), sock.read_to_string(&mut out))
+            .await
+            .expect("must answer without the body")
+            .unwrap();
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
     }
 
     #[test]

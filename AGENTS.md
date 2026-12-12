@@ -299,7 +299,7 @@ Run all four before committing. Tests need no credentials and no running OpenCod
 
 ## Coding backends
 
-`[opencode] backend` is `claude_code` (default) or `opencode`; `main` starts `claude_code::start` and points the OpenCode client at it, so bridge code never branches on the backend. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered. No `/undo` with Claude Code (revert endpoints answer 501, and no snapshots are recorded).
+`[opencode] backend` is `claude_code` (default) or `opencode`; `main` starts `claude_code::start` and points the OpenCode client at it, so bridge code never branches on the backend. Any change to how permission rules map to tools (`config::build_permissions`) must keep `claude_code::fence` as strict: a tool is offered only for a blanket allow, deny patterns for `read`/`edit` always become refusals, `Task`/web tools are never offered, and every run passes `--restricted` (the tool-wide allows say nothing about *where*: without it plan mode reads `~/.ssh` and an edits-level admin writes the bridge's config; `doctor` checks the installed `claude` has it). A stop sends SIGTERM first (Bash children outlive a SIGKILL). No `/undo` with Claude Code (revert endpoints answer 501, and no snapshots are recorded).
 
 ## OpenCode API
 
