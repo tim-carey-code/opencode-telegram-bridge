@@ -261,7 +261,7 @@ async fn setup_in(
         .await;
 
     let text = format!(
-        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
+        "[telegram]\nallowed_user_id = {USER}\napi_base = \"{}\"\n{tg_extra}\n\n[opencode]\nbackend = \"opencode\"\nurl = \"{}\"\nproject_dir = \"{project_dir}\"\n{extra}\n\n[storage]\ndatabase = \"{}\"\n",
         tg.uri(),
         oc.uri(),
         db.display()

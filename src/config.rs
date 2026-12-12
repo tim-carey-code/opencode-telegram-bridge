@@ -228,6 +228,13 @@ impl BuildLevel {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenCodeFile {
+    /// What runs the coding sessions: `claude_code` (the default; the `claude` CLI) or `opencode` (an OpenCode V2
+    /// service at `url`).
+    #[serde(default = "default_coding_backend")]
+    backend: String,
+    /// Claude Code backend: the command to run (a name on PATH or an absolute path).
+    #[serde(default = "default_claude_command")]
+    claude_command: String,
     #[serde(default = "default_opencode_url")]
     url: String,
     #[serde(default = "default_username")]
@@ -298,6 +305,12 @@ fn default_poll_timeout() -> u64 {
     30
 }
 /// `opencode` service default port for the latest/dev/beta/next channels (0xC0DE).
+fn default_coding_backend() -> String {
+    "claude_code".into()
+}
+fn default_claude_command() -> String {
+    "claude".into()
+}
 fn default_opencode_url() -> String {
     "http://127.0.0.1:49374".into()
 }
@@ -435,6 +448,15 @@ pub fn build_permissions(level: BuildLevel, external_dirs: &[PathBuf]) -> Vec<Pe
     rules
 }
 
+/// Which program runs the coding sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The `claude` CLI, behind a loopback service the bridge starts itself (`src/claude_code.rs`).
+    ClaudeCode,
+    /// An OpenCode V2 service at `opencode.url`.
+    OpenCode,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelRef {
     pub provider_id: String,
@@ -516,6 +538,8 @@ pub struct Guest {
 
 #[derive(Debug, Clone)]
 pub struct OpenCodeConfig {
+    pub backend: Backend,
+    pub claude_command: String,
     pub url: String,
     pub username: String,
     pub password: Option<Secret>,
@@ -695,6 +719,14 @@ impl Config {
             bail!("telegram.poll_timeout_secs must be between 1 and 50");
         }
         check_loopback("opencode.url", &file.opencode.url)?;
+        let backend = match file.opencode.backend.as_str() {
+            "claude_code" => Backend::ClaudeCode,
+            "opencode" => Backend::OpenCode,
+            other => bail!("opencode.backend must be \"claude_code\" or \"opencode\" (got {other:?})"),
+        };
+        if file.opencode.claude_command.trim().is_empty() || file.opencode.claude_command.contains('\0') {
+            bail!("opencode.claude_command must not be empty");
+        }
         let ollama = ollama_config(file.ollama)?;
 
         let project_dir = expand_home(&file.opencode.project_dir, env);
@@ -969,6 +1001,8 @@ impl Config {
                 owner_name,
             },
             opencode: OpenCodeConfig {
+                backend,
+                claude_command: file.opencode.claude_command,
                 url: file.opencode.url.trim_end_matches('/').to_string(),
                 username: file.opencode.username,
                 password,
@@ -1124,6 +1158,25 @@ mod tests {
         [opencode]
         project_dir = "/srv/project"
     "#;
+
+    #[test]
+    fn the_coding_backend_is_claude_code_unless_the_config_says_opencode() {
+        let e = env(&[(BOT_TOKEN_ENV, "1:a")]);
+        let cfg = Config::parse(MINIMAL, &e).unwrap();
+        assert_eq!(cfg.opencode.backend, Backend::ClaudeCode);
+        assert_eq!(cfg.opencode.claude_command, "claude");
+        let oc = MINIMAL.replace(
+            "[opencode]",
+            "[opencode]\nbackend = \"opencode\"\nclaude_command = \"/x/claude\"",
+        );
+        let cfg = Config::parse(&oc, &e).unwrap();
+        assert_eq!(cfg.opencode.backend, Backend::OpenCode);
+        assert_eq!(cfg.opencode.claude_command, "/x/claude");
+        for bad in ["backend = \"codex\"", "claude_command = \"\""] {
+            let t = MINIMAL.replace("[opencode]", &format!("[opencode]\n{bad}"));
+            assert!(Config::parse(&t, &e).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn owner_name_comes_from_the_setting_or_the_owner_entry() {

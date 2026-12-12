@@ -184,6 +184,13 @@ async fn ollama_checks(cfg: &Config) -> Vec<Finding> {
 /// The chat model when OpenCode serves it (`chat.backend = "opencode"`): listed among OpenCode's models.
 async fn opencode_chat_check(cfg: &Config, o: &crate::config::OllamaConfig) -> Finding {
     const NAME: &str = "OpenCode chat model";
+    if cfg.opencode.backend == crate::config::Backend::ClaudeCode {
+        return warn(
+            NAME,
+            "the models behind chat.backend = \"opencode\" can't be listed while the Claude Code backend is on",
+            "use chat.backend = \"ollama\", or set opencode.backend = \"opencode\"",
+        );
+    }
     let oc = match crate::opencode::Client::new(&cfg.opencode) {
         Ok(c) => c,
         Err(e) => return fail(NAME, e.to_string(), "this is a bug; please report it"),
@@ -363,7 +370,41 @@ async fn telegram_checks(cfg: &Config) -> Vec<Finding> {
     out
 }
 
+/// The Claude Code backend: the command exists and answers `--version` (it also has to be logged in; that can only
+/// be seen by running a prompt, which doctor never does).
+async fn claude_checks(cfg: &Config) -> Vec<Finding> {
+    const NAME: &str = "Claude Code";
+    let cmd = &cfg.opencode.claude_command;
+    let run = tokio::process::Command::new(cmd)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(20), run).await {
+        Ok(Ok(o)) if o.status.success() => vec![ok(
+            NAME,
+            format!(
+                "`{cmd}` is {} (the coding backend; run `{cmd}` once yourself to be sure it is logged in)",
+                String::from_utf8_lossy(&o.stdout).trim()
+            ),
+        )],
+        Ok(Ok(o)) => vec![fail(
+            NAME,
+            format!("`{cmd} --version` failed with {}", o.status),
+            "check the Claude Code installation, or set opencode.claude_command",
+        )],
+        _ => vec![fail(
+            NAME,
+            format!("cannot run `{cmd}`"),
+            "install Claude Code, put it on PATH or set opencode.claude_command to its full path; or set opencode.backend = \"opencode\"",
+        )],
+    }
+}
+
 async fn opencode_checks(cfg: &Config) -> Vec<Finding> {
+    if cfg.opencode.backend == crate::config::Backend::ClaudeCode {
+        return claude_checks(cfg).await;
+    }
     let mut out = Vec::new();
     let oc = match opencode::Client::new(&cfg.opencode) {
         Ok(c) => c,
@@ -512,7 +553,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nurl = \"{}\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"{}\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 tg.uri(),
                 oc.uri(),
                 proj.display(),
@@ -553,7 +594,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\napi_base = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 tg.uri(),
                 proj.display(),
                 dir.path().join("q.sqlite3").display()
@@ -596,7 +637,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\n[opencode]\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 proj.display(),
                 dir.path().join("q.sqlite3").display()
             ),
@@ -623,7 +664,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                "[telegram]\nallowed_user_id = 5\ntoken_file = \"{}\"\n[opencode]\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
+                "[telegram]\nallowed_user_id = 5\ntoken_file = \"{}\"\n[opencode]\nbackend = \"opencode\"\nurl = \"http://127.0.0.1:9\"\nproject_dir = \"{}\"\n[storage]\ndatabase = \"{}\"\n",
                 token.display(),
                 proj.display(),
                 dir.path().join("q.sqlite3").display()

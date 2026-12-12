@@ -42,7 +42,13 @@ poll_timeout_secs = 30
 # # build = "edits"
 
 [opencode]
-# The local OpenCode V2 service. Must be a loopback address.
+# What runs the coding sessions: "claude_code" (the default: the `claude` CLI, started by the bridge for each
+# prompt, using your Claude Code login) or "opencode" (an OpenCode V2 service, below). Plan and build modes,
+# the folder fence and the admin levels work the same with both. Not available with Claude Code: /undo.
+# backend = "claude_code"
+# Claude Code only: the command to run (a name on PATH or an absolute path).
+# claude_command = "claude"
+# OpenCode only (everything down to `project_dir` is ignored with Claude Code): the local OpenCode V2 service. Must be a loopback address.
 # 49374 (0xC0DE) is the default port of `opencode` service mode.
 url = "http://127.0.0.1:49374"
 # Basic auth username; OpenCode uses "opencode".

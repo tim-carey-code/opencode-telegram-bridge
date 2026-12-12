@@ -4,6 +4,7 @@ mod attachments;
 mod bridge;
 mod chat_model;
 mod chat_prompt;
+mod claude_code;
 mod config;
 mod dashboard;
 mod doctor;
@@ -160,7 +161,19 @@ async fn real_main() -> Result<()> {
     }
     let env = config::ProcessEnv;
     let path = args.config.unwrap_or_else(|| config::default_config_path(&env));
-    let cfg = config::Config::load(&path, &env)?;
+    let mut cfg = config::Config::load(&path, &env)?;
+    if cfg.opencode.backend == config::Backend::ClaudeCode {
+        // The bridge talks to its own loopback service, which runs the `claude` CLI (see `claude_code`).
+        let state_dir = cfg
+            .database
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("claude-code");
+        let svc = claude_code::start(&cfg.opencode.claude_command, &cfg.opencode.agent, &state_dir).await?;
+        info!(command = %cfg.opencode.claude_command, "coding backend: Claude Code");
+        cfg.opencode.url = svc.url;
+        cfg.opencode.password = Some(svc.password);
+    }
     let store = store::Store::open(&cfg.database)?;
     let bridge = bridge::Bridge::new(cfg, store)?;
     bridge.startup_checks().await?;
